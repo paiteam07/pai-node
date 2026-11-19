@@ -144,6 +144,18 @@ export class Owner {
     return p;
   }
 
+  /**
+   * Turns in-conversation confirmation on or off for one agent (spec 5.2.5).
+   * When off, its pending proposals and forget requests only go to the queue.
+   */
+  setConfirmInConversation(idOrName: string, on: boolean): Principal {
+    const p = this.requireAgent(idOrName);
+    p.confirm_in_conversation = on;
+    this.store.putPrincipal(p);
+    this.node.audit(OWNER, 'owner.agent.confirm_in_conversation', [], on ? 'on' : 'off', { principal: p.id });
+    return p;
+  }
+
   /** Replaces the client key. The old key stops working on the next request. */
   rotateKey(idOrName: string): { principal: Principal; clientKey: string } {
     const p = this.requireAgent(idOrName);

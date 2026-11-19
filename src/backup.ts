@@ -60,7 +60,7 @@ export interface BackupArchive {
     implementation: 'pai-node';
     state_version: 1;
     memories: Record<string, { lineage: string; internal?: MemoryInternal }>;
-    principals: Record<string, { always_ask: boolean }>;
+    principals: Record<string, { always_ask: boolean; confirm_in_conversation?: boolean }>;
     forget_requests: ForgetRequest[];
     forget_events: { principal: string; at_ms: number }[];
   };
@@ -89,7 +89,7 @@ export function buildArchive(store: Store, identity: Identity, createdAt: string
         const internal = s.kind === 'memory' && Object.keys(s.internal).length > 0 ? s.internal : undefined;
         return [id, { lineage: s.lineage, ...(internal && { internal }) }];
       })),
-      principals: Object.fromEntries(principals.map((p) => [p.id, { always_ask: p.always_ask }])),
+      principals: Object.fromEntries(principals.map((p) => [p.id, { always_ask: p.always_ask, ...(p.confirm_in_conversation === false && { confirm_in_conversation: false }) }])),
       forget_requests: store.listForgetRequests(),
       forget_events: store.listForgetEvents(),
     },
@@ -216,7 +216,7 @@ export function restoreArchive(store: Store, archive: BackupArchive): RestoreSum
     const agents = new Set<string>();
     for (const p of archive.principals) {
       if (p.kind !== 'agent') { summary.skipped_principals++; continue; }
-      const principal: Principal = { id: p.id, kind: 'agent', name: p.name, created_at: p.created_at, always_ask: state?.principals[p.id]?.always_ask ?? false, has_key: false };
+      const principal: Principal = { id: p.id, kind: 'agent', name: p.name, created_at: p.created_at, always_ask: state?.principals[p.id]?.always_ask ?? false, has_key: false, ...(state?.principals[p.id]?.confirm_in_conversation === false && { confirm_in_conversation: false }) };
       store.putPrincipal(principal, null);
       agents.add(p.id);
       summary.agents++;

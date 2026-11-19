@@ -33,6 +33,7 @@ Agents and grants
   agent list
   agent rename <agent> <name>
   agent always-ask <agent> on|off               Make every proposal from this agent wait for you
+  agent confirm-in-chat <agent> on|off          Let the node ask you inside the conversation (default on)
   agent rotate-key <agent>                      Issue a new client key; the old one stops working
   agent revoke-key <agent>                      Stop the agent's key from working
   agent remove <agent>                          Remove the agent, its key and its grants
@@ -324,7 +325,7 @@ async function main(): Promise<void> {
       }
       case 'agent list':
         for (const a of owner.listAgents()) {
-          out(`${a.id}  ${a.name}${a.has_key ? '' : '  (key revoked)'}${a.always_ask ? '  (always ask)' : ''}  · added ${a.created_at}`);
+          out(`${a.id}  ${a.name}${a.has_key ? '' : '  (key revoked)'}${a.always_ask ? '  (always ask)' : ''}${a.confirm_in_conversation === false ? '  (no confirming in chat)' : ''}  · added ${a.created_at}`);
           for (const g of owner.listGrants(a.id)) out(`    ${describeGrant(g)}`);
         }
         break;
@@ -338,6 +339,13 @@ async function main(): Promise<void> {
         if (on !== 'on' && on !== 'off') throw new UsageError('Say "on" or "off".');
         const a = owner.setAlwaysAsk(need(rest[0], 'the agent'), on === 'on');
         out(`${a.name}: always ask is ${on}`);
+        break;
+      }
+      case 'agent confirm-in-chat': {
+        const on = need(rest[1], 'on or off');
+        if (on !== 'on' && on !== 'off') throw new UsageError('Say "on" or "off".');
+        const a = owner.setConfirmInConversation(need(rest[0], 'the agent'), on === 'on');
+        out(on === 'on' ? `${a.name}: the node may ask you to confirm inside the conversation.` : `${a.name}: items that need you will only wait in the queue.`);
         break;
       }
       case 'agent rotate-key': {

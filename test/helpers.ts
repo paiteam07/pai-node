@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { deriveKeys, randomBytes } from '../src/crypto.ts';
 import { ToolError, type ToolErrorBody } from '../src/errors.ts';
 import type { Principal } from '../src/model.ts';
-import { PaiNode } from '../src/node.ts';
+import { AskOwner, type OwnerAnswer, PaiNode } from '../src/node.ts';
 import { type GrantInput, Owner } from '../src/owner.ts';
 import { TOOL_NAMES, toolDefinitions, type ToolName } from '../src/protocol.ts';
 import { Store } from '../src/store.ts';
@@ -28,6 +28,10 @@ export interface TestNode {
   call<T = any>(who: { key: string } | null, tool: string, args?: unknown): T;
   /** Calls a tool as the agent and expects a tool error. */
   fail(who: { key: string } | null, tool: string, args?: unknown): ToolErrorBody;
+  /** Calls a tool from a client that can show an elicitation, and expects the node to ask the owner. */
+  ask(who: { key: string }, tool: string, args: unknown): AskOwner;
+  /** Retries the call with the owner's answer (or none), as the client does, and expects a result. */
+  answer<T = any>(who: { key: string }, tool: string, args: unknown, asked: AskOwner, answer?: OwnerAnswer): T;
 }
 
 export const T0 = Date.parse('2026-12-01T00:00:00Z');
@@ -53,6 +57,17 @@ export function makeNode(opts: { path?: string; ratePerMinute?: number } = {}): 
     },
     call(who, tool, args) {
       const result = run(who, tool, args);
+      assertMatchesOutputSchema(tool, result);
+      return result as any;
+    },
+    ask(who, tool, args) {
+      const out = node.callTool(node.authenticate(who.key), tool, args, { canAsk: true });
+      assert.ok(out instanceof AskOwner, `${tool} was expected to ask the owner, got ${JSON.stringify(out)}`);
+      return out;
+    },
+    answer(who, tool, args, asked, answer) {
+      const result = node.callTool(node.authenticate(who.key), tool, args, { canAsk: true, resume: { state: node.verifyState(asked.requestState), ...(answer && { answer }) } });
+      assert.ok(!(result instanceof AskOwner), 'the node must not ask twice');
       assertMatchesOutputSchema(tool, result);
       return result as any;
     },

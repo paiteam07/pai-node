@@ -37,6 +37,8 @@ export interface DerivedKeys {
   record: Uint8Array;
   /** Keys the blind index used to find a slot without storing its name in plaintext. */
   index: Uint8Array;
+  /** Authenticates the request state of an in-conversation confirmation (spec 5.2.5). */
+  state: Uint8Array;
 }
 
 export function deriveKeys(master: Uint8Array): DerivedKeys {
@@ -44,6 +46,7 @@ export function deriveKeys(master: Uint8Array): DerivedKeys {
   return {
     record: sodium.crypto_kdf_derive_from_key(KEY_BYTES, 1, 'PAINODE_', master),
     index: sodium.crypto_kdf_derive_from_key(KEY_BYTES, 2, 'PAINODE_', master),
+    state: sodium.crypto_kdf_derive_from_key(KEY_BYTES, 3, 'PAINODE_', master),
   };
 }
 

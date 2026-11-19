@@ -1,11 +1,11 @@
 // The MCP face of the node (spec chapter 5): six tools, three resources and
 // two prompts, over stdio. The official SDK serves both MCP 2026-07-28 and
 // 2025-era clients from the same handlers.
-import { ProtocolError, ProtocolErrorCode, Server } from '@modelcontextprotocol/server';
+import { CLIENT_CAPABILITIES_META_KEY, inputRequired, inputResponse, ProtocolError, ProtocolErrorCode, Server } from '@modelcontextprotocol/server';
 import { serveStdio, type StdioServerHandle } from '@modelcontextprotocol/server/stdio';
 import { ToolError, type ToolErrorBody } from './errors.ts';
 import { NodeLockedError } from './keystore.ts';
-import { type PaiNode, UnknownToolError } from './node.ts';
+import { AskOwner, type CallOptions, type ConfirmationState, type PaiNode, RequestStateError, UnknownToolError } from './node.ts';
 import { PROTOCOL_VERSION, TOOL_NAMES, toolDefinitions, type ToolName } from './protocol.ts';
 
 export const NODE_VERSION = '0.1.0';
@@ -39,6 +39,16 @@ function failure(body: ToolErrorBody): ToolResult {
   return { content: [{ type: 'text', text: `${body.code}: ${body.message}` }], structuredContent: { error: body }, isError: true };
 }
 
+/** The one question of an in-conversation confirmation (spec 5.2.5): a required boolean named `confirm`. */
+const CONFIRM_SCHEMA = { type: 'object' as const, properties: { confirm: { type: 'boolean' as const, title: 'Confirm' } }, required: ['confirm'] };
+const CONFIRM_KEY = 'confirm';
+
+/** Whether the client declared form-mode elicitation. An empty `elicitation` object means form mode. */
+function canShowForm(capabilities: unknown): boolean {
+  const e = (capabilities as { elicitation?: { form?: unknown; url?: unknown } } | undefined)?.elicitation;
+  return e !== undefined && e !== null && (e.form !== undefined || e.url === undefined);
+}
+
 const LOCKED: ToolErrorBody = { code: 'node_locked', message: 'The user\'s PAI node is locked and waits for the user to unlock it.' };
 
 export interface ServerDeps {
@@ -52,7 +62,13 @@ export interface ServerDeps {
 export function createServer(deps: ServerDeps): Server {
   const server = new Server(
     { name: 'pai-node', title: 'PAI home node', version: NODE_VERSION },
-    { capabilities: { tools: {}, resources: {}, prompts: {} }, instructions: INSTRUCTIONS },
+    {
+      capabilities: { tools: {}, resources: {}, prompts: {} },
+      instructions: INSTRUCTIONS,
+      // Every echoed request state is checked here before a handler sees it: a MAC under a node key
+      // and an expiry of at most 10 minutes. A failure answers -32602 without saying why.
+      requestState: { verify: (state) => deps.getNode().verifyState(state) },
+    },
   );
 
   const nodeOrNull = (): PaiNode | null => {
@@ -64,13 +80,15 @@ export function createServer(deps: ServerDeps): Server {
     }
   };
 
-  const call = (name: string, args: unknown): ToolResult => {
+  const call = (name: string, args: unknown, opts: CallOptions = {}): ToolResult | AskOwner => {
     const node = nodeOrNull();
     if (!node) return failure(LOCKED);
     try {
-      return success(node.callTool(node.authenticate(deps.clientKey), name, args));
+      const out = node.callTool(node.authenticate(deps.clientKey), name, args, opts);
+      return out instanceof AskOwner ? out : success(out);
     } catch (err) {
       if (err instanceof ToolError) return failure(err.body);
+      if (err instanceof RequestStateError) throw new ProtocolError(ProtocolErrorCode.InvalidParams, err.message, { reason: 'invalid_request_state' });
       if (err instanceof UnknownToolError) throw new ProtocolError(ProtocolErrorCode.InvalidParams, err.message);
       deps.log?.(`internal error in ${name}`);
       return failure({ code: 'internal', message: 'The node could not complete this call.' });
@@ -95,15 +113,35 @@ export function createServer(deps: ServerDeps): Server {
     return { tools } as never;
   });
 
-  server.setRequestHandler('tools/call', (request) => {
+  server.setRequestHandler('tools/call', (request, ctx) => {
     const { name, arguments: args } = request.params;
     // Unknown tool names are protocol errors (spec 5.2.6).
     if (!(TOOL_NAMES as readonly string[]).includes(name)) throw new ProtocolError(ProtocolErrorCode.InvalidParams, `Unknown tool: ${name}`);
+
+    // In-conversation confirmation (spec 5.2.5). On 2026-07-28 the client declares its capabilities
+    // on each request; a 2025-era client declared them once, at initialize.
+    const capabilities = (ctx.mcpReq.envelope as Record<string, unknown> | undefined)?.[CLIENT_CAPABILITIES_META_KEY] ?? server.getClientCapabilities();
+    const opts: CallOptions = { canAsk: canShowForm(capabilities) };
+    // A retry carries the state the node minted (already verified by the hook above) and the owner's answer.
+    const state = ctx.mcpReq.requestState<ConfirmationState>();
+    if (state !== undefined) {
+      if (typeof state !== 'object' || state === null) throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'Invalid or expired requestState', { reason: 'invalid_request_state' });
+      const answer = inputResponse(ctx.mcpReq.inputResponses, CONFIRM_KEY);
+      opts.resume = { state, ...(answer.kind === 'elicit' && { answer: { action: answer.action, ...(typeof answer.content?.confirm === 'boolean' && { confirm: answer.content.confirm }) } }) };
+    }
+
+    const out = call(name, args ?? {}, opts);
+    if (out instanceof AskOwner) {
+      return inputRequired({
+        inputRequests: { [CONFIRM_KEY]: inputRequired.elicit({ message: out.message, requestedSchema: CONFIRM_SCHEMA }) },
+        requestState: out.requestState,
+      }) as never;
+    }
     // On the 2026-07-28 wire this is the identity. For a 2025-era client the SDK applies MCP's
     // legacy projection, because the protocol's output schemas have no `type: "object"` root:
     // structuredContent is wrapped as {"result": ...}, matching the wrapped schema it lists
     // (see SPEC-QUESTIONS.md). The text block always carries the result as the spec gives it.
-    return server.projectCallToolResult(call(name, args ?? {}), toolDefinitions[name as ToolName].outputSchema) as never;
+    return server.projectCallToolResult(out, toolDefinitions[name as ToolName].outputSchema) as never;
   });
 
   // Resources mirror the tools and go through the same grants, limits and audit log (spec 5.9).
@@ -122,9 +160,10 @@ export function createServer(deps: ServerDeps): Server {
     const uri = request.params.uri;
     const memory = MEMORY_URI.exec(uri);
     let result: ToolResult;
-    if (uri === 'pai://profile') result = call('memory_profile', {});
-    else if (uri === 'pai://categories') result = call('memory_categories', {});
-    else if (memory) result = call('memory_get', { id: memory[1] });
+    // Reads never ask the owner, so these always come back as results.
+    if (uri === 'pai://profile') result = call('memory_profile', {}) as ToolResult;
+    else if (uri === 'pai://categories') result = call('memory_categories', {}) as ToolResult;
+    else if (memory) result = call('memory_get', { id: memory[1] }) as ToolResult;
     else throw new ProtocolError(ProtocolErrorCode.InvalidParams, `Unknown resource: ${uri}`);
     if (result.isError) throw new ProtocolError(ProtocolErrorCode.InvalidParams, result.content[0].text, result.structuredContent);
     return { contents: [{ uri, mimeType: 'application/json', text: result.content[0].text }] };

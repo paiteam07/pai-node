@@ -3,7 +3,7 @@
 // server.ts exposes this over MCP, owner.ts drives the owner-only operations.
 import { Access } from './access.ts';
 import { classify } from './classifier.ts';
-import { blake2b, utf8 } from './crypto.ts';
+import { b64u, blake2b, constantTimeEqual, fromB64u, utf8 } from './crypto.ts';
 import { ToolError } from './errors.ts';
 import { MEMORY_ID_RE, newId } from './ids.ts';
 import {
@@ -30,12 +30,67 @@ export const LIMITS = {
   queueRetentionMs: 30 * 24 * 60 * 60 * 1000,
   rateWindowMs: 60 * 1000,
   defaultRatePerMinute: 120,
+  /** How long the owner has to answer an in-conversation confirmation (spec 5.2.5: within 10 minutes). */
+  confirmationTtlMs: 10 * 60 * 1000,
 };
 
 export class UnknownToolError extends Error {
   constructor(name: string) {
     super(`Unknown tool: ${name}`);
   }
+}
+
+/**
+ * Returned instead of a result when the node wants the owner to confirm in
+ * the conversation (spec 5.2.5). The transport turns it into an MCP
+ * input-required result holding one form-mode elicitation; the item is
+ * already in the owner's queue, so nothing is lost if no answer comes.
+ */
+export class AskOwner {
+  readonly message: string;
+  /** Opaque to the client: MAC'd, bound to the principal and the arguments, short-lived. */
+  readonly requestState: string;
+
+  constructor(message: string, requestState: string) {
+    this.message = message;
+    this.requestState = requestState;
+  }
+}
+
+/** The echoed request state failed verification, expired, or belongs to another call. */
+export class RequestStateError extends Error {
+  constructor() {
+    super('Invalid or expired requestState');
+  }
+}
+
+/** What the confirmation's request state carries. No memory content. */
+export interface ConfirmationState {
+  v: 1;
+  kind: 'propose' | 'forget';
+  /** The principal the question was asked for. */
+  principal: string;
+  /** BLAKE2b hash of the original arguments. */
+  args: string;
+  /** The waiting proposal, or the memory to forget. */
+  id: string;
+  /** The queued forget request. */
+  request?: string;
+  /** Expiry, in milliseconds since the epoch. */
+  exp: number;
+}
+
+/** The owner's answer to the elicitation, as the client returned it. */
+export interface OwnerAnswer {
+  action: 'accept' | 'decline' | 'cancel';
+  confirm?: boolean;
+}
+
+export interface CallOptions {
+  /** The request's client can show a form-mode elicitation. */
+  canAsk?: boolean;
+  /** This is the retry of a call the node answered with AskOwner. `answer` is absent if none came back. */
+  resume?: { state: ConfirmationState; answer?: OwnerAnswer };
 }
 
 export interface ProposalInput {
@@ -112,6 +167,10 @@ function proposeMessage(status: ProposeResult['status'], reasons: ProposeReason[
   }
   if (status === 'superseded') return zh ? '仅作为历史保留：用户的记忆里已有更新的内容。' : "Kept as history only: the user's memory already holds something newer.";
   return zh ? '用户没有同意保存。' : 'The user declined to save this.';
+}
+
+function hashArgs(args: Record<string, unknown>): string {
+  return b64u(blake2b(canonical(args)));
 }
 
 function parseSlot(slot: string): { category: string; key: string } {
@@ -204,7 +263,7 @@ export class PaiNode {
    * throws ToolError (spec 5.2.6). Every call is recorded in the audit log,
    * without memory content (spec 6.7).
    */
-  callTool(principal: Principal | null, name: string, rawArgs: unknown): Record<string, unknown> {
+  callTool(principal: Principal | null, name: string, rawArgs: unknown, opts: CallOptions = {}): Record<string, unknown> | AskOwner {
     if (!(TOOL_NAMES as readonly string[]).includes(name)) throw new UnknownToolError(name);
     const tool = name as ToolName;
     const who = principal?.id ?? 'anonymous';
@@ -215,6 +274,9 @@ export class PaiNode {
       const access = this.accessFor(principal);
       if (!access.listedTools().includes(tool)) throw this.notListed(tool, principal);
       const args = checkArguments(tool, rawArgs);
+      const { resume } = opts;
+      if (resume) this.checkResume(resume.state, tool, principal, args);
+      const mayAsk = opts.canAsk === true && principal !== null && principal.confirm_in_conversation !== false;
       let result: Record<string, unknown>;
       let outcome = 'ok';
       switch (tool) {
@@ -240,17 +302,33 @@ export class PaiNode {
         }
         case 'memory_propose': {
           if (typeof args.replaces === 'string') ids.push(args.replaces);
-          const r = this.submit(args as ProposalInput, { source: { kind: 'agent', id: principal!.id, name: principal!.name }, trust: { kind: 'grant', access } });
+          const r = resume
+            ? this.resumePropose(access, resume.state.id, resume.answer)
+            : this.submit(args as ProposalInput, { source: { kind: 'agent', id: principal!.id, name: principal!.name }, trust: { kind: 'grant', access } });
           ids.unshift(r.id);
           outcome = `${r.status}:${r.reasons.join(',')}`;
+          if (!resume && r.status === 'pending' && mayAsk) {
+            // The proposal is already in the queue. Ask the owner now; the retry carries the answer.
+            const waiting = this.store.getMemory(r.id)!;
+            this.audit(who, tool, ids, `${outcome}:asked`);
+            return new AskOwner(this.proposeQuestion(waiting), this.mintState({ kind: 'propose', principal: principal!.id, args: hashArgs(args), id: r.id }));
+          }
           result = r as unknown as Record<string, unknown>;
           break;
         }
         case 'memory_forget': {
           if (typeof args.id === 'string') ids.push(args.id);
-          const r = this.forget(access, args as { id?: string; slot?: string; reason?: string });
+          const r = resume
+            ? this.resumeForget(access, resume.state, resume.answer)
+            : this.forget(access, args as { id?: string; slot?: string; reason?: string });
           if (!ids.includes(r.id)) ids.push(r.id);
           outcome = `${r.status}:${r.reasons.join(',')}`;
+          // Only a plain "needs the owner" is asked in the conversation. The bulk limit always goes to the queue.
+          if (!resume && r.status === 'pending' && r.reasons[0] === 'needs_owner' && mayAsk) {
+            const request = this.store.findForgetRequest(r.id, principal!.id)!;
+            this.audit(who, tool, ids, `${outcome}:asked`);
+            return new AskOwner(this.forgetQuestion(this.store.getMemory(r.id)!.memory), this.mintState({ kind: 'forget', principal: principal!.id, args: hashArgs(args), id: r.id, request: request.id }));
+          }
           result = r as unknown as Record<string, unknown>;
           break;
         }
@@ -261,12 +339,129 @@ export class PaiNode {
       this.audit(who, tool, ids, outcome);
       return result;
     } catch (err) {
-      const code = err instanceof ToolError ? err.body.code : 'internal';
+      const code = err instanceof ToolError ? err.body.code : err instanceof RequestStateError ? 'invalid_request_state' : 'internal';
       this.audit(who, tool, ids, `error:${code}`);
-      if (err instanceof ToolError) throw err;
+      if (err instanceof ToolError || err instanceof RequestStateError) throw err;
       // Never pass internal error text (which could quote stored data) to the caller.
       throw new ToolError({ code: 'internal', message: 'The node could not complete this call.' });
     }
+  }
+
+  // ---- confirming in the conversation (spec 5.2.5) -------------------------------
+
+  /**
+   * Mints the request state for a confirmation: a MAC under a node key over
+   * the principal, a hash of the original arguments, the item and an expiry.
+   */
+  private mintState(fields: Omit<ConfirmationState, 'v' | 'exp'>): string {
+    const state: ConfirmationState = { v: 1, ...fields, exp: this.now() + LIMITS.confirmationTtlMs };
+    const body = b64u(utf8.encode(JSON.stringify(state)));
+    return `${body}.${b64u(this.store.mac(`request-state:${body}`))}`;
+  }
+
+  /** Checks the MAC and the expiry of an echoed request state. Throws RequestStateError. */
+  verifyState(token: string): ConfirmationState {
+    const dot = token.indexOf('.');
+    if (dot <= 0) throw new RequestStateError();
+    const body = token.slice(0, dot);
+    let state: ConfirmationState;
+    try {
+      if (!constantTimeEqual(fromB64u(token.slice(dot + 1)), this.store.mac(`request-state:${body}`))) throw new RequestStateError();
+      state = JSON.parse(utf8.decode(fromB64u(body))) as ConfirmationState;
+    } catch {
+      throw new RequestStateError();
+    }
+    const now = this.now();
+    if (state.v !== 1 || typeof state.exp !== 'number' || state.exp <= now || state.exp > now + LIMITS.confirmationTtlMs) throw new RequestStateError();
+    return state;
+  }
+
+  /** The state must belong to this principal, this tool and exactly these arguments. */
+  private checkResume(state: ConfirmationState, tool: ToolName, principal: Principal | null, args: Record<string, unknown>): void {
+    const kind = tool === 'memory_propose' ? 'propose' : tool === 'memory_forget' ? 'forget' : undefined;
+    if (!principal || state.kind !== kind || state.principal !== principal.id || state.args !== hashArgs(args)) throw new RequestStateError();
+  }
+
+  /** What the owner is asked: what will happen, the content quoted, and the source by its agent-view name. */
+  private proposeQuestion(rec: MemoryRecord): string {
+    const m = rec.memory;
+    const replaces = rec.internal.target !== undefined;
+    return isChinese(m.lang, m.content)
+      ? `把这条来自“${m.source.name}”的记忆保存到 ${m.category}？“${m.content}”${replaces ? ' 它会替换那里现有的记忆。' : ''}`
+      : `Save this memory from ${m.source.name} in ${m.category}? "${m.content}"${replaces ? ' It replaces the memory that is there now.' : ''}`;
+  }
+
+  private forgetQuestion(m: Memory): string {
+    return isChinese(m.lang, m.content)
+      ? `忘记这条来自“${m.source.name}”的记忆？“${m.content}”`
+      : `Forget this memory from ${m.source.name}? "${m.content}"`;
+  }
+
+  /** The normal result for a proposal that is waiting in the queue. */
+  private pendingResult(rec: MemoryRecord, access: Access): ProposeResult {
+    const m = rec.memory;
+    const reasons = rec.internal.reasons ?? [];
+    const other = reasons.includes('conflict') && rec.internal.target ? this.store.getMemory(rec.internal.target)?.memory : undefined;
+    const readable = other && other.status === 'accepted' && !isExpired(other, this.now()) && access.mayRead(other);
+    return {
+      id: m.id, status: 'pending', reasons, message: proposeMessage('pending', reasons, isChinese(m.lang, m.content)), sensitivity: m.sensitivity,
+      ...(readable && { conflicts_with: other.id }),
+      ...(rec.internal.suggested_category && { suggested_category: rec.internal.suggested_category }),
+    };
+  }
+
+  /** Applies the owner's answer to a waiting proposal (the table in spec 5.2.5). */
+  private resumePropose(access: Access, id: string, answer: OwnerAnswer | undefined): ProposeResult {
+    return this.store.tx(() => {
+      const rec = this.store.getMemory(id);
+      // Gone: the owner rejected it in the node's own interface in the meantime.
+      if (!rec) return { id, status: 'rejected', reasons: ['owner_declined'], message: proposeMessage('rejected', [], false) } as ProposeResult;
+      const m = rec.memory;
+      const zh = isChinese(m.lang, m.content);
+      if (m.status !== 'pending') {
+        // Already approved there.
+        return { id, status: 'accepted', reasons: ['owner_confirmed'], message: proposeMessage('accepted', [], zh), sensitivity: m.sensitivity } as ProposeResult;
+      }
+      if (!access.mayPropose(m.category)) {
+        throw ToolError.denied('propose', m.category, `This client may not save memories in "${m.category}". The user can allow it for this client in PAI.`);
+      }
+      if (answer?.action === 'accept' && answer.confirm === true) {
+        const superseded = this.acceptRecord(rec, true);
+        return { id, status: 'accepted', reasons: ['owner_confirmed'], message: proposeMessage('accepted', [], zh), sensitivity: m.sensitivity, ...(superseded && { supersedes: superseded }) } as ProposeResult;
+      }
+      if (answer?.action === 'decline' || answer?.action === 'accept') {
+        this.store.deleteMemory(id);
+        return { id, status: 'rejected', reasons: ['owner_declined'], message: proposeMessage('rejected', [], zh), sensitivity: m.sensitivity } as ProposeResult;
+      }
+      // Cancelled, or no answer: it stays in the queue.
+      return this.pendingResult(rec, access);
+    });
+  }
+
+  /** Applies the owner's answer to a forget request (the table in spec 5.2.5). */
+  private resumeForget(access: Access, state: ConfirmationState, answer: OwnerAnswer | undefined): ForgetResult {
+    return this.store.tx(() => {
+      const request = state.request ? this.store.getForgetRequest(state.request) : undefined;
+      const rec = this.store.getMemory(state.id);
+      if (!rec || rec.memory.status !== 'accepted' || isExpired(rec.memory, this.now()) || !access.mayRead(rec.memory)) {
+        if (request) this.store.deleteForgetRequest(request.id);
+        throw ToolError.notFound();
+      }
+      const m = rec.memory;
+      const zh = isChinese(m.lang, m.content);
+      const kept: ForgetResult = { id: m.id, status: 'kept', reasons: ['owner_declined'], message: zh ? '用户选择保留这条记忆。' : 'The user chose to keep this memory.' };
+      // No request left: the owner already said no in the node's own interface.
+      if (!request) return kept;
+      if (answer?.action === 'accept' && answer.confirm === true) {
+        this.forgetRecord(rec, access.principal!.id, 'owner_confirmed', false);
+        return { id: m.id, status: 'forgotten', reasons: ['owner_confirmed'], message: zh ? '已在所有设备上忘记。' : 'Forgotten on every device.', devices_notified: 0 } as ForgetResult;
+      }
+      if (answer?.action === 'decline' || answer?.action === 'accept') {
+        this.store.deleteForgetRequest(request.id);
+        return kept;
+      }
+      return { id: m.id, status: 'pending', reasons: request.reasons, message: zh ? '需要用户在 PAI 中确认后才会忘记。' : "Waiting for the user's confirmation in PAI before it is forgotten." } as ForgetResult;
+    });
   }
 
   private notListed(tool: ToolName, principal: Principal | null): ToolError {
@@ -667,7 +862,7 @@ export class PaiNode {
       }
       reasons = ['bulk_limit'];
     }
-    // In-conversation confirmation (spec 5.2.5) is not implemented, so the request waits in the owner's queue.
+    // The request waits in the owner's queue. callTool also asks in the conversation when the client can.
     if (!this.store.findForgetRequest(m.id, principal.id)) {
       this.store.putForgetRequest({ id: newId('fgr', this.now()), memory_id: m.id, principal: principal.id, ...(args.reason !== undefined && { reason: args.reason }), reasons, created_at: timestamp(this.now()) });
     }

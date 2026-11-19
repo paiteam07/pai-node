@@ -54,9 +54,9 @@ function setUp(): { home: string; node: OpenNode; assistantKey: string; readerKe
 }
 
 /** Sends one raw JSON-RPC request to a fresh server process and returns the first response line. */
-function raw(home: string, request: object): Promise<any> {
+function raw(home: string, request: object, clientKey?: string): Promise<any> {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [CLI, 'serve'], { env: { PAI_NODE_HOME: home, PATH: process.env.PATH ?? '' }, stdio: ['pipe', 'pipe', 'ignore'] });
+    const child = spawn(process.execPath, [CLI, 'serve'], { env: { PAI_NODE_HOME: home, PATH: process.env.PATH ?? '', ...(clientKey && { PAI_CLIENT_KEY: clientKey }) }, stdio: ['pipe', 'pipe', 'ignore'] });
     let buffer = '';
     const timer = setTimeout(() => { child.kill(); reject(new Error('no response')); }, 10_000);
     child.stdout.on('data', (chunk) => {
@@ -249,6 +249,92 @@ describe('MCP over stdio', () => {
     const again = await connect(home, assistantKey);
     checked('memory_categories', await again.callTool({ name: 'memory_categories', arguments: {} }));
     assert.equal(node.owner.backups().length, 1, 'not a second one on the same day');
+    node.store.close();
+  });
+
+  for (const era of ['2026-07-28', '2025-11-25'] as const) {
+    it(`asks the owner inside the conversation through MCP elicitation (${era})`, async () => {
+      const home = tempHome();
+      const node = initNode(home, 'file');
+      const writer = node.owner.addAgent('Writer', [{ category: 'preference.*', actions: ['read', 'propose'] }, { category: 'relationship.*', actions: ['read', 'propose'], max_sensitivity: 'high' }]);
+      const reader = node.owner.addAgent('Reader', [{ category: 'preference.*', actions: ['read'] }]);
+
+      // A client that can show a form, with a scripted owner behind it.
+      const seen: any[] = [];
+      let reply: { action: 'accept' | 'decline' | 'cancel'; content?: { confirm: boolean } } = { action: 'accept', content: { confirm: true } };
+      const elicitingClient = async (key: string) => {
+        const client = new Client({ name: 'pai-node-tests', version: '0.0.0' }, { capabilities: { elicitation: { form: {} } }, ...(era === '2026-07-28' && { versionNegotiation: { mode: { pin: era } } }) });
+        client.setRequestHandler('elicitation/create', async (request) => {
+          seen.push(request.params);
+          return reply;
+        });
+        await client.connect(new StdioClientTransport({ command: process.execPath, args: [CLI, 'serve'], env: { PAI_NODE_HOME: home, PATH: process.env.PATH ?? '', PAI_CLIENT_KEY: key }, stderr: 'ignore' }));
+        clients.push(client);
+        assert.equal(client.getNegotiatedProtocolVersion(), era);
+        return client;
+      };
+      const unwrap = (name: string, result: any) => {
+        const structured = era === '2026-07-28' ? result.structuredContent : result.structuredContent.result;
+        assertMatchesOutputSchema(name, structured);
+        return structured;
+      };
+      const client = await elicitingClient(writer.clientKey);
+
+      // A high-sensitivity proposal: the owner is asked, says yes, and it is saved as confirmed.
+      const manager = { category: 'relationship.work', content: "The user's manager is Alice." };
+      const saved = unwrap('memory_propose', await client.callTool({ name: 'memory_propose', arguments: manager }));
+      assert.deepEqual([saved.status, saved.reasons], ['accepted', ['owner_confirmed']]);
+      assert.equal(seen.length, 1);
+      assert.equal(seen[0].message, 'Save this memory from Writer in relationship.work? "The user\'s manager is Alice."');
+      assert.deepEqual(seen[0].requestedSchema.required, ['confirm']);
+      assert.deepEqual(Object.keys(seen[0].requestedSchema.properties), ['confirm']);
+      assert.equal(seen[0].requestedSchema.properties.confirm.type, 'boolean');
+      assert.equal(node.owner.getMemory(saved.id).memory.confirmed, true);
+
+      // The owner says no: rejected and deleted.
+      reply = { action: 'accept', content: { confirm: false } };
+      const refused = unwrap('memory_propose', await client.callTool({ name: 'memory_propose', arguments: { ...manager, content: "The user's manager is Bo." } }));
+      assert.deepEqual([refused.status, refused.reasons], ['rejected', ['owner_declined']]);
+      // The owner dismisses the question: it waits in the queue.
+      reply = { action: 'cancel' };
+      const waiting = unwrap('memory_propose', await client.callTool({ name: 'memory_propose', arguments: { ...manager, content: "The user's manager is Cy." } }));
+      assert.deepEqual([waiting.status, waiting.reasons], ['pending', ['high_sensitivity']]);
+      assert.deepEqual(node.owner.queue().pending.map((r) => r.memory.id), [waiting.id]);
+      // An ordinary memory is saved without any question.
+      const tea = unwrap('memory_propose', await client.callTool({ name: 'memory_propose', arguments: { category: 'preference.food', content: 'The user likes tea.' } }));
+      assert.equal(tea.status, 'accepted');
+      assert.equal(seen.length, 3);
+
+      // Forgetting another source's memory: asked, declined, then confirmed.
+      const other = await elicitingClient(reader.clientKey);
+      reply = { action: 'decline' };
+      const kept = unwrap('memory_forget', await other.callTool({ name: 'memory_forget', arguments: { id: tea.id } }));
+      assert.deepEqual([kept.status, kept.reasons], ['kept', ['owner_declined']]);
+      assert.equal(seen[3].message, 'Forget this memory from Writer? "The user likes tea."');
+      reply = { action: 'accept', content: { confirm: true } };
+      const forgotten = unwrap('memory_forget', await other.callTool({ name: 'memory_forget', arguments: { id: tea.id } }));
+      assert.deepEqual([forgotten.status, forgotten.reasons], ['forgotten', ['owner_confirmed']]);
+      assert.deepEqual(node.owner.tombstones().map((x) => x.id), [tea.id]);
+
+      // The owner can turn the questions off for one agent.
+      node.owner.setConfirmInConversation('Writer', false);
+      const quiet = unwrap('memory_propose', await client.callTool({ name: 'memory_propose', arguments: { ...manager, content: "The user's manager is Di." } }));
+      assert.equal(quiet.status, 'pending');
+      assert.equal(seen.length, 5, 'no further question was asked');
+      node.store.close();
+    });
+  }
+
+  it('rejects a forged request state with a protocol error', async () => {
+    const { home, node, assistantKey } = setUp();
+    const envelope = { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': { elicitation: { form: {} } }, 'io.modelcontextprotocol/clientInfo': { name: 'raw', version: '0' } };
+    const response = await raw(home, {
+      jsonrpc: '2.0', id: 1, method: 'tools/call',
+      params: { name: 'memory_propose', arguments: { category: 'preference.food', content: 'The user likes tea.' }, requestState: 'Zm9yZ2Vk.Zm9yZ2Vk', inputResponses: { confirm: { action: 'accept', content: { confirm: true } } }, _meta: envelope },
+    }, assistantKey);
+    assert.equal(response.error.code, -32602);
+    assert.equal(response.error.message, 'Invalid or expired requestState');
+    assert.equal(node.owner.listMemories().length, 0);
     node.store.close();
   });
 

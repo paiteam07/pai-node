@@ -107,6 +107,11 @@ export interface Principal {
   always_ask: boolean;
   /** False once the owner revoked the client key. */
   has_key: boolean;
+  /**
+   * False if the owner turned off in-conversation confirmation for this agent
+   * (spec 5.2.5). Its items then always go to the queue. Absent means on.
+   */
+  confirm_in_conversation?: boolean;
 }
 
 export interface ForgetRequest {

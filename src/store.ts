@@ -126,6 +126,11 @@ export class Store {
     }
   }
 
+  /** A MAC under a node key (keyed BLAKE2b-256). The key never leaves the store. */
+  mac(data: string): Uint8Array {
+    return blake2b(data, this.keys.state);
+  }
+
   // ---- settings -----------------------------------------------------------
 
   getSetting<T>(key: string): T | undefined {
