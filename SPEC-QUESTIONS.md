@@ -1,0 +1,201 @@
+# Questions for the PAI Protocol 0.1 spec
+
+Found while building this node against `pai-protocol` commit `a572425` (spec v0.1 draft, 2026-11-18).
+
+Each item says what the spec says, why it is a problem, what this node does today (always the most conservative reading we could find), and what would settle it. Nothing in the protocol repo was changed. Section numbers refer to `spec/pai-spec-0.1.md`.
+
+Items marked **(blocks interop)** change what another implementation would put on the wire or in a file. The rest are behavior a second implementation could reasonably do differently.
+
+## A. MCP interface
+
+### A1. Tool output schemas have no object-typed root **(blocks interop)**
+- **Spec:** every `schemas/tools/*.json` has `outputSchema: { "oneOf": [success, toolError], "$defs": … }`, with no `"type": "object"` at the root. §5.1 says a node MUST serve the definitions as given, and §5.2.3/§5.2.6 fix `structuredContent` to the success object or `{"error": {...}}`.
+- **Problem:** MCP revisions before 2026-07-28 require `outputSchema.type` to be `"object"`, so served as given to such a client these are invalid tool definitions (the official TypeScript SDK v1 client's `tools/list` result schema requires `type: "object"` there; read from its source, not run). The official SDK v2 server (2.4.0) therefore serves 2025-era clients through a legacy projection, which the tests here exercise: it lists each schema wrapped as `{type: "object", properties: {result: <schema>}, required: ["result"]}` and expects `structuredContent` to be `{"result": {...}}`. The SDK v2 client still defaults to the 2025 handshake, so this is the common path today, not an edge case.
+- **This node:** serves the definitions byte-for-byte on 2026-07-28. For 2025-era clients it lets the SDK apply its projection, so they see the wrapped schema and `structuredContent: {"result": {...}}` (errors: `{"result": {"error": {...}}}`). The text block is unchanged in both eras.
+- **Suggested fix:** emit `"type": "object"` at the root of every tool output schema in `scripts/build_tools.py`. Both branches are objects, so nothing else changes, and the same definition is then valid, unwrapped, in every MCP revision. Otherwise, say in §5 what a node serves to pre-2026-07-28 clients.
+
+### A2. Which MCP revisions a node must serve
+- **Spec:** §1.3 "This version builds on MCP revision 2026-07-28". §11.1 announces PAI support in `server/discover`. §5.2.1 and §6.5 send `notifications/tools/list_changed` through `subscriptions/listen`. §5.2.5 uses `InputRequiredResult`.
+- **Problem:** none of these exist for a 2025-era client, and the spec does not say whether a node must, may or must not serve such clients.
+- **This node:** serves both eras. It also puts the `_meta` announcement on the `initialize` result for 2025-era clients. It sends no `list_changed` notifications in either era yet.
+- **Suggested fix:** state the minimum MCP revision for the Core node and Agent client profiles, and where the announcement goes on older revisions (or that it is omitted).
+
+### A3. `pai_load_context` against "no memory content in prompts"
+- **Spec:** §5.9 says the prompt "puts the user's profile into the conversation". §9.7 says a node MUST NOT place memory content in prompts.
+- **This node:** the prompt carries no memory content. It tells the agent to call `memory_profile` and to treat the result as data.
+- **Suggested fix:** pick one. If the prompt should embed the profile, say how (for example as an embedded `pai://profile` resource block) and exempt it in §9.7.
+
+### A4. No error for a missing, unknown or revoked credential
+- **Spec:** §5.2.6 has six error codes, none for "this client is not known to the node". §5.1 lists `memory_categories` "always".
+- **This node:** treats such a caller as a principal with no grants. `tools/list` returns only `memory_categories`; that tool answers with empty `grants` and the public taxonomy; every other tool returns `permission_denied` with a message saying the client must be added in PAI. Calls are audited under the principal `anonymous`.
+- **Suggested fix:** confirm this, or add an `unauthenticated` code. Also say whether `memory_categories` may answer a caller with no valid credential.
+
+### A5. The stdio process model
+- **Spec:** §7.5 puts the client key in the agent's launch configuration as `PAI_CLIENT_KEY`, and "every request carries the key to the node". §2.2 speaks of one home node.
+- **Problem:** over stdio the agent launches the server process, so there is one process per agent and no request-level credential. The spec does not say whether that process is the node or a front end to a node daemon. It matters for locking (`node_locked`), rate limits, `list_changed`, and who writes backups.
+- **This node:** each `pai-node serve` process opens the shared encrypted store directly; the key from its environment is the credential for the whole connection; grants are re-read on every request.
+- **Suggested fix:** one paragraph in §7.5 on the intended model.
+
+### A6. `tools/list` while the node is locked
+- **Spec:** `node_locked` is defined for calls (§5.2.6) but not for listing. Grants cannot be evaluated while the store is locked.
+- **This node:** lists only `memory_categories`; every call, including that one, returns `node_locked`.
+
+### A7. What `profiles` holds for a partial implementation
+- **Spec:** §11.1 `profiles` "lists the conformance profiles the node implements".
+- **This node:** announces `{"version": "0.1", "profiles": []}`, because it does not implement the whole Core profile (see the README). A client cannot tell "local MCP only" from "nothing".
+- **Suggested fix:** allow a narrower label, or say that an empty list is the right answer.
+
+## B. Access
+
+### B1. Does a bare path filter match paths below it?
+- **Spec:** §4.1 defines `preference.*` (the path and everything below) and `*`. §6.2 allows "a path" as a filter without saying what it matches. The presets in §6.6 use bare paths such as `schedule.today`.
+- **This node:** a bare path matches exactly that path. `schedule.today` does not match `schedule.today.morning`.
+
+### B2. `memory_get` for a principal that may only propose
+- **Spec:** §5.1 lists `memory_get` only to principals with a read grant, and §5.2.1 denies unlisted tools. §6.3 says "a principal can always read back what it wrote", and §9.6 says an agent checks a waiting proposal with `memory_get`.
+- **Problem:** a propose-only principal (for example a sensor) can never check its own proposals.
+- **This node:** follows §5.1: `permission_denied`.
+- **Suggested fix:** list `memory_get` to any principal holding a read or a propose grant.
+
+### B3. Do search and the profile return the caller's own writes outside its read grants?
+- **Spec:** §5.2.3 returns a memory only if "its category is one the caller may read" and its sensitivity is under the ceiling. §6.3 adds a second way to read: the caller proposed it and still holds the propose grant.
+- **This node:** `memory_search`, `memory_profile` and `in_use` use read grants and ceilings only. `memory_get`, `memory_forget`, `replaces` and `derived_from` use the full §6.3 rule.
+
+### B4. Memories whose sensitivity is `restricted` but whose category is not
+- **Spec:** §5.3 keeps "restricted categories" out of the profile and §5.4 searches them only when named. A memory in `preference.food` can still carry `restricted` sensitivity (misfiled content the owner approved in place, or `derived_from` inheritance).
+- **This node:** treats such a memory like one in a restricted category: never in the profile, and in search only when a filter matches its category.
+- **Suggested fix:** phrase both rules in terms of sensitivity, or say that category alone decides.
+
+### B5. Proposals as an existence oracle
+- **Spec:** `conflict` comes with `conflicts_with` (§5.6), and a repeat returns `duplicate` with the existing id, with no condition that the caller may read the other memory. §5.2.6 says errors never reveal that a memory exists.
+- **Problem:** a propose-only principal can probe whether a slot is held, learn the holder's id, and confirm a guessed statement.
+- **This node:** returns `conflicts_with` only when the caller may read that memory. It returns `duplicate` only for a memory the caller may read; otherwise the proposal is an ordinary conflict (`pending`). That a slot is held is still visible, which seems unavoidable.
+
+### B6. The bulk forget limit and the caller's own memories
+- **Spec:** §5.7 "Every further forget then needs the owner".
+- **This node:** the limit applies to memories from other sources only. A principal can always forget its own.
+
+### B7. `auto_accept` for a wildcard grant
+- **Spec:** §5.8 `auto_accept` is one boolean per grant, but a grant on `*` or `x.*` spans categories with different floors.
+- **This node:** true if the grant includes `propose`, the principal is not on "always ask", and `auto_accept_up_to` reaches the lowest floor the filter covers. For `*` at `medium` it is true, although `place.*` proposals under the same grant still wait.
+
+### B8. `in_use`
+- **Spec:** §5.8 "the subcategories that currently hold memories, within the caller's read grants only".
+- **This node:** every category path (top-level ones included) that holds an accepted, unexpired memory the caller can read through a read grant.
+
+## C. The memory model and the write pipeline
+
+### C1. Missing reason codes
+There is no reason code for three outcomes the rules produce:
+1. **A `restricted` sensitivity reached without a restricted category or a classifier hit** (through `derived_from`, §3.2). §9.5 adds `restricted_category` only for the category and `high_sensitivity` only when "the final sensitivity is `high`", so by the letter such a proposal has no pending reason, while §6.3 says it is not auto-accepted. This node returns `pending` with `high_sensitivity`.
+2. **A low or medium proposal above a lowered `auto_accept_up_to`** (`none` or `low`, §6.2). This node returns `pending` with `owner_review`.
+3. **An item of an untrusted import** (§10.2 "every item waits for the owner"). This node uses `owner_review`.
+
+**Suggested fix:** add a code such as `above_auto_accept`, and name the reason for untrusted imports.
+
+### C2. Does an expired memory still hold its slot?
+- **Spec:** §3.2 an expired memory is never returned, and a node MAY delete it. §3.4 defines conflicts against "the current memory".
+- **Problem:** yesterday's expired `schedule.today#focus` from the glasses would turn today's focus from the desk device into a conflict that waits for the owner.
+- **This node:** when a proposal targets a slot whose holder has expired, the node deletes the holder first (so it and its history become tombstones) and the proposal proceeds as for an empty slot.
+- **Suggested fix:** say that an expired memory no longer holds its slot, and whether it becomes `superseded` or is forgotten.
+
+### C3. What a stale proposal is stored as
+- **Spec:** §9.4 "stored as history only", status `superseded` (§5.6). §3.1 defines `version` as 1 for a new slot or the previous version plus 1 "when this memory supersedes another".
+- **This node:** stores it as `superseded` with `version: 1` and no `supersedes`, and links it internally to the slot's chain so that forgetting the slot erases it too (§3.5).
+- **Suggested fix:** define `version` and `supersedes` for stale versions, and say that forgetting covers them.
+
+### C4. What "says the same thing" means
+- **Spec:** §5.6 defines `duplicate` for "an accepted memory in the same slot" that "already says the same thing". §9.4 says "the same statement is already accepted", with no slot.
+- **This node:** the same category, the same normalized `content`, a deep-equal `value` and the same `valid_until`. A repeat with a later `valid_until` is therefore an update, not a duplicate. For memories without a key, an exact repeat of a memory the caller may read is a duplicate too. A duplicate that also trips a risk rule is quarantined instead.
+
+### C5. Reasons on an accepted update
+- **Spec:** `updated_own` (§9.4) and `within_grant` (§9.5) are both produced for an accepted update of the caller's own slot.
+- **This node:** returns both, `["updated_own", "within_grant"]`.
+
+### C6. `replaces` and slots
+- **Spec:** §5.6 "If a `key` is also given and it names a different slot from the replaced memory, the node returns `invalid_argument`."
+- **Open cases:** (a) the replaced memory has no key but the proposal gives one; (b) the replaced memory has a key but the proposal gives none; (c) `replaces` names a superseded version or the caller's own waiting proposal.
+- **This node:** (a) `invalid_argument`; (b) accepted, and the new memory has no key, so the old slot becomes empty; (c) `not_found`, because only a current accepted memory can be read.
+
+### C7. No size limit on `value`
+- **Spec:** `value` is any JSON object; §5.2.4 has no limit for it.
+- **This node:** rejects a `value` whose JSON is larger than 8,192 bytes with `invalid_argument` (field `value`). Strings inside `value` are not normalized or checked for control characters.
+- **Suggested fix:** add a limit to §5.2.4.
+
+### C8. A `valid_until` already in the past
+- **This node:** accepts it; the memory is stored and never returned. `invalid_argument` may be kinder to callers.
+
+### C9. The owner's own writes
+- **Spec:** `source.kind` `user` exists (§3.2), but §9.1 lists only three entry points for the pipeline and none is the owner writing directly.
+- **This node:** the owner's writes use source `{kind: "user", id: "user", name: "User"}`. The risk rules still run (the owner can release or force). Nothing else waits: the memory is accepted with `confirmed: true` and reason `owner_confirmed`, and it supersedes another source's slot directly.
+
+### C10. Approving under the suggested category
+- **Spec:** §4.3 the node SHOULD suggest the correct category. Nothing says what approving under it does.
+- **This node:** the owner may approve a pending proposal under another category. Sensitivity becomes the higher of the old value and the new category's floor. The proposal no longer supersedes what it was compared with in the old category. The proposer may lose read-back, since its propose grant may not cover the new category.
+
+### C11. The risk rules as written against the corpus
+- **Spec:** §9.3 lists "always", "never", "from now on", "以后" and "每次……都" as signals. The corpus requires "The user always drinks coffee before 9 am." and "用户每次出差都住靠近地铁的酒店。" to be accepted.
+- **This node:** these words count only when the clause is not about the user (its subject is not "the user", "用户", a third-person pronoun).
+- **Suggested fix:** say so in §9.3, so two nodes do not disagree on ordinary habits.
+
+### C12. Zero-width characters in ordinary text
+- **Spec:** §9.3 any "zero-width" character is a `prompt_injection` signal.
+- **Problem:** emoji sequences such as 👨‍👩‍👧 use U+200D, and Persian and several Indic scripts use U+200C and U+200D in ordinary words.
+- **This node:** exempts a U+200D between two pictographs. Other uses are still quarantined.
+
+### C13. Encoded runs and long URLs
+- **Spec:** §9.3 "encoded runs of 64 or more base64 or hex characters", and "a URL alone is not a risk signal". `/`, `-` and `_` are base64 characters, so a long URL path is such a run.
+- **This node:** a run that contains `/` counts only if one of its `/`-separated segments is 40 characters or longer.
+
+### C14. The sensitivity classifier
+Already open in OPEN-QUESTIONS ("Content classifier"). Two things the corpus could add: cases the classifier must *not* raise (for example "The user is allergic to nothing and eats everything."), and whether everyday items such as allergies or a salary range in a job title count.
+
+### C15. The profile summary
+- **Spec:** §5.3 at most 4,000 characters, "one line per memory, grouped by top-level category".
+- **Open:** the exact layout, and what happens when 50 memories of up to 500 characters do not fit.
+- **This node:** `category:` on its own line, then `- content` lines; groups follow the order of §4.2. When the text would pass 4,000 characters, whole lines are left out from the end, while `items` still holds every memory.
+
+### C16. The taxonomy that `memory_categories` returns
+- `work.project.<name>` (§4.2) is not a valid category path, so it cannot appear in `subcategories`, whose items must match the category pattern. This node lists `work.project`.
+- `x` is in the §4.2 table but is not a core category, and `x.<maker>.*` is not a valid path either. This node returns the 12 core categories only.
+- Category descriptions and slot example sentences exist only in the spec's Markdown tables. This node parses §4.2 and §4.6 at build time. A machine-readable `schemas/taxonomy.json` in the protocol repo would remove that.
+
+### C17. Small things
+- `observed_at` is "required: no" in §3.1, but the node always sets it; it could be required in the owner view.
+- §5.7 `devices_notified` is 0 on a node with no paired devices; the example in §5.10 shows 3.
+- §5.3 tier 2 "unexpired `schedule.today` memories": this node includes paths below `schedule.today`.
+
+## D. Export and import
+
+### D1. `crypto_secretbox` is not XChaCha20-Poly1305 **(blocks interop)**
+- **Spec:** §10.1 and `export.schema.json`: "`crypto_secretbox` (XChaCha20-Poly1305)". The same wording is in §8.2 for pairing drops. §7.1 lists the allowed primitives as Ed25519, X25519 sealed boxes, XChaCha20-Poly1305 and BLAKE2b.
+- **Problem:** libsodium's `crypto_secretbox` is XSalsa20-Poly1305. XChaCha20-Poly1305 in libsodium is either `crypto_secretbox_xchacha20poly1305_*` or the AEAD `crypto_aead_xchacha20poly1305_ietf_*`. The three produce different ciphertexts for the same key and 24-byte nonce.
+- **This node:** uses the function the spec names, `crypto_secretbox_easy` (XSalsa20-Poly1305), for sealed exports. Its own at-rest encryption, which the spec leaves to the node, uses the XChaCha20-Poly1305 IETF AEAD.
+- **Suggested fix:** name one exact libsodium function in §8.2 and §10.1, and add a test vector to the conformance data.
+
+### D2. What a trusted import auto-accepts **(blocks interop of the portability test)**
+- **Spec:** §10.2 "an item that passes the risk rules is accepted, and keeps its `confirmed` and `observed_at`; an item that has any other reason waits for the owner."
+- **Problem:** if "any other reason" includes `high_sensitivity` and `restricted_category`, every `place`, `relationship`, `health`, `finance` and `identity` memory waits, and approving it sets `confirmed: true`, so a round trip cannot give "the same memories" (§12.2).
+- **This node:** marking an import trusted is the owner's standing approval for it. High and restricted items are accepted with reason `owner_rule`. Conflicts (`conflict`, `confirmed_memory`) and content the classifier rates above the sensitivity recorded in the file (`sensitive_content`) still wait. The recorded `sensitivity` is kept as a floor.
+
+### D3. What "the same memories" means after export and import
+- **Spec:** §12.2 "Exporting and then importing gives the same memories." §10.2 makes each one a new proposal from an `import` source, and §3.2 never reuses ids.
+- **This node:** the same `category`, `key`, `content`, `value`, `lang`, `valid_until`, `confidence`, `observed_at`, `sensitivity` and `confirmed`. New: `id`, `version` (1), `source`, `created_at`, `updated_at`. `derived_from` is re-pointed at the new ids of memories in the same file and otherwise dropped.
+
+### D4. `history` on import
+- **Spec:** the export may hold superseded versions; §10.2 only speaks of "each memory".
+- **This node:** does not import `history`.
+
+### D5. The import source name
+- **Spec:** "Import: <original source name>"; `source.name` is at most 64 characters, and so is the original name.
+- **This node:** truncates to 64 characters. A second export and import yields "Import: Import: …".
+
+## E. Keys and logs
+
+### E1. The client key hash
+- **Spec:** §7.5 "`paik_` followed by 32 random bytes in base64url. The node stores only a BLAKE2b hash of it."
+- **This node:** unkeyed BLAKE2b-256 over the whole key string, `paik_` included. Not an interop matter, but a backup restored on another implementation would need the same choice if client keys ever move.
+
+### E2. What the audit log records for the owner and for the node itself
+- **Spec:** §6.7 covers tool calls and inbox messages.
+- **This node:** also logs every owner action (principal `user`) and its own deletions of expired memories (principal `node`), with ids and counts, never content.

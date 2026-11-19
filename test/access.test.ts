@@ -200,6 +200,9 @@ describe('restricted categories', () => {
     const profile = t.call(doctor, 'memory_profile', { limit: 50 });
     assert.deepEqual(profile.items.map((m: any) => m.id), [pref.id]);
     for (const text of ['six hours', 'gadgets', 'diabetes']) assert.ok(!profile.summary.includes(text));
+    // Nor does it turn up in a search that names no category; it does when its category is named.
+    assert.deepEqual(t.call(doctor, 'memory_search', { query: 'diabetes sugar' }).items, []);
+    assert.deepEqual(t.call(doctor, 'memory_search', { query: 'diabetes sugar', categories: ['preference.food'] }).items.map((h: any) => h.memory.id), [misfiled.id]);
     assert.equal(t.call(doctor, 'memory_get', { id: sleep.id }).memory.id, sleep.id, 'still reachable by id');
     assert.equal(t.call(doctor, 'memory_get', { id: money.id }).memory.id, money.id);
   });

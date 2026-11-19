@@ -338,8 +338,9 @@ export class PaiNode {
       }
       inScope = (m) => usable.some((f) => filterMatches(f, m.category));
     } else {
-      // Restricted categories are searched only when a filter names them.
-      inScope = (m) => !isRestrictedCategory(m.category);
+      // Restricted categories are searched only when a filter names them. The same goes for a memory
+      // whose content was classified `restricted` in another category (see SPEC-QUESTIONS.md).
+      inScope = (m) => !isRestrictedCategory(m.category) && m.sensitivity !== 'restricted';
     }
     const sinceMs = args.since !== undefined ? Date.parse(args.since) : undefined;
     const queryTokens = tokens(args.query);
