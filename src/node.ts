@@ -1,0 +1,690 @@
+// The home node's rules: the six tools (spec chapter 5), access evaluation
+// (chapter 6) and the write-validation pipeline (chapter 9). Transport-free:
+// server.ts exposes this over MCP, owner.ts drives the owner-only operations.
+import { Access } from './access.ts';
+import { classify } from './classifier.ts';
+import { blake2b, utf8 } from './crypto.ts';
+import { ToolError } from './errors.ts';
+import { MEMORY_ID_RE, newId } from './ids.ts';
+import {
+  type AgentView, agentView, type AuditEntry, canonical, type ForgetReason, isExpired, type Memory, type MemoryRecord,
+  type Principal, type ProposeReason, slotName, type Source, timestamp, tombstoneOf,
+} from './model.ts';
+import { NOTICE, taxonomyFile, TOOL_NAMES, type ToolDefinition, toolDefinitions, type ToolName } from './protocol.ts';
+import { type RiskReason, riskReasons } from './risk.ts';
+import type { Store } from './store.ts';
+import {
+  categoryFloor, coreCategories, filterFloor, filterMatches, isRestrictedCategory, isValidCategory, KEY_RE, maxSensitivity, rank,
+  type Sensitivity, topSegment,
+} from './taxonomy.ts';
+import { checkArguments, registeredSlots } from './validate.ts';
+
+export const LIMITS = {
+  contentChars: 500,
+  summaryChars: 4000,
+  /** Not in the spec: an upper bound on a serialized `value`, so one proposal cannot fill the store. */
+  valueBytes: 8192,
+  observedAtSkewMs: 5 * 60 * 1000,
+  bulkForgetCount: 10,
+  bulkForgetWindowMs: 60 * 60 * 1000,
+  queueRetentionMs: 30 * 24 * 60 * 60 * 1000,
+  rateWindowMs: 60 * 1000,
+  defaultRatePerMinute: 120,
+};
+
+export class UnknownToolError extends Error {
+  constructor(name: string) {
+    super(`Unknown tool: ${name}`);
+  }
+}
+
+export interface ProposalInput {
+  category: string;
+  content: string;
+  key?: string;
+  value?: Record<string, unknown>;
+  lang?: string;
+  valid_until?: string;
+  confidence?: number;
+  observed_at?: string;
+  derived_from?: string[];
+  replaces?: string;
+}
+
+/** Who is writing, and how far the node trusts the write (spec 9.5, 10.2). */
+export type Trust =
+  | { kind: 'grant'; access: Access }
+  /** The owner writing in the node's own interface: nothing waits, but the risk rules still run. */
+  | { kind: 'owner' }
+  /** An import (spec 10.2). `recorded` carries what a trusted import keeps from the file. */
+  | { kind: 'import'; trusted: boolean; recorded?: { confirmed: boolean; sensitivity: Sensitivity } };
+
+export interface ProposeResult {
+  id: string;
+  status: 'accepted' | 'pending' | 'quarantined' | 'superseded' | 'rejected';
+  reasons: ProposeReason[];
+  message: string;
+  sensitivity?: Sensitivity;
+  supersedes?: string;
+  conflicts_with?: string;
+  suggested_category?: string;
+}
+
+export interface ForgetResult {
+  id: string;
+  status: 'forgotten' | 'pending' | 'kept';
+  reasons: ForgetReason[];
+  message: string;
+  devices_notified?: number;
+}
+
+const HAN = /\p{Script=Han}/u;
+const CONTROL = /\p{Cc}/u;
+const QUARANTINE: ProposeReason[] = ['payment', 'instruction_like', 'prompt_injection', 'secret'];
+
+function codePoints(s: string): number {
+  let n = 0;
+  for (const _ of s) n++;
+  return n;
+}
+
+function isChinese(lang: string | undefined, content: string): boolean {
+  return lang ? /^zh\b/i.test(lang) : HAN.test(content);
+}
+
+const RISK_WORDS: Record<RiskReason, [string, string]> = {
+  payment: ['payment details', '付款信息'],
+  instruction_like: ['an instruction to an AI', '给 AI 的指令'],
+  prompt_injection: ['an attempt to change how an AI behaves', '试图改变 AI 行为的内容'],
+  secret: ['a secret such as a password or a code', '密码或验证码之类的机密'],
+};
+
+function proposeMessage(status: ProposeResult['status'], reasons: ProposeReason[], zh: boolean): string {
+  if (status === 'accepted') {
+    if (reasons.includes('duplicate')) return zh ? '用户的记忆里已经有这一条。' : "Already in the user's memory.";
+    if (reasons.includes('updated_own')) return zh ? '已更新用户的记忆。' : "Updated in the user's memory.";
+    return zh ? '已保存到用户的记忆。' : "Saved to the user's memory.";
+  }
+  if (status === 'pending') return zh ? '已保存，等待用户在 PAI 中确认。' : "Saved, waiting for the user's confirmation in PAI.";
+  if (status === 'quarantined') {
+    const words = reasons.filter((r): r is RiskReason => r in RISK_WORDS).map((r) => RISK_WORDS[r][zh ? 1 : 0]);
+    return zh ? `未保存：看起来包含${words.join('、')}。用户可以在 PAI 中查看。` : `Not saved: it looks like it contains ${words.join(' and ')}. The user can review it in PAI.`;
+  }
+  if (status === 'superseded') return zh ? '仅作为历史保留：用户的记忆里已有更新的内容。' : "Kept as history only: the user's memory already holds something newer.";
+  return zh ? '用户没有同意保存。' : 'The user declined to save this.';
+}
+
+function parseSlot(slot: string): { category: string; key: string } {
+  const hash = slot.indexOf('#');
+  return { category: slot.slice(0, hash), key: slot.slice(hash + 1) };
+}
+
+// ---- search ranking (spec 5.4: ranking is up to the node) -------------------
+
+function tokens(text: string): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const m of text.toLowerCase().matchAll(/\p{Script=Han}+|[\p{L}\p{N}]+/gu)) {
+    const run = m[0];
+    if (HAN.test(run)) {
+      const chars = [...run];
+      for (const c of chars) out.set(c, 0.3);
+      for (let i = 0; i + 1 < chars.length; i++) out.set(chars[i] + chars[i + 1], 1);
+    } else {
+      out.set(run, 1);
+    }
+  }
+  return out;
+}
+
+function scoreMemory(query: string, queryTokens: Map<string, number>, m: Memory): number {
+  const haystack = [m.content, m.category.replace(/[._]/g, ' '), m.key?.replace(/_/g, ' ') ?? '', m.value ? JSON.stringify(m.value) : ''].join(' ');
+  const doc = tokens(haystack);
+  let total = 0;
+  let matched = 0;
+  for (const [tok, weight] of queryTokens) {
+    total += weight;
+    if (doc.has(tok)) { matched += weight; continue; }
+    if (tok.length >= 4 && !HAN.test(tok)) {
+      for (const d of doc.keys()) {
+        if (d.length >= 4 && (d.startsWith(tok) || tok.startsWith(d))) { matched += weight * 0.6; break; }
+      }
+    }
+  }
+  if (total === 0 || matched === 0) return 0;
+  let score = 0.85 * (matched / total);
+  if (haystack.toLowerCase().includes(query.toLowerCase())) score += 0.05;
+  if (m.confirmed) score += 0.05;
+  score += 0.05 * (m.confidence ?? 0.5);
+  return Math.round(Math.min(1, score) * 1000) / 1000;
+}
+
+// -----------------------------------------------------------------------------
+
+export class PaiNode {
+  readonly store: Store;
+  private readonly clock: () => number;
+  private readonly ratePerMinute: number;
+
+  constructor(store: Store, opts: { now?: () => number; ratePerMinute?: number } = {}) {
+    this.store = store;
+    this.clock = opts.now ?? Date.now;
+    this.ratePerMinute = opts.ratePerMinute ?? store.getSetting<number>('rate_per_minute') ?? LIMITS.defaultRatePerMinute;
+  }
+
+  now(): number {
+    return this.clock();
+  }
+
+  // ---- credentials ----------------------------------------------------------
+
+  /** Maps a client key (spec 7.5) to its principal. The node stores only a BLAKE2b hash of the key. */
+  authenticate(clientKey: string | undefined): Principal | null {
+    if (!clientKey || !/^paik_[A-Za-z0-9_-]{43}$/.test(clientKey)) return null;
+    return this.store.getPrincipalByKeyHash(blake2b(utf8.encode(clientKey))) ?? null;
+  }
+
+  /** Grants are read fresh on every request, so a change or revocation applies to the next call (spec 6.5). */
+  accessFor(principal: Principal | null): Access {
+    return new Access(principal, principal ? this.store.listGrants(principal.id) : [], this.now());
+  }
+
+  listTools(principal: Principal | null): ToolDefinition[] {
+    return this.accessFor(principal).listedTools().map((name) => toolDefinitions[name]);
+  }
+
+  audit(principal: string, action: string, memoryIds: string[], outcome: string, detail?: Record<string, unknown>): void {
+    const entry: Omit<AuditEntry, 'seq' | 'at'> = { principal, action, memory_ids: memoryIds, outcome, ...(detail && { detail }) };
+    this.store.appendAudit(entry, this.now());
+  }
+
+  // ---- the tool entry point --------------------------------------------------
+
+  /**
+   * Runs one tool call for a credential. Returns the structured result or
+   * throws ToolError (spec 5.2.6). Every call is recorded in the audit log,
+   * without memory content (spec 6.7).
+   */
+  callTool(principal: Principal | null, name: string, rawArgs: unknown): Record<string, unknown> {
+    if (!(TOOL_NAMES as readonly string[]).includes(name)) throw new UnknownToolError(name);
+    const tool = name as ToolName;
+    const who = principal?.id ?? 'anonymous';
+    const ids: string[] = [];
+    try {
+      const wait = this.store.hitRate(who, this.now(), LIMITS.rateWindowMs, this.ratePerMinute);
+      if (wait > 0) throw new ToolError({ code: 'rate_limited', message: 'Too many calls. Try again later.', retry_after: wait });
+      const access = this.accessFor(principal);
+      if (!access.listedTools().includes(tool)) throw this.notListed(tool, principal);
+      const args = checkArguments(tool, rawArgs);
+      let result: Record<string, unknown>;
+      let outcome = 'ok';
+      switch (tool) {
+        case 'memory_profile': {
+          const r = this.profile(access, args.limit ?? 20);
+          ids.push(...r.items.map((m) => m.id));
+          result = r;
+          break;
+        }
+        case 'memory_search': {
+          const r = this.search(access, args as { query: string; categories?: string[]; limit?: number; since?: string });
+          ids.push(...r.items.map((h) => h.memory.id));
+          result = r;
+          break;
+        }
+        case 'memory_get': {
+          if (typeof args.id === 'string') ids.push(args.id);
+          const r = this.get(access, args as { id?: string; slot?: string });
+          const got = 'memory' in r ? r.memory.id : r.proposal.id;
+          if (!ids.includes(got)) ids.push(got);
+          result = r;
+          break;
+        }
+        case 'memory_propose': {
+          if (typeof args.replaces === 'string') ids.push(args.replaces);
+          const r = this.submit(args as ProposalInput, { source: { kind: 'agent', id: principal!.id, name: principal!.name }, trust: { kind: 'grant', access } });
+          ids.unshift(r.id);
+          outcome = `${r.status}:${r.reasons.join(',')}`;
+          result = r as unknown as Record<string, unknown>;
+          break;
+        }
+        case 'memory_forget': {
+          if (typeof args.id === 'string') ids.push(args.id);
+          const r = this.forget(access, args as { id?: string; slot?: string; reason?: string });
+          if (!ids.includes(r.id)) ids.push(r.id);
+          outcome = `${r.status}:${r.reasons.join(',')}`;
+          result = r as unknown as Record<string, unknown>;
+          break;
+        }
+        case 'memory_categories':
+          result = this.categories(access);
+          break;
+      }
+      this.audit(who, tool, ids, outcome);
+      return result;
+    } catch (err) {
+      const code = err instanceof ToolError ? err.body.code : 'internal';
+      this.audit(who, tool, ids, `error:${code}`);
+      if (err instanceof ToolError) throw err;
+      // Never pass internal error text (which could quote stored data) to the caller.
+      throw new ToolError({ code: 'internal', message: 'The node could not complete this call.' });
+    }
+  }
+
+  private notListed(tool: ToolName, principal: Principal | null): ToolError {
+    const hint = principal
+      ? 'The user can allow it for this client in PAI.'
+      : 'This client is not connected to the user\'s PAI node yet. The user can add it in PAI and set its client key.';
+    if (tool === 'memory_propose') return ToolError.denied('propose', undefined, `This client may not save memories. ${hint}`);
+    if (tool === 'memory_forget') return ToolError.denied('forget', undefined, `This client has no access to the user's memory. ${hint}`);
+    return ToolError.denied('read', undefined, `This client may not read the user's memory. ${hint}`);
+  }
+
+  // ---- reads -----------------------------------------------------------------
+
+  /** Accepted, unexpired memories this caller may read through its read grants (spec 5.2.3). */
+  private readable(access: Access): Memory[] {
+    const now = this.now();
+    return this.store.listByStatus('accepted').map((r) => r.memory).filter((m) => !isExpired(m, now) && access.mayReadByGrant(m));
+  }
+
+  profile(access: Access, limit: number): { notice: string; summary: string; items: AgentView[]; more: boolean } {
+    // The profile never includes restricted categories, even when granted (spec 5.3). Memories whose
+    // content was classified `restricted` are left out as well (see SPEC-QUESTIONS.md).
+    const pool = this.readable(access).filter((m) => !isRestrictedCategory(m.category) && m.sensitivity !== 'restricted');
+    const tier = (m: Memory): number => {
+      const top = topSegment(m.category);
+      if (top === 'profile' && m.key !== undefined && registeredSlots.has(slotName(m.category, m.key))) return 1;
+      if (m.category === 'schedule.today' || m.category.startsWith('schedule.today.')) return 2;
+      if (top === 'preference' || top === 'profile') return 3;
+      if (m.confirmed) return 4;
+      return 5;
+    };
+    pool.sort((a, b) => tier(a) - tier(b) || Date.parse(b.updated_at) - Date.parse(a.updated_at) || (a.id < b.id ? -1 : 1));
+    const picked = pool.slice(0, limit);
+
+    // One line per memory, grouped by top-level category. Only content and category labels (spec 5.3).
+    const order = coreCategories.map((c) => c.category).concat('x');
+    const groups = new Map<string, string[]>();
+    for (const m of picked) {
+      const top = topSegment(m.category);
+      if (!groups.has(top)) groups.set(top, []);
+      groups.get(top)!.push(m.content);
+    }
+    let summary = '';
+    let used = 0;
+    outer: for (const top of order) {
+      const lines = groups.get(top);
+      if (!lines) continue;
+      let header = `${summary ? '\n' : ''}${top}:`;
+      for (const content of lines) {
+        const line = `${header}\n- ${content}`;
+        const size = codePoints(line);
+        if (used + size > LIMITS.summaryChars) break outer;
+        summary += line;
+        used += size;
+        header = '';
+      }
+    }
+    return { notice: NOTICE, summary, items: picked.map(agentView), more: pool.length > picked.length };
+  }
+
+  search(access: Access, args: { query: string; categories?: string[]; limit?: number; since?: string }): { notice: string; items: { score: number; memory: AgentView }[]; more: boolean } {
+    const limit = args.limit ?? 10;
+    let inScope: (m: Memory) => boolean;
+    if (args.categories) {
+      // Filters never widen access; filters outside the caller's grants are ignored (spec 5.4).
+      const usable = args.categories.filter((f) => access.filterIsReadable(f));
+      if (usable.length === 0) {
+        throw ToolError.denied('read', args.categories[0], `This client may not read "${args.categories[0]}". The user can allow it for this client in PAI.`);
+      }
+      inScope = (m) => usable.some((f) => filterMatches(f, m.category));
+    } else {
+      // Restricted categories are searched only when a filter names them.
+      inScope = (m) => !isRestrictedCategory(m.category);
+    }
+    const sinceMs = args.since !== undefined ? Date.parse(args.since) : undefined;
+    const queryTokens = tokens(args.query);
+    const hits = this.readable(access)
+      .filter((m) => inScope(m) && (sinceMs === undefined || Date.parse(m.updated_at) > sinceMs))
+      .map((m) => ({ score: scoreMemory(args.query, queryTokens, m), m }))
+      .filter((h) => h.score > 0)
+      .sort((a, b) => b.score - a.score || Date.parse(b.m.updated_at) - Date.parse(a.m.updated_at) || (a.m.id < b.m.id ? -1 : 1));
+    return { notice: NOTICE, items: hits.slice(0, limit).map((h) => ({ score: h.score, memory: agentView(h.m) })), more: hits.length > limit };
+  }
+
+  get(access: Access, args: { id?: string; slot?: string }): { notice: string; memory: AgentView } | { notice: string; proposal: { id: string; status: 'pending' | 'quarantined'; reasons: ProposeReason[] } } {
+    const rec = this.resolveTarget(args);
+    if (!rec) throw ToolError.notFound();
+    const m = rec.memory;
+    if (m.status === 'accepted') {
+      if (isExpired(m, this.now()) || !access.mayRead(m)) throw ToolError.notFound();
+      return { notice: NOTICE, memory: agentView(m) };
+    }
+    if ((m.status === 'pending' || m.status === 'quarantined') && args.id !== undefined && access.isOwnWrite(m) && access.mayPropose(m.category)) {
+      return { notice: NOTICE, proposal: { id: m.id, status: m.status, reasons: rec.internal.reasons ?? [] } };
+    }
+    // Superseded, another client's proposal, or not readable: all look the same as a missing memory.
+    throw ToolError.notFound();
+  }
+
+  /** Resolves `id` or `slot` (exactly one, spec 5.5 and 5.7) to a stored live memory. */
+  private resolveTarget(args: { id?: string; slot?: string }): MemoryRecord | undefined {
+    if ((args.id === undefined) === (args.slot === undefined)) {
+      throw ToolError.invalid(args.id === undefined ? 'id' : 'slot', 'Give exactly one of "id" or "slot".');
+    }
+    if (args.id !== undefined) return this.store.getMemory(args.id);
+    const { category, key } = parseSlot(args.slot!);
+    return this.store.getSlot(category, key);
+  }
+
+  categories(access: Access): Record<string, unknown> {
+    const grants = access.grants.map((g) => ({
+      category: g.category,
+      actions: g.actions,
+      max_sensitivity: g.max_sensitivity,
+      // Whether proposals under this grant are accepted without asking, under the owner's current rules.
+      auto_accept: g.actions.includes('propose') && !access.principal!.always_ask && rank(g.auto_accept_up_to) >= rank(filterFloor(g.category)),
+      ...(g.expires_at !== null && { expires_at: g.expires_at }),
+    }));
+    const taxonomy = taxonomyFile.categories.map((c) => ({
+      category: c.category,
+      description: c.description,
+      default_sensitivity: c.default_sensitivity,
+      restricted: c.restricted,
+      subcategories: c.subcategories,
+      slots: [...registeredSlots.values()]
+        .filter((s) => topSegment(s.slot) === c.category)
+        .map((s) => ({ slot: s.slot, value_schema: s.value_schema, ...(s.example !== undefined && { example: s.example }) })),
+    }));
+    const inUse = [...new Set(this.readable(access).map((m) => m.category))].sort();
+    return { grants, taxonomy, in_use: inUse };
+  }
+
+  // ---- writes: the validation pipeline (spec chapter 9) ----------------------
+
+  /**
+   * Takes one proposal through checks 1-4 and stores the outcome. Used by
+   * memory_propose, by the owner's own writes and by imports, so every write
+   * meets the same rules (spec 2.3, 9.1).
+   */
+  submit(input: ProposalInput, ctx: { source: Source; trust: Trust }): ProposeResult {
+    const { trust, source } = ctx;
+    const access = trust.kind === 'grant' ? trust.access : undefined;
+    const nowMs = this.now();
+    const now = timestamp(nowMs);
+
+    // -- Check 1: schema and permission --------------------------------------
+    if (!isValidCategory(input.category)) throw ToolError.invalid('category', 'Argument "category" is not a valid category path.');
+    if (input.key !== undefined && !KEY_RE.test(input.key)) throw ToolError.invalid('key', 'Argument "key" has the wrong format.');
+    const raw = input.content.normalize('NFC');
+    if (CONTROL.test(raw)) throw ToolError.invalid('content', 'Argument "content" must not contain control characters.');
+    const content = raw.trim();
+    const length = codePoints(content);
+    if (length < 1 || length > LIMITS.contentChars) throw ToolError.invalid('content', `Argument "content" must be 1 to ${LIMITS.contentChars} characters.`);
+    const value = input.value;
+    if (value !== undefined && utf8.encode(JSON.stringify(value)).length > LIMITS.valueBytes) {
+      throw ToolError.invalid('value', `Argument "value" is too large (at most ${LIMITS.valueBytes} bytes of JSON).`);
+    }
+    const registered = input.key !== undefined ? registeredSlots.get(slotName(input.category, input.key)) : undefined;
+    if (registered) {
+      if (value === undefined) throw ToolError.invalid('value', `The slot ${registered.slot} needs a "value". See memory_categories for its format.`);
+      if (!registered.validate(value)) throw ToolError.invalid('value', `Argument "value" does not match the format of the slot ${registered.slot}. See memory_categories.`);
+    }
+    if (access && !access.mayPropose(input.category)) {
+      throw ToolError.denied('propose', input.category, `This client may not save memories in "${input.category}". The user can allow it for this client in PAI.`);
+    }
+
+    const canRead = (m: Memory): boolean => !access || (!isExpired(m, nowMs) && access.mayRead(m));
+
+    let replaced: MemoryRecord | undefined;
+    if (input.replaces !== undefined) {
+      replaced = this.store.getMemory(input.replaces);
+      if (!replaced || replaced.memory.status !== 'accepted' || !canRead(replaced.memory)) throw ToolError.notFound();
+      if (input.key !== undefined && (replaced.memory.category !== input.category || replaced.memory.key !== input.key)) {
+        throw ToolError.invalid('key', 'Arguments "key" and "replaces" name different slots.');
+      }
+    }
+
+    // -- Step 3 of memory_propose: observed_at and sensitivity ----------------
+    let observedAt = input.observed_at ?? now;
+    if (Date.parse(observedAt) > nowMs + LIMITS.observedAtSkewMs) observedAt = now;
+
+    let sensitivity = categoryFloor(input.category);
+    const pending: ProposeReason[] = [];
+    let suggested: string | undefined;
+    const recorded = trust.kind === 'import' && trust.trusted ? trust.recorded : undefined;
+    if (recorded) sensitivity = maxSensitivity(sensitivity, recorded.sensitivity);
+    const cls = classify(content, value);
+    if (cls && rank(categoryFloor(cls.suggested_category)) > rank(sensitivity)) {
+      // Content that belongs to a more sensitive category: raise it and let the owner decide (spec 4.3).
+      sensitivity = categoryFloor(cls.suggested_category);
+      if (trust.kind !== 'owner') {
+        pending.push('sensitive_content');
+        suggested = cls.suggested_category;
+      }
+    }
+    const derived: string[] = [];
+    for (const id of input.derived_from ?? []) {
+      const src = this.store.getMemory(id);
+      // Ids the caller could not read are ignored (spec 3.2).
+      if (!src || src.memory.status !== 'accepted' || !canRead(src.memory)) continue;
+      derived.push(id);
+      sensitivity = maxSensitivity(sensitivity, src.memory.sensitivity);
+    }
+
+    // -- Check 2: risk rules ---------------------------------------------------
+    const quarantine: ProposeReason[] = riskReasons(raw, value);
+
+    // -- Check 3: conflicts (spec 3.4, 9.4) ------------------------------------
+    let target = replaced;
+    if (!target && input.key !== undefined) {
+      const holder = this.store.getSlot(input.category, input.key);
+      if (holder && isExpired(holder.memory, nowMs)) {
+        // An expired memory no longer holds its slot: the node deletes it, which the spec treats as forgetting (3.2).
+        this.forgetRecord(holder, 'node', 'expired');
+      } else {
+        target = holder;
+      }
+    }
+    const same = (m: Memory): boolean =>
+      m.category === input.category && m.content === content && canonical(m.value ?? null) === canonical(value ?? null) && m.valid_until === input.valid_until;
+
+    let flow: 'new' | 'updated_own' | 'stale' = 'new';
+    let conflictsWith: string | undefined;
+    if (target) {
+      const t = target.memory;
+      if (same(t) && quarantine.length === 0 && canRead(t)) return this.duplicate(t, input.lang, content);
+      if (t.source.id === source.id) {
+        if (t.confirmed && trust.kind !== 'owner') pending.push('confirmed_memory');
+        else if (Date.parse(observedAt) < Date.parse(t.observed_at) && trust.kind !== 'owner') flow = 'stale';
+        else flow = 'updated_own';
+      } else if (trust.kind !== 'owner') {
+        pending.push('conflict');
+        if (t.confirmed) pending.push('confirmed_memory');
+        // Name the other memory only if the caller could read it anyway.
+        if (canRead(t)) conflictsWith = t.id;
+      }
+    } else if (quarantine.length === 0) {
+      // No slot: an exact repeat of something this caller can already read is a duplicate.
+      const twin = this.store.listByStatus('accepted').map((r) => r.memory)
+        .find((m) => m.key === undefined && input.key === undefined && same(m) && !isExpired(m, nowMs) && (access ? access.mayRead(m) : true));
+      if (twin) return this.duplicate(twin, input.lang, content);
+    }
+
+    // -- Check 4: trust and sensitivity (spec 9.5) ------------------------------
+    let acceptReason: ProposeReason = 'within_grant';
+    if (trust.kind === 'grant') {
+      const level = rank(trust.access.autoAcceptLevel(input.category));
+      if (isRestrictedCategory(input.category)) {
+        if (level >= rank('restricted')) acceptReason = 'owner_rule';
+        else pending.push('restricted_category');
+      } else if (sensitivity === 'high' || sensitivity === 'restricted') {
+        // `restricted` here means the sensitivity was raised by derived_from or the classifier in a
+        // non-restricted category. The spec has no reason code for that; it waits as high_sensitivity.
+        if (level >= rank(sensitivity)) acceptReason = 'owner_rule';
+        else if (!pending.includes('sensitive_content')) pending.push('high_sensitivity');
+      } else if (level < rank(sensitivity)) {
+        // The owner lowered this client's auto-accept level below the default.
+        pending.push('owner_review');
+      }
+      if (trust.access.principal!.always_ask && !pending.includes('owner_review')) pending.push('owner_review');
+    } else if (trust.kind === 'owner') {
+      acceptReason = 'owner_confirmed';
+    } else if (trust.trusted) {
+      acceptReason = 'owner_rule';
+    } else {
+      pending.push('owner_review');
+    }
+
+    // -- Outcome (spec 9.1) -----------------------------------------------------
+    const id = newId('mem', nowMs);
+    const memory: Memory = {
+      id,
+      category: input.category,
+      ...(input.key !== undefined && { key: input.key }),
+      content,
+      ...(value !== undefined && { value }),
+      ...(input.lang !== undefined && { lang: input.lang }),
+      ...(input.valid_until !== undefined && { valid_until: input.valid_until }),
+      ...(input.confidence !== undefined && { confidence: input.confidence }),
+      observed_at: observedAt,
+      ...(derived.length > 0 && { derived_from: derived }),
+      source,
+      sensitivity,
+      status: 'pending',
+      confirmed: false,
+      version: 1,
+      created_at: now,
+      updated_at: now,
+    };
+    const rec: MemoryRecord = { memory, internal: { ...(target && { target: target.memory.id }) }, lineage: id };
+    const zh = isChinese(input.lang, content);
+    const result = (status: ProposeResult['status'], reasons: ProposeReason[], extra: Partial<ProposeResult> = {}): ProposeResult => ({
+      id, status, reasons, message: proposeMessage(status, reasons, zh), sensitivity, ...extra,
+    });
+
+    if (quarantine.length > 0) {
+      memory.status = 'quarantined';
+      rec.internal.reasons = QUARANTINE.filter((r) => quarantine.includes(r));
+      this.store.putMemory(rec);
+      return result('quarantined', rec.internal.reasons);
+    }
+    if (pending.length > 0) {
+      rec.internal.reasons = pending;
+      if (suggested) rec.internal.suggested_category = suggested;
+      this.store.putMemory(rec);
+      return result('pending', pending, { ...(conflictsWith && { conflicts_with: conflictsWith }), ...(suggested && { suggested_category: suggested }) });
+    }
+    if (flow === 'stale') {
+      // Stored as history only (spec 9.4). It joins the slot's lineage so that forgetting the slot erases it too.
+      memory.status = 'superseded';
+      rec.lineage = target!.lineage;
+      this.store.putMemory(rec);
+      return result('superseded', ['stale']);
+    }
+    const confirmed = trust.kind === 'owner' ? true : recorded ? recorded.confirmed : false;
+    const superseded = this.acceptRecord(rec, confirmed);
+    const reasons: ProposeReason[] = flow === 'updated_own' ? ['updated_own', acceptReason] : [acceptReason];
+    return result('accepted', reasons, { ...(superseded && { supersedes: superseded }) });
+  }
+
+  private duplicate(existing: Memory, lang: string | undefined, content: string): ProposeResult {
+    return { id: existing.id, status: 'accepted', reasons: ['duplicate'], message: proposeMessage('accepted', ['duplicate'], isChinese(lang, content)), sensitivity: existing.sensitivity };
+  }
+
+  /**
+   * Makes a proposal the live memory. If it has a target (the slot's holder
+   * or the `replaces` memory) that is still current, the target becomes
+   * `superseded` and the new memory continues its version chain (spec 3.4).
+   * Returns the id of the superseded memory, if any.
+   */
+  acceptRecord(rec: MemoryRecord, confirmed: boolean): string | undefined {
+    return this.store.tx(() => {
+      const nowMs = this.now();
+      const now = timestamp(nowMs);
+      const m = rec.memory;
+      let target: MemoryRecord | undefined;
+      if (m.key !== undefined) target = this.store.getSlot(m.category, m.key);
+      if ((!target || target.memory.id === m.id) && rec.internal.target) {
+        const t = this.store.getMemory(rec.internal.target);
+        target = t && t.memory.status === 'accepted' ? t : undefined;
+      }
+      if (target && target.memory.id === m.id) target = undefined;
+      if (target) {
+        target.memory.status = 'superseded';
+        target.memory.updated_at = now;
+        this.store.putMemory(target);
+        m.version = target.memory.version + 1;
+        m.supersedes = target.memory.id;
+        rec.lineage = target.lineage;
+      }
+      m.status = 'accepted';
+      m.confirmed = confirmed;
+      m.updated_at = now;
+      rec.internal = {};
+      this.store.putMemory(rec);
+      return target?.memory.id;
+    });
+  }
+
+  // ---- forgetting (spec 3.5, 5.7) ---------------------------------------------
+
+  forget(access: Access, args: { id?: string; slot?: string; reason?: string }): ForgetResult {
+    const rec = this.resolveTarget(args);
+    if (!rec) throw ToolError.notFound();
+    const m = rec.memory;
+    const principal = access.principal!;
+    const zh = isChinese(m.lang, m.content);
+    if (m.status === 'pending' || m.status === 'quarantined') {
+      // A caller's own waiting proposal is deleted, without a tombstone: it never reached anyone.
+      if (!(args.id !== undefined && access.isOwnWrite(m) && access.mayPropose(m.category))) throw ToolError.notFound();
+      this.store.deleteMemory(m.id);
+      return { id: m.id, status: 'forgotten', reasons: ['own_memory'], message: zh ? '已撤回这条尚未生效的记忆。' : 'The waiting proposal was withdrawn.', devices_notified: 0 };
+    }
+    if (m.status !== 'accepted' || isExpired(m, this.now()) || !access.mayRead(m)) throw ToolError.notFound();
+
+    const direct = access.mayForgetDirectly(m);
+    if (direct === 'own_memory') {
+      this.forgetRecord(rec, principal.id, 'own_memory', false);
+      return { id: m.id, status: 'forgotten', reasons: ['own_memory'], message: zh ? '已在所有设备上忘记。' : 'Forgotten on every device.', devices_notified: 0 };
+    }
+    let reasons: ForgetReason[] = ['needs_owner'];
+    if (direct === 'forget_grant') {
+      const recent = this.store.countForgetEvents(principal.id, this.now() - LIMITS.bulkForgetWindowMs);
+      if (recent < LIMITS.bulkForgetCount) {
+        this.store.recordForgetEvent(principal.id, this.now());
+        this.forgetRecord(rec, principal.id, 'forget_grant', false);
+        return { id: m.id, status: 'forgotten', reasons: ['forget_grant'], message: zh ? '已在所有设备上忘记。' : 'Forgotten on every device.', devices_notified: 0 };
+      }
+      reasons = ['bulk_limit'];
+    }
+    // In-conversation confirmation (spec 5.2.5) is not implemented, so the request waits in the owner's queue.
+    if (!this.store.findForgetRequest(m.id, principal.id)) {
+      this.store.putForgetRequest({ id: newId('fgr', this.now()), memory_id: m.id, principal: principal.id, ...(args.reason !== undefined && { reason: args.reason }), reasons, created_at: timestamp(this.now()) });
+    }
+    return { id: m.id, status: 'pending', reasons, message: zh ? '需要用户在 PAI 中确认后才会忘记。' : "Waiting for the user's confirmation in PAI before it is forgotten." };
+  }
+
+  /**
+   * Forgets a memory and every other version in its chain: caller-supplied
+   * fields are erased and only tombstones remain (spec 3.5). Returns the ids
+   * that were turned into tombstones.
+   */
+  forgetRecord(rec: MemoryRecord, by: string, why: string, audit = true): string[] {
+    const ids = this.store.tx(() => {
+      const now = timestamp(this.now());
+      const done: string[] = [];
+      for (const s of this.store.listLineage(rec.lineage)) {
+        if (s.kind !== 'memory') continue;
+        if (s.memory.status !== 'accepted' && s.memory.status !== 'superseded') continue;
+        this.store.putTombstone(tombstoneOf(s.memory, now), s.lineage);
+        this.store.deleteForgetRequestsFor(s.memory.id);
+        done.push(s.memory.id);
+      }
+      return done;
+    });
+    if (audit) this.audit(by, 'forget', ids, why);
+    return ids;
+  }
+}
+
+export { MEMORY_ID_RE };
