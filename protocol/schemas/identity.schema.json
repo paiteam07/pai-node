@@ -1,0 +1,160 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "identity.schema.json",
+  "title": "PAI identity and pairing objects",
+  "description": "PAI Protocol 0.1, chapter 7. The node certificate, the pairing invitation, request, confirmation and decline, and device key updates. A signed object carries its signature in 'sig'. The signature covers the object without 'sig', canonicalized with RFC 8785 (JCS). Keys and signatures are base64url without padding.",
+  "oneOf": [
+    { "$ref": "#/$defs/nodeCert" },
+    { "$ref": "#/$defs/pairInvite" },
+    { "$ref": "#/$defs/pairRequest" },
+    { "$ref": "#/$defs/pairConfirm" },
+    { "$ref": "#/$defs/pairDecline" },
+    { "$ref": "#/$defs/keyUpdate" }
+  ],
+  "$defs": {
+    "version": { "const": "0.1" },
+    "publicKey": { "description": "32-byte Ed25519 or X25519 public key, base64url.", "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$" },
+    "signature": { "description": "64-byte Ed25519 signature, base64url.", "type": "string", "pattern": "^[A-Za-z0-9_-]{86}$" },
+    "secret32": { "description": "32 random bytes, base64url.", "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$" },
+    "fingerprint": {
+      "description": "First 10 bytes of BLAKE2b-256 over the identity public key, as 16 Crockford base32 characters.",
+      "type": "string",
+      "pattern": "^[0-9A-HJKMNP-TV-Z]{16}$"
+    },
+    "userId": { "type": "string", "pattern": "^usr_[0-9A-HJKMNP-TV-Z]{16}$" },
+    "inboxId": {
+      "description": "128 random bits as 26 Crockford base32 characters. Not linkable to the user.",
+      "type": "string",
+      "pattern": "^ibx_[0-9A-HJKMNP-TV-Z]{26}$"
+    },
+    "relayUrl": { "type": "string", "maxLength": 256, "pattern": "^https://[^\\s/?#]+(?:/[^\\s]*)?$" },
+    "requestedAccess": {
+      "type": "object",
+      "properties": {
+        "category": { "$ref": "grant.schema.json#/$defs/categoryFilter" },
+        "actions": { "$ref": "grant.schema.json#/$defs/actions" }
+      },
+      "required": ["category", "actions"],
+      "additionalProperties": false
+    },
+    "grantedAccess": {
+      "type": "object",
+      "properties": {
+        "category": { "$ref": "grant.schema.json#/$defs/categoryFilter" },
+        "actions": { "$ref": "grant.schema.json#/$defs/actions" },
+        "max_sensitivity": { "$ref": "memory.schema.json#/$defs/sensitivity" },
+        "auto_accept_up_to": { "$ref": "grant.schema.json#/$defs/autoAccept" },
+        "expires_at": { "$ref": "memory.schema.json#/$defs/timestamp" }
+      },
+      "required": ["category", "actions", "max_sensitivity"],
+      "additionalProperties": false
+    },
+
+    "nodeCert": {
+      "title": "Node certificate (spec 7.3)",
+      "description": "Signed by the identity key. Devices accept a certificate only with a higher seq than the one they hold.",
+      "type": "object",
+      "properties": {
+        "type": { "const": "node_cert" },
+        "v": { "$ref": "#/$defs/version" },
+        "user_id": { "$ref": "#/$defs/userId" },
+        "identity_pk": { "$ref": "#/$defs/publicKey" },
+        "node_sign_pk": { "$ref": "#/$defs/publicKey" },
+        "node_enc_pk": { "$ref": "#/$defs/publicKey" },
+        "inbox": { "$ref": "#/$defs/inboxId" },
+        "relay": { "$ref": "#/$defs/relayUrl" },
+        "seq": { "type": "integer", "minimum": 1 },
+        "issued_at": { "$ref": "memory.schema.json#/$defs/timestamp" },
+        "sig": { "$ref": "#/$defs/signature" }
+      },
+      "required": ["type", "v", "user_id", "identity_pk", "node_sign_pk", "node_enc_pk", "inbox", "relay", "seq", "issued_at", "sig"],
+      "additionalProperties": false
+    },
+    "pairInvite": {
+      "title": "Pairing invitation (spec 7.4)",
+      "description": "Single use, valid for 10 minutes. Delivered as a QR code (pai-pair: plus base64url of this object), through a pairing code, or by the maker's app. Not signed: it travels out of band.",
+      "type": "object",
+      "properties": {
+        "type": { "const": "pair_invite" },
+        "v": { "$ref": "#/$defs/version" },
+        "relay": { "$ref": "#/$defs/relayUrl" },
+        "inbox": { "$ref": "#/$defs/inboxId", "description": "A one-time pairing inbox, not the node's main inbox." },
+        "node_enc_pk": { "$ref": "#/$defs/publicKey" },
+        "fp": { "$ref": "#/$defs/fingerprint" },
+        "secret": { "$ref": "#/$defs/secret32" },
+        "exp": { "$ref": "memory.schema.json#/$defs/timestamp" }
+      },
+      "required": ["type", "v", "relay", "inbox", "node_enc_pk", "fp", "secret", "exp"],
+      "additionalProperties": false
+    },
+    "pairRequest": {
+      "title": "Pairing request (spec 7.4)",
+      "description": "Sent to the pairing inbox, encrypted to node_enc_pk. 'mac' is crypto_auth under the invitation secret, and 'sig' is the device's signature. Both cover the object without mac and sig.",
+      "type": "object",
+      "properties": {
+        "type": { "const": "pair_request" },
+        "v": { "$ref": "#/$defs/version" },
+        "kind": { "type": "string", "enum": ["device", "cloud"] },
+        "device_category": { "$ref": "grant.schema.json#/$defs/deviceCategory" },
+        "maker": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "model": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "sign_pk": { "$ref": "#/$defs/publicKey" },
+        "enc_pk": { "$ref": "#/$defs/publicKey" },
+        "inbox": { "$ref": "#/$defs/inboxId" },
+        "requested": { "type": "array", "items": { "$ref": "#/$defs/requestedAccess" }, "maxItems": 20 },
+        "passport": { "type": ["object", "null"], "description": "Optional Device Passport. Format to be defined before 2027.05." },
+        "mac": { "$ref": "#/$defs/secret32" },
+        "sig": { "$ref": "#/$defs/signature" }
+      },
+      "required": ["type", "v", "kind", "device_category", "maker", "model", "name", "sign_pk", "enc_pk", "inbox", "requested", "mac", "sig"],
+      "additionalProperties": false
+    },
+    "pairConfirm": {
+      "title": "Pairing confirmation (spec 7.4)",
+      "description": "Sent to the device's inbox, encrypted to its enc_pk and signed with node_cert.node_sign_pk. The device checks that the identity key signed node_cert and that its fingerprint equals the invitation's fp.",
+      "type": "object",
+      "properties": {
+        "type": { "const": "pair_confirm" },
+        "v": { "$ref": "#/$defs/version" },
+        "device_id": { "type": "string", "pattern": "^(?:dev|cld)_[0-9A-HJKMNP-TV-Z]{26}$" },
+        "node_cert": { "$ref": "#/$defs/nodeCert" },
+        "grants": { "type": "array", "items": { "$ref": "#/$defs/grantedAccess" } },
+        "issued_at": { "$ref": "memory.schema.json#/$defs/timestamp" },
+        "sig": { "$ref": "#/$defs/signature" }
+      },
+      "required": ["type", "v", "device_id", "node_cert", "grants", "issued_at", "sig"],
+      "additionalProperties": false
+    },
+    "pairDecline": {
+      "title": "Pairing declined (spec 7.4)",
+      "type": "object",
+      "properties": {
+        "type": { "const": "pair_decline" },
+        "v": { "$ref": "#/$defs/version" },
+        "issued_at": { "$ref": "memory.schema.json#/$defs/timestamp" },
+        "sig": { "$ref": "#/$defs/signature" }
+      },
+      "required": ["type", "v", "issued_at", "sig"],
+      "additionalProperties": false
+    },
+    "keyUpdate": {
+      "title": "Device key update (spec 7.6)",
+      "description": "Signed by both the old signing key (sig_old) and the new one (sig_new). Each covers the object without sig_old and sig_new.",
+      "type": "object",
+      "properties": {
+        "type": { "const": "key_update" },
+        "v": { "$ref": "#/$defs/version" },
+        "device_id": { "type": "string", "pattern": "^(?:dev|cld)_[0-9A-HJKMNP-TV-Z]{26}$" },
+        "sign_pk": { "$ref": "#/$defs/publicKey" },
+        "enc_pk": { "$ref": "#/$defs/publicKey" },
+        "inbox": { "$ref": "#/$defs/inboxId" },
+        "issued_at": { "$ref": "memory.schema.json#/$defs/timestamp" },
+        "sig_old": { "$ref": "#/$defs/signature" },
+        "sig_new": { "$ref": "#/$defs/signature" }
+      },
+      "required": ["type", "v", "device_id", "sign_pk", "enc_pk", "issued_at", "sig_old", "sig_new"],
+      "additionalProperties": false
+    }
+  }
+}

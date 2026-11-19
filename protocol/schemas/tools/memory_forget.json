@@ -1,0 +1,152 @@
+{
+  "name": "memory_forget",
+  "title": "Forget a memory",
+  "description": "Forget a memory on every device, by id or by slot (which forgets the slot's whole history). Use it when the user asks you to forget something. Give exactly one of id or slot. Memories this client wrote are forgotten at once; others may need the user's confirmation.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "id": {
+        "description": "Memory id, e.g. mem_01JD8K2Q7XG5VN3M4T6WZ9RB0C.",
+        "type": "string",
+        "pattern": "^mem_[0-9A-HJKMNP-TV-Z]{26}$"
+      },
+      "slot": {
+        "description": "A slot, e.g. place.home#address. Forgets the slot's whole history.",
+        "type": "string",
+        "maxLength": 193,
+        "pattern": "^(?:(?:profile|preference|schedule|goal|interest|work|device|place|relationship|health|finance|identity)(?:\\.[a-z][a-z0-9_]{0,31}){0,4}|x(?:\\.[a-z][a-z0-9_]{0,31}){2,4})#[a-z][a-z0-9_]{0,63}$"
+      },
+      "reason": {
+        "type": "string",
+        "maxLength": 200,
+        "description": "Why, in the user's words. Shown to the user."
+      }
+    },
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "oneOf": [
+      {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "#/$defs/memoryId"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "forgotten",
+              "pending",
+              "kept"
+            ]
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/forgetReason"
+            },
+            "minItems": 1,
+            "uniqueItems": true
+          },
+          "message": {
+            "type": "string",
+            "maxLength": 300
+          },
+          "devices_notified": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "id",
+          "status",
+          "reasons",
+          "message"
+        ],
+        "additionalProperties": false
+      },
+      {
+        "$ref": "#/$defs/toolError"
+      }
+    ],
+    "$defs": {
+      "forgetReason": {
+        "type": "string",
+        "enum": [
+          "own_memory",
+          "forget_grant",
+          "owner_confirmed",
+          "needs_owner",
+          "bulk_limit",
+          "owner_declined"
+        ]
+      },
+      "memoryId": {
+        "description": "mem_ followed by a 26-character ULID in Crockford base32.",
+        "type": "string",
+        "pattern": "^mem_[0-9A-HJKMNP-TV-Z]{26}$"
+      },
+      "toolError": {
+        "description": "Returned with isError: true.",
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string",
+                "enum": [
+                  "invalid_argument",
+                  "permission_denied",
+                  "not_found",
+                  "rate_limited",
+                  "node_locked",
+                  "internal"
+                ]
+              },
+              "message": {
+                "type": "string",
+                "maxLength": 500
+              },
+              "field": {
+                "type": "string",
+                "maxLength": 64
+              },
+              "category": {
+                "type": "string",
+                "maxLength": 130
+              },
+              "action": {
+                "type": "string",
+                "enum": [
+                  "read",
+                  "propose",
+                  "forget"
+                ]
+              },
+              "retry_after": {
+                "type": "integer",
+                "minimum": 1
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "idempotentHint": true,
+    "openWorldHint": false
+  }
+}

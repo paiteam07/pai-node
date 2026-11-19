@@ -1,0 +1,167 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "memory.schema.json",
+  "title": "PAI memory object (owner view)",
+  "description": "PAI Protocol 0.1, chapter 3. One statement about the user plus the metadata the home node keeps. The owner view has every field. Agents and devices receive the agent view ($defs/agentView). A forgotten memory is a tombstone carrying only id, category, key, status, version, created_at and updated_at.",
+  "type": "object",
+  "properties": {
+    "id": { "$ref": "#/$defs/memoryId", "x-pai-set-by": "node" },
+    "category": { "$ref": "#/$defs/category", "x-pai-set-by": "caller" },
+    "key": { "$ref": "#/$defs/key", "x-pai-set-by": "caller" },
+    "content": { "$ref": "#/$defs/content", "x-pai-set-by": "caller" },
+    "value": { "$ref": "#/$defs/value", "x-pai-set-by": "caller" },
+    "lang": { "$ref": "#/$defs/lang", "x-pai-set-by": "caller" },
+    "valid_until": { "$ref": "#/$defs/timestamp", "x-pai-set-by": "caller" },
+    "confidence": { "$ref": "#/$defs/confidence", "x-pai-set-by": "caller" },
+    "observed_at": { "$ref": "#/$defs/timestamp", "x-pai-set-by": "caller", "description": "Clamped by the node to no later than its own receipt time plus 5 minutes." },
+    "derived_from": { "$ref": "#/$defs/derivedFrom", "x-pai-set-by": "caller" },
+    "source": { "$ref": "#/$defs/sourceOwnerView", "x-pai-set-by": "node" },
+    "sensitivity": { "$ref": "#/$defs/sensitivity", "x-pai-set-by": "node" },
+    "status": { "$ref": "#/$defs/status", "x-pai-set-by": "node" },
+    "confirmed": { "type": "boolean", "x-pai-set-by": "node" },
+    "version": { "type": "integer", "minimum": 1, "x-pai-set-by": "node" },
+    "supersedes": { "$ref": "#/$defs/memoryId", "x-pai-set-by": "node" },
+    "created_at": { "$ref": "#/$defs/timestamp", "x-pai-set-by": "node" },
+    "updated_at": { "$ref": "#/$defs/timestamp", "x-pai-set-by": "node" }
+  },
+  "required": ["id", "category", "status", "version", "created_at", "updated_at"],
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "$comment": "A tombstone keeps no content (spec 3.5). Every live memory has content, source, sensitivity and confirmed.",
+      "if": { "properties": { "status": { "const": "forgotten" } }, "required": ["status"] },
+      "then": { "propertyNames": { "enum": ["id", "category", "key", "status", "version", "created_at", "updated_at"] } },
+      "else": { "required": ["content", "source", "sensitivity", "confirmed"] }
+    },
+    { "$ref": "#/$defs/sensitivityFloor" },
+    { "$ref": "slots.schema.json#/$defs/slotBinding" }
+  ],
+  "$defs": {
+    "memoryId": {
+      "description": "mem_ followed by a 26-character ULID in Crockford base32.",
+      "type": "string",
+      "pattern": "^mem_[0-9A-HJKMNP-TV-Z]{26}$"
+    },
+    "category": {
+      "description": "Category path (spec 4.1). 1-5 segments; the first is a core category or 'x'. A maker extension 'x.<maker>.<...>' needs at least one segment after the maker id.",
+      "type": "string",
+      "maxLength": 128,
+      "pattern": "^(?:(?:profile|preference|schedule|goal|interest|work|device|place|relationship|health|finance|identity)(?:\\.[a-z][a-z0-9_]{0,31}){0,4}|x(?:\\.[a-z][a-z0-9_]{0,31}){2,4})$"
+    },
+    "key": {
+      "description": "Slot name within the category (spec 3.2). The slot is written category#key.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,63}$"
+    },
+    "content": {
+      "description": "One third-person statement about the user, in the user's language. Length counts Unicode code points.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 500
+    },
+    "value": {
+      "description": "Structured form of the statement. Registered slots fix its format (slots.schema.json).",
+      "type": "object"
+    },
+    "lang": {
+      "description": "BCP 47 language tag.",
+      "type": "string",
+      "pattern": "^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$"
+    },
+    "timestamp": {
+      "description": "RFC 3339 date-time with an explicit offset.",
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:\\d{2})$"
+    },
+    "confidence": {
+      "description": "The caller's own estimate. Ranks search results only.",
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "derivedFrom": {
+      "description": "Ids of the memories this one was inferred from. Sensitivity inherits the highest of them.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/memoryId" },
+      "uniqueItems": true,
+      "maxItems": 20
+    },
+    "sensitivity": {
+      "type": "string",
+      "enum": ["low", "medium", "high", "restricted"]
+    },
+    "status": {
+      "type": "string",
+      "enum": ["accepted", "pending", "quarantined", "superseded", "forgotten"]
+    },
+    "sourceKind": {
+      "type": "string",
+      "enum": ["agent", "device", "cloud", "user", "import"]
+    },
+    "sourceOwnerView": {
+      "description": "Set by the node from the caller's credential.",
+      "type": "object",
+      "properties": {
+        "kind": { "$ref": "#/$defs/sourceKind" },
+        "id": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 64 }
+      },
+      "required": ["kind", "id", "name"],
+      "additionalProperties": false
+    },
+    "sourceAgentView": {
+      "description": "Agents see no principal id. For devices and maker clouds, name is a generic device category, never a model or brand.",
+      "type": "object",
+      "properties": {
+        "kind": { "$ref": "#/$defs/sourceKind" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 64 }
+      },
+      "required": ["kind", "name"],
+      "additionalProperties": false
+    },
+    "sensitivityFloor": {
+      "$comment": "Category defaults are floors (spec 4.2, 4.3). This checks the core floors; a node may raise sensitivity further.",
+      "allOf": [
+        {
+          "if": { "properties": { "category": { "pattern": "^(?:health|finance|identity)(?:\\.|$)" } }, "required": ["category"] },
+          "then": { "properties": { "sensitivity": { "const": "restricted" } } }
+        },
+        {
+          "if": { "properties": { "category": { "pattern": "^(?:place|relationship)(?:\\.|$)" } }, "required": ["category"] },
+          "then": { "properties": { "sensitivity": { "enum": ["high", "restricted"] } } }
+        },
+        {
+          "if": { "properties": { "category": { "pattern": "^(?:work|device|x)(?:\\.|$)" } }, "required": ["category"] },
+          "then": { "properties": { "sensitivity": { "enum": ["medium", "high", "restricted"] } } }
+        }
+      ]
+    },
+    "agentView": {
+      "title": "PAI memory object (agent view)",
+      "description": "What tools return to agents and what devices receive (spec 3.7). Only accepted memories are ever sent.",
+      "type": "object",
+      "properties": {
+        "id": { "$ref": "#/$defs/memoryId" },
+        "category": { "$ref": "#/$defs/category" },
+        "key": { "$ref": "#/$defs/key" },
+        "content": { "$ref": "#/$defs/content" },
+        "value": { "$ref": "#/$defs/value" },
+        "lang": { "$ref": "#/$defs/lang" },
+        "valid_until": { "$ref": "#/$defs/timestamp" },
+        "confidence": { "$ref": "#/$defs/confidence" },
+        "observed_at": { "$ref": "#/$defs/timestamp" },
+        "source": { "$ref": "#/$defs/sourceAgentView" },
+        "sensitivity": { "$ref": "#/$defs/sensitivity" },
+        "confirmed": { "type": "boolean" },
+        "updated_at": { "$ref": "#/$defs/timestamp" }
+      },
+      "required": ["id", "category", "content", "source", "sensitivity", "confirmed", "updated_at"],
+      "additionalProperties": false,
+      "allOf": [
+        { "$ref": "#/$defs/sensitivityFloor" },
+        { "$ref": "slots.schema.json#/$defs/slotBinding" }
+      ]
+    }
+  }
+}

@@ -1,0 +1,33 @@
+{
+  "name": "pai-node",
+  "version": "0.1.0",
+  "description": "Reference PAI home node: an MCP server implementing the Core node profile of PAI Protocol 0.1 (local MCP part).",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "pai-node": "dist/cli.js"
+  },
+  "scripts": {
+    "sync:protocol": "node scripts/sync-protocol.mjs",
+    "build": "node scripts/sync-protocol.mjs --if-available && tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test --test-reporter=spec \"test/**/*.test.ts\"",
+    "start": "node dist/cli.js serve",
+    "dev": "node src/cli.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "^2.4.0",
+    "ajv": "^8.20.0",
+    "ajv-formats": "^3.0.1",
+    "libsodium-wrappers-sumo": "^0.8.4"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "^2.4.0",
+    "@types/node": "^24.19.2",
+    "typescript": "5.9"
+  }
+}

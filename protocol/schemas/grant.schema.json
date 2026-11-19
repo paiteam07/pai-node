@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "grant.schema.json",
+  "title": "PAI grant",
+  "description": "PAI Protocol 0.1, chapter 6. What one principal may do with which categories. Grants combine as a union. Only the owner creates them. $defs/principal describes agents, devices and maker clouds.",
+  "type": "object",
+  "properties": {
+    "id": { "$ref": "#/$defs/grantId" },
+    "principal": { "$ref": "#/$defs/principalId" },
+    "category": { "$ref": "#/$defs/categoryFilter" },
+    "actions": { "$ref": "#/$defs/actions" },
+    "max_sensitivity": { "$ref": "memory.schema.json#/$defs/sensitivity", "description": "Highest sensitivity the principal may read or forget. Default medium." },
+    "auto_accept_up_to": { "$ref": "#/$defs/autoAccept" },
+    "expires_at": {
+      "type": ["string", "null"],
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:\\d{2})$"
+    },
+    "created_at": { "$ref": "memory.schema.json#/$defs/timestamp" }
+  },
+  "required": ["id", "principal", "category", "actions", "max_sensitivity", "auto_accept_up_to", "created_at"],
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "$comment": "Auto-accepting high or restricted memories is allowed only for one exact subcategory (spec 4.4, 6.2).",
+      "if": { "properties": { "auto_accept_up_to": { "enum": ["high", "restricted"] } }, "required": ["auto_accept_up_to"] },
+      "then": { "properties": { "category": { "pattern": "^[a-z][a-z0-9_]{0,31}(?:\\.[a-z][a-z0-9_]{0,31}){1,4}$" } } }
+    }
+  ],
+  "$defs": {
+    "ulid": { "type": "string", "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$" },
+    "grantId": { "type": "string", "pattern": "^grt_[0-9A-HJKMNP-TV-Z]{26}$" },
+    "principalId": {
+      "description": "agt_ (agent), dev_ (device) or cld_ (maker cloud), followed by a ULID.",
+      "type": "string",
+      "pattern": "^(?:agt|dev|cld)_[0-9A-HJKMNP-TV-Z]{26}$"
+    },
+    "categoryFilter": {
+      "description": "A category path, a path followed by '.*' (that path and everything below), or '*' (every non-restricted category). A filter matches a restricted category only if its first segment names it.",
+      "type": "string",
+      "maxLength": 130,
+      "pattern": "^(?:\\*|[a-z][a-z0-9_]{0,31}(?:\\.[a-z][a-z0-9_]{0,31}){0,4}(?:\\.\\*)?)$"
+    },
+    "actions": {
+      "type": "array",
+      "items": { "type": "string", "enum": ["read", "propose", "forget"] },
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "autoAccept": {
+      "description": "Highest sensitivity at which this principal's proposals are accepted without asking. Default medium.",
+      "type": "string",
+      "enum": ["none", "low", "medium", "high", "restricted"]
+    },
+    "deviceCategory": {
+      "description": "Spec 7.4. Agents see the generic name for the category, never a model or brand.",
+      "type": "string",
+      "enum": ["ai_glasses", "ai_earbuds", "ai_wearable", "ai_desk_device", "smart_home", "car", "phone", "computer", "other"]
+    },
+    "principal": {
+      "title": "PAI principal",
+      "type": "object",
+      "properties": {
+        "id": { "$ref": "#/$defs/principalId" },
+        "kind": { "type": "string", "enum": ["agent", "device", "cloud"] },
+        "name": { "type": "string", "minLength": 1, "maxLength": 64, "description": "Display name, editable by the owner." },
+        "device_category": { "$ref": "#/$defs/deviceCategory" },
+        "created_at": { "$ref": "memory.schema.json#/$defs/timestamp" }
+      },
+      "required": ["id", "kind", "name", "created_at"],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": { "properties": { "kind": { "enum": ["device", "cloud"] } }, "required": ["kind"] },
+          "then": { "required": ["device_category"] },
+          "else": { "not": { "required": ["device_category"] } }
+        }
+      ]
+    }
+  }
+}

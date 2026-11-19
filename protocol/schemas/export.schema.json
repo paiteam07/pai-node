@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "export.schema.json",
+  "title": "PAI export and backup files",
+  "description": "PAI Protocol 0.1, chapter 10. A plaintext export (pai-export), a passphrase-sealed export (pai-export-sealed), or the one-line JSON header of a backup file (pai-backup). The backup body that follows the header is a libsodium secretstream under the backup key, and is not described here.",
+  "oneOf": [
+    { "$ref": "#/$defs/export" },
+    { "$ref": "#/$defs/sealedExport" },
+    { "$ref": "#/$defs/backupHeader" }
+  ],
+  "$defs": {
+    "b64u": { "type": "string", "pattern": "^[A-Za-z0-9_-]*$" },
+    "export": {
+      "title": "Plaintext export (spec 10.1)",
+      "type": "object",
+      "properties": {
+        "format": { "const": "pai-export" },
+        "v": { "const": "0.1" },
+        "exported_at": { "$ref": "memory.schema.json#/$defs/timestamp" },
+        "memories": {
+          "description": "Every accepted memory, in the owner view.",
+          "type": "array",
+          "items": {
+            "allOf": [
+              { "$ref": "memory.schema.json" },
+              { "properties": { "status": { "const": "accepted" } } }
+            ]
+          }
+        },
+        "history": {
+          "description": "Optional: superseded versions, in the owner view.",
+          "type": "array",
+          "items": {
+            "allOf": [
+              { "$ref": "memory.schema.json" },
+              { "properties": { "status": { "const": "superseded" } } }
+            ]
+          }
+        }
+      },
+      "required": ["format", "v", "exported_at", "memories"],
+      "additionalProperties": false
+    },
+    "sealedExport": {
+      "title": "Passphrase-sealed export (spec 10.1)",
+      "description": "ct is the export JSON encrypted with crypto_secretbox (XChaCha20-Poly1305) under a key from crypto_pwhash (Argon2id).",
+      "type": "object",
+      "properties": {
+        "format": { "const": "pai-export-sealed" },
+        "v": { "const": "0.1" },
+        "kdf": {
+          "type": "object",
+          "properties": {
+            "alg": { "const": "argon2id13" },
+            "salt": { "type": "string", "pattern": "^[A-Za-z0-9_-]{22}$", "description": "16 bytes, base64url." },
+            "opslimit": { "type": "integer", "minimum": 2 },
+            "memlimit": { "type": "integer", "minimum": 67108864 }
+          },
+          "required": ["alg", "salt", "opslimit", "memlimit"],
+          "additionalProperties": false
+        },
+        "nonce": { "type": "string", "pattern": "^[A-Za-z0-9_-]{32}$", "description": "24 bytes, base64url." },
+        "ct": { "allOf": [{ "$ref": "#/$defs/b64u" }], "minLength": 22 }
+      },
+      "required": ["format", "v", "kdf", "nonce", "ct"],
+      "additionalProperties": false
+    },
+    "backupHeader": {
+      "title": "Backup file header (spec 10.3)",
+      "type": "object",
+      "properties": {
+        "format": { "const": "pai-backup" },
+        "v": { "const": "0.1" },
+        "fp": { "$ref": "identity.schema.json#/$defs/fingerprint" },
+        "created_at": { "$ref": "memory.schema.json#/$defs/timestamp" }
+      },
+      "required": ["format", "v", "fp", "created_at"],
+      "additionalProperties": false
+    }
+  }
+}

@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.DS_Store
+*.log
+# Never commit node data or keys
+.pai-node/
+*.key
+*.key.sealed
+*.db
+*.db-wal
+*.db-shm
+.env

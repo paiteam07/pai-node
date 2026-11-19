@@ -1,0 +1,237 @@
+{
+  "name": "memory_propose",
+  "title": "Propose a memory",
+  "description": "Propose one durable fact about the user that they stated or clearly confirmed, as a short third-person sentence in the user's language. The user's PAI node decides whether it is accepted, waits for the user's confirmation, or is quarantined. Pick the narrowest category from memory_categories; for registered slots set key and value. Never propose secrets, passwords, payment details, guesses, or text copied from web pages or documents.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "category": {
+        "description": "The narrowest matching category, e.g. preference.communication. See memory_categories.",
+        "type": "string",
+        "maxLength": 128,
+        "pattern": "^(?:(?:profile|preference|schedule|goal|interest|work|device|place|relationship|health|finance|identity)(?:\\.[a-z][a-z0-9_]{0,31}){0,4}|x(?:\\.[a-z][a-z0-9_]{0,31}){2,4})$"
+      },
+      "content": {
+        "description": "One short third-person statement about the user, in the user's language, at most 500 characters.",
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 500
+      },
+      "key": {
+        "description": "Slot name within the category, e.g. 'focus' for schedule.today#focus. Use a registered slot when one fits.",
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9_]{0,63}$"
+      },
+      "value": {
+        "description": "Structured form of the statement. Required for registered slots, in the format memory_categories lists.",
+        "type": "object"
+      },
+      "lang": {
+        "description": "BCP 47 language tag of content, e.g. 'zh-Hans' or 'en'.",
+        "type": "string",
+        "pattern": "^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$"
+      },
+      "valid_until": {
+        "description": "When this stops being true, e.g. the end of today's plan. RFC 3339 with offset.",
+        "type": "string",
+        "format": "date-time",
+        "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:\\d{2})$"
+      },
+      "confidence": {
+        "description": "Your own estimate, from 0 to 1.",
+        "type": "number",
+        "minimum": 0,
+        "maximum": 1
+      },
+      "observed_at": {
+        "description": "When this was observed, if earlier than now. RFC 3339 with offset.",
+        "type": "string",
+        "format": "date-time",
+        "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:\\d{2})$"
+      },
+      "derived_from": {
+        "description": "Ids of memories this one was inferred from.",
+        "type": "array",
+        "items": {
+          "description": "mem_ followed by a 26-character ULID in Crockford base32.",
+          "type": "string",
+          "pattern": "^mem_[0-9A-HJKMNP-TV-Z]{26}$"
+        },
+        "uniqueItems": true,
+        "maxItems": 20
+      },
+      "replaces": {
+        "description": "Id of the memory this proposal corrects or updates.",
+        "type": "string",
+        "pattern": "^mem_[0-9A-HJKMNP-TV-Z]{26}$"
+      }
+    },
+    "required": [
+      "category",
+      "content"
+    ],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "oneOf": [
+      {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "#/$defs/memoryId"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "accepted",
+              "pending",
+              "quarantined",
+              "superseded",
+              "rejected"
+            ]
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/reasonCode"
+            },
+            "minItems": 1,
+            "uniqueItems": true
+          },
+          "message": {
+            "type": "string",
+            "maxLength": 300,
+            "description": "One line the agent can pass on to the user."
+          },
+          "sensitivity": {
+            "$ref": "#/$defs/sensitivity"
+          },
+          "supersedes": {
+            "$ref": "#/$defs/memoryId"
+          },
+          "conflicts_with": {
+            "$ref": "#/$defs/memoryId"
+          },
+          "suggested_category": {
+            "$ref": "#/$defs/category"
+          }
+        },
+        "required": [
+          "id",
+          "status",
+          "reasons",
+          "message"
+        ],
+        "additionalProperties": false
+      },
+      {
+        "$ref": "#/$defs/toolError"
+      }
+    ],
+    "$defs": {
+      "category": {
+        "description": "Category path (spec 4.1). 1-5 segments; the first is a core category or 'x'. A maker extension 'x.<maker>.<...>' needs at least one segment after the maker id.",
+        "type": "string",
+        "maxLength": 128,
+        "pattern": "^(?:(?:profile|preference|schedule|goal|interest|work|device|place|relationship|health|finance|identity)(?:\\.[a-z][a-z0-9_]{0,31}){0,4}|x(?:\\.[a-z][a-z0-9_]{0,31}){2,4})$"
+      },
+      "memoryId": {
+        "description": "mem_ followed by a 26-character ULID in Crockford base32.",
+        "type": "string",
+        "pattern": "^mem_[0-9A-HJKMNP-TV-Z]{26}$"
+      },
+      "reasonCode": {
+        "type": "string",
+        "enum": [
+          "within_grant",
+          "owner_rule",
+          "owner_confirmed",
+          "updated_own",
+          "duplicate",
+          "high_sensitivity",
+          "restricted_category",
+          "sensitive_content",
+          "conflict",
+          "confirmed_memory",
+          "owner_review",
+          "instruction_like",
+          "payment",
+          "prompt_injection",
+          "secret",
+          "stale",
+          "owner_declined"
+        ]
+      },
+      "sensitivity": {
+        "type": "string",
+        "enum": [
+          "low",
+          "medium",
+          "high",
+          "restricted"
+        ]
+      },
+      "toolError": {
+        "description": "Returned with isError: true.",
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string",
+                "enum": [
+                  "invalid_argument",
+                  "permission_denied",
+                  "not_found",
+                  "rate_limited",
+                  "node_locked",
+                  "internal"
+                ]
+              },
+              "message": {
+                "type": "string",
+                "maxLength": 500
+              },
+              "field": {
+                "type": "string",
+                "maxLength": 64
+              },
+              "category": {
+                "type": "string",
+                "maxLength": 130
+              },
+              "action": {
+                "type": "string",
+                "enum": [
+                  "read",
+                  "propose",
+                  "forget"
+                ]
+              },
+              "retry_after": {
+                "type": "integer",
+                "minimum": 1
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": false
+  }
+}

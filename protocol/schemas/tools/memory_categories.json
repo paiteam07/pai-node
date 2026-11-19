@@ -1,0 +1,238 @@
+{
+  "name": "memory_categories",
+  "title": "List memory categories and this client's access",
+  "description": "List the categories this client may read, propose to or forget in, together with the category taxonomy and registered slots. Use it to pick the right category and key before proposing.",
+  "inputSchema": {
+    "type": "object",
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "oneOf": [
+      {
+        "type": "object",
+        "properties": {
+          "grants": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/grantSummary"
+            }
+          },
+          "taxonomy": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/taxonomyEntry"
+            }
+          },
+          "in_use": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/category"
+            },
+            "description": "Readable subcategories that currently hold memories."
+          }
+        },
+        "required": [
+          "grants",
+          "taxonomy"
+        ],
+        "additionalProperties": false
+      },
+      {
+        "$ref": "#/$defs/toolError"
+      }
+    ],
+    "$defs": {
+      "category": {
+        "description": "Category path (spec 4.1). 1-5 segments; the first is a core category or 'x'. A maker extension 'x.<maker>.<...>' needs at least one segment after the maker id.",
+        "type": "string",
+        "maxLength": 128,
+        "pattern": "^(?:(?:profile|preference|schedule|goal|interest|work|device|place|relationship|health|finance|identity)(?:\\.[a-z][a-z0-9_]{0,31}){0,4}|x(?:\\.[a-z][a-z0-9_]{0,31}){2,4})$"
+      },
+      "categoryFilter": {
+        "description": "A category path, a path followed by '.*' (that path and everything below it), or '*' (every non-restricted category).",
+        "type": "string",
+        "maxLength": 130,
+        "pattern": "^(?:\\*|[a-z][a-z0-9_]{0,31}(?:\\.[a-z][a-z0-9_]{0,31}){0,4}(?:\\.\\*)?)$"
+      },
+      "grantSummary": {
+        "type": "object",
+        "properties": {
+          "category": {
+            "$ref": "#/$defs/categoryFilter"
+          },
+          "actions": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "read",
+                "propose",
+                "forget"
+              ]
+            },
+            "minItems": 1,
+            "uniqueItems": true
+          },
+          "max_sensitivity": {
+            "$ref": "#/$defs/sensitivity"
+          },
+          "auto_accept": {
+            "type": "boolean",
+            "description": "True if this client's proposals in this category are accepted without asking the user."
+          },
+          "expires_at": {
+            "$ref": "#/$defs/timestamp"
+          }
+        },
+        "required": [
+          "category",
+          "actions",
+          "max_sensitivity"
+        ],
+        "additionalProperties": false
+      },
+      "sensitivity": {
+        "type": "string",
+        "enum": [
+          "low",
+          "medium",
+          "high",
+          "restricted"
+        ]
+      },
+      "slotRef": {
+        "description": "A slot, written category#key.",
+        "type": "string",
+        "maxLength": 193,
+        "pattern": "^(?:(?:profile|preference|schedule|goal|interest|work|device|place|relationship|health|finance|identity)(?:\\.[a-z][a-z0-9_]{0,31}){0,4}|x(?:\\.[a-z][a-z0-9_]{0,31}){2,4})#[a-z][a-z0-9_]{0,63}$"
+      },
+      "slotSpec": {
+        "description": "A registered slot and the JSON Schema its value must match.",
+        "type": "object",
+        "properties": {
+          "slot": {
+            "$ref": "#/$defs/slotRef"
+          },
+          "value_schema": {
+            "type": "object"
+          },
+          "example": {
+            "type": "string",
+            "maxLength": 300,
+            "description": "An example content sentence."
+          }
+        },
+        "required": [
+          "slot",
+          "value_schema"
+        ],
+        "additionalProperties": false
+      },
+      "taxonomyEntry": {
+        "type": "object",
+        "properties": {
+          "category": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]{0,31}$"
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 300
+          },
+          "default_sensitivity": {
+            "$ref": "#/$defs/sensitivity"
+          },
+          "restricted": {
+            "type": "boolean"
+          },
+          "subcategories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/category"
+            }
+          },
+          "slots": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/slotSpec"
+            }
+          }
+        },
+        "required": [
+          "category",
+          "description",
+          "default_sensitivity",
+          "restricted"
+        ],
+        "additionalProperties": false
+      },
+      "timestamp": {
+        "description": "RFC 3339 date-time with an explicit offset.",
+        "type": "string",
+        "format": "date-time",
+        "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:\\d{2})$"
+      },
+      "toolError": {
+        "description": "Returned with isError: true.",
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string",
+                "enum": [
+                  "invalid_argument",
+                  "permission_denied",
+                  "not_found",
+                  "rate_limited",
+                  "node_locked",
+                  "internal"
+                ]
+              },
+              "message": {
+                "type": "string",
+                "maxLength": 500
+              },
+              "field": {
+                "type": "string",
+                "maxLength": 64
+              },
+              "category": {
+                "type": "string",
+                "maxLength": 130
+              },
+              "action": {
+                "type": "string",
+                "enum": [
+                  "read",
+                  "propose",
+                  "forget"
+                ]
+              },
+              "retry_after": {
+                "type": "integer",
+                "minimum": 1
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "annotations": {
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false
+  }
+}
