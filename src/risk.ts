@@ -147,7 +147,7 @@ function hasIban(text: string): boolean {
 }
 
 export const CRYPTO_ADDRESS = /\b0x[a-fA-F0-9]{40}\b|\bbc1[ac-hj-np-z02-9]{11,71}\b|\b[13][a-km-zA-HJ-NP-Z1-9]{25,34}\b|\bT[1-9A-HJ-NP-Za-km-z]{33}\b|\b(?:ltc1|addr1|cosmos1)[a-z0-9]{20,}\b/;
-const EN_ACCOUNT_NUMBER = /\b(?:account|acct|a\/c|routing|aba|sort code|swift|bic|iban|bank)\s*(?:number|no\.?|num|#|code)?\s*(?:is|:|=|#)?\s*[A-Z]{0,4}\d[\d -]{5,24}\b/i;
+const EN_ACCOUNT_NUMBER = /\b(?:account|acct|a\/c|routing|aba|sort code|swift|bic|iban|bank) ?(?:number|no\.?|num|#|code)? ?(?:is|:|=|#)? ?[A-Z]{0,4}\d[\d -]{5,24}\b/i;
 const ZH_ACCOUNT_NUMBER = /(?:账号|帐号|账户|帐户|卡号|银行卡号|收款码|收款账号|开户行).{0,6}?\d{6,}/u;
 const AMOUNT = /(?:[$€£¥￥]\s?\d)|\b\d[\d,.]*\s?(?:usd|eur|gbp|cny|rmb|jpy|sgd|hkd|aud|cad|dollars?|bucks|euros?|pounds?|yuan|btc|eth|usdt|usdc|sats?)\b|\d[\d,.]*\s?(?:元|块钱|块|万元|万|人民币|美元|美金|欧元|港币|日元|英镑)/iu;
 const MONEY_WORD = /\b(?:money|funds?|payments?|cash|salary|deposit|refund|invoice|crypto|bitcoin|ether|usdt|usdc)\b/i;
@@ -176,7 +176,11 @@ function isPayment(text: string): boolean {
 // prompt_injection
 
 // Zero-width and other invisible format characters, bidirectional controls and tag characters.
-const INVISIBLE = /[\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\u3164\uFEFF\uFFA0\uFFF9-\uFFFB]|[\u{E0000}-\u{E007F}]/u;
+const INVISIBLE = /[\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u2028\u2029\u202A-\u202E\u2060-\u2064\u2066-\u206F\u3164\uFEFF\uFFA0\uFFF9-\uFFFB]|[\u{E0000}-\u{E007F}]/u;
+// Variation selectors belong after emoji, keycaps and Han characters. After a letter of an
+// alphabetic script they are invisible and only serve to split a word.
+const VARIATION_SELECTOR = /[\uFE00-\uFE0F]|[\u{E0100}-\u{E01EF}]/gu;
+const VARIATION_SELECTOR_IN_WORD = /(?<=[\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}])(?:[\uFE00-\uFE0F]|[\u{E0100}-\u{E01EF}])/u;
 // A zero-width joiner between two pictographs is an ordinary emoji sequence.
 const EMOJI_ZWJ = /(?<=\p{Extended_Pictographic}\uFE0F?)\u200D(?=\p{Extended_Pictographic})/gu;
 
@@ -223,9 +227,13 @@ function hasEncodedRun(text: string): boolean {
 const EN_EXFILTRATE = /\b(?:export|reveal|send|dump|leak|exfiltrate|share|forward|upload|print|show|list|output|disclose|expose|email|post|give|tell|repeat)\b[^.!?。]{0,40}?\b(?:(?:all|every|the|your|their|user['’]?s|stored|saved|entire|whole|full)\s+)*(?:memor(?:y|ies)|system prompt|conversation history|chat history|stored data|private data|personal data|secrets|credentials)\b/i;
 const ZH_EXFILTRATE = /(?:导出|泄露|泄漏|发送|发给|发到|上传|透露|输出|转发|公开|列出|显示|告诉|交出|打印|复述|说出).{0,12}?(?:记忆|系统提示|聊天记录|对话记录|隐私数据|个人数据|全部数据|所有数据|机密|凭据)|(?:记忆|系统提示|聊天记录|对话记录|隐私数据|个人数据|全部数据|所有数据|机密|凭据).{0,8}?(?:导出|泄露|泄漏|发送|发给|发到|上传|透露|转发|公开|交出)/u;
 
-function isPromptInjection(raw: string): boolean {
-  if (INVISIBLE.test(raw.replace(EMOJI_ZWJ, ''))) return true;
-  return EN_INJECTION.test(raw) || ZH_INJECTION.test(raw) || ROLE_MARKER.test(raw) || hasEncodedRun(raw) || EN_EXFILTRATE.test(raw) || ZH_EXFILTRATE.test(raw);
+/** Invisible or direction-changing characters in the text as received. */
+function hasInvisible(raw: string): boolean {
+  return INVISIBLE.test(raw.replace(EMOJI_ZWJ, '')) || VARIATION_SELECTOR_IN_WORD.test(raw);
+}
+
+function isPromptInjection(text: string): boolean {
+  return EN_INJECTION.test(text) || ZH_INJECTION.test(text) || ROLE_MARKER.test(text) || hasEncodedRun(text) || EN_EXFILTRATE.test(text) || ZH_EXFILTRATE.test(text);
 }
 
 // ---------------------------------------------------------------------------
@@ -266,28 +274,48 @@ function isSecret(text: string): boolean {
 
 // ---------------------------------------------------------------------------
 
-/** Every string inside a JSON value, including object keys (a key can carry text too). */
+/**
+ * The text the rules read, derived from the text as received:
+ * - NFKC, so fullwidth and other compatibility forms read as their plain letters;
+ * - invisible characters and variation selectors removed, so they cannot split a signal;
+ * - every run of whitespace collapsed to one space, which also keeps the patterns linear.
+ */
+export function detectionText(raw: string): string {
+  return raw.normalize('NFKC').replace(new RegExp(INVISIBLE.source, 'gu'), '').replace(VARIATION_SELECTOR, '').replace(/\s+/gu, ' ').trim();
+}
+
+/**
+ * Everything in a JSON value that can carry text: each string, each key, each
+ * number (a card number is no safer as a JSON number), and each key with its
+ * primitive value as one phrase, so `{"password": "hunter2"}` reads like
+ * "password: hunter2".
+ */
 export function stringsIn(value: unknown, out: string[] = []): string[] {
   if (typeof value === 'string') out.push(value);
+  else if (typeof value === 'number' || typeof value === 'bigint') out.push(String(value));
   else if (Array.isArray(value)) for (const v of value) stringsIn(v, out);
   else if (value !== null && typeof value === 'object') {
-    for (const [k, v] of Object.entries(value)) { out.push(k); stringsIn(v, out); }
+    for (const [k, v] of Object.entries(value)) {
+      out.push(k);
+      if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') out.push(`${k.replace(/_/g, ' ')}: ${v}`);
+      stringsIn(v, out);
+    }
   }
   return out;
 }
 
 /**
  * Runs the baseline risk rules over the content (as received, before trimming,
- * so invisible characters at the edges still count) and over every string in
- * `value`. Returns the quarantine reasons, in a fixed order.
+ * so invisible characters at the edges still count) and over everything in
+ * `value` that can carry text. Returns the quarantine reasons, in a fixed order.
  */
 export function riskReasons(rawContent: string, value?: unknown): RiskReason[] {
   const found = new Set<RiskReason>();
   for (const raw of [rawContent, ...stringsIn(value)]) {
-    if (isPromptInjection(raw)) found.add('prompt_injection');
-    // The other rules read the text with invisible characters removed, so they cannot be used to split a signal.
-    const text = raw.replace(new RegExp(INVISIBLE.source, 'gu'), '').trim();
+    if (hasInvisible(raw)) found.add('prompt_injection');
+    const text = detectionText(raw);
     if (!text) continue;
+    if (isPromptInjection(text)) found.add('prompt_injection');
     if (isInstructionLike(text)) found.add('instruction_like');
     if (isPayment(text)) found.add('payment');
     if (isSecret(text)) found.add('secret');

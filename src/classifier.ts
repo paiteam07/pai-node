@@ -4,7 +4,7 @@
 //
 // The spec leaves the reference rules open (OPEN-QUESTIONS, "Content
 // classifier"). These are this node's baseline rules; a node MAY add better ones.
-import { stringsIn } from './risk.ts';
+import { detectionText, stringsIn } from './risk.ts';
 
 export type SensitiveClass = 'health' | 'finance' | 'identity';
 
@@ -69,7 +69,8 @@ const SUGGEST: Record<SensitiveClass, (text: string) => string> = {
  * order only affects the suggested category.
  */
 export function classify(content: string, value?: unknown): Classification | undefined {
-  const text = [content, ...stringsIn(value)].join('\n');
+  // Read through the same normalization as the risk rules, so compatibility forms cannot hide a term.
+  const text = [content, ...stringsIn(value)].map(detectionText).join(' . ');
   let cls: SensitiveClass | undefined;
   if (IDENTITY_EN.test(text) || IDENTITY_ZH.test(text)) cls = 'identity';
   else if (HEALTH_EN.test(text) || HEALTH_ZH.test(text)) cls = 'health';
