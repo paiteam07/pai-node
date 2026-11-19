@@ -8,6 +8,7 @@ It implements the local-MCP part of the **Core node** profile of [PAI Protocol 0
 - Every write is a proposal. The node checks it and accepts it, holds it for the owner, or quarantines it.
 - Grants per client, a sensitivity ceiling per grant, and an audit log without content.
 - Memory is encrypted at rest. Forgetting erases every version and leaves a tombstone.
+- A recovery key and daily encrypted backups, so the memory survives losing the machine.
 - An owner command line for everything the protocol gives only to the owner.
 
 **Status:** pre-release, private. License: Apache-2.0.
@@ -33,6 +34,12 @@ node dist/cli.js init
 ```
 
 This creates `~/.pai-node` (override with `--home` or `PAI_NODE_HOME`). On macOS the database key goes into your login keychain; elsewhere it is a file only you can read. Use `--key-store file` or `--key-store passphrase` to choose.
+
+It also prints your **recovery key**, once: 32 characters in 8 groups of 4. Write it down and keep it away from this computer. Then pick a folder for backups, ideally on another disk or in a synced folder (backups are encrypted):
+
+```bash
+node dist/cli.js backup set-folder ~/Documents/pai-backups
+```
 
 **3. Add an agent**
 
@@ -95,6 +102,9 @@ Run `node dist/cli.js --help` for the full list. In short:
 | Export and import | `export --out DIR [--history] [--passphrase-env VAR]`, `import FILE [--trusted]` |
 | Text to paste into another assistant | `bridge export --categories "preference.*,profile.*"` |
 | See who did what | `audit [--agent <agent>]` |
+| Pick the backup folder, back up now, list backups | `backup set-folder DIR`, `backup now`, `backup list` |
+| Check the recovery key you wrote down | `recovery verify` |
+| Restore a backup on a new machine | `restore FILE --home NEW_HOME` |
 | Housekeeping (also runs by itself, at most once a day, when a server starts) | `sweep` |
 
 Things worth knowing:
@@ -103,6 +113,14 @@ Things worth knowing:
 - **What an agent reads leaves your machine.** It enters that AI provider's context. The command line says so whenever you create a grant.
 - **Exports are plaintext** unless you give a passphrase. The command line warns you and asks before writing one.
 - **Changes apply at once.** A revoked grant or key stops working on the agent's next request, with no restart.
+
+## Recovery key and backups
+
+- **The recovery key is the root of your identity.** It is shown once, at `init`, and the node does not keep it. From it the node derives your identity key and the key that encrypts backups, and keeps those two sealed in its store. Anyone who has the recovery key can read your backups; without it, nobody can restore one, including you. `recovery verify` checks what you wrote down against the node.
+- **Backups are written by themselves,** once a day, whenever a server process starts or has been running for a while, to the folder you picked. Each is one file, `pai-backup-<time>.paibak`: a one-line header and an encrypted stream. It holds every memory with its history and tombstones, the waiting proposals and forget requests, your agents and their grants, the audit log and the node's settings. It holds none of the node's keys and no client keys.
+- **Backups older than 30 days are deleted,** always keeping the newest, so anything you forget is gone from every backup within 30 days.
+- **To restore,** install the node on the new machine and run `restore FILE --home NEW_HOME`. It asks for the recovery key, checks it against the backup before decrypting anything (which also catches typos), and builds a new node. Your agents come back with their grants but without their client keys: give each a new one with `agent rotate-key` and paste it into that client's configuration. Then pick a backup folder again.
+- A node created before this feature has no identity: run `recovery setup` once to get its recovery key.
 
 ## What is implemented
 
@@ -115,6 +133,8 @@ Things worth knowing:
 | §9 Write validation | The four checks; baseline risk rules in English and Chinese; a sensitivity classifier for health, finance and identity; the pending queue and the quarantine with 30-day expiry |
 | §10 Export and import | Plaintext export (JSON plus a Markdown copy); passphrase-sealed export; import of a PAI export, trusted or not; the text export of the manual bridge |
 | §11 Versioning | Announces `{"version": "0.1", "profiles": []}` under the spec's placeholder `_meta` key |
+| §7.1–7.2 Identity and recovery | The recovery key; derivation of the identity key and the backup key; the identity fingerprint and user id |
+| §10.3 Backups | The backup file (header plus secretstream); daily backups to the owner's folder; rotation after 30 days; restore with the recovery key |
 | §2.2, §13.3 | Encryption at rest; the key in the platform key store; no content in logs |
 
 ## What is not implemented
@@ -122,8 +142,8 @@ Things worth knowing:
 Stated plainly, so nobody assumes otherwise. This node does **not** yet pass Core node conformance, and it announces no conformance profile.
 
 - **Devices: none of it.** No relay, no encrypted inbox, no pairing, no device or maker-cloud principals, no downlink (upserts, tombstone delivery, grant updates), no acknowledgement tracking. `devices_notified` is always 0. (§7.4, §8)
-- **Identity and recovery.** No recovery key, identity key, node certificate or moving the node. (§7.1–7.3)
-- **Backups.** No encrypted backups and no restore. **If the database key or the node folder is lost, the memory is lost.** Export regularly. (§10.3)
+- **Node certificate and node keys.** The identity key exists but signs nothing yet: there are no node signing or encryption keys, no node certificate, and a restore does not notify any device. Backups therefore carry `node_cert: null` and no stream state. (§7.1, §7.3 steps 3 to 5)
+- **Identity key rotation.** A leaked recovery key cannot be replaced; the spec has no way to do it either. (§7.6)
 - **Remote MCP** (the Full profile): no Streamable HTTP, tunnel or OAuth. (§6.8)
 - **In-conversation confirmation.** The node never asks through MCP elicitation. Proposals and forget requests that need you always wait in the queue. The spec only recommends this. (§5.2.5)
 - **Change notifications.** No `notifications/tools/list_changed` and no resource subscriptions. Grant changes still apply on the next request. (§5.2.1, §5.9)
@@ -136,6 +156,8 @@ Stated plainly, so nobody assumes otherwise. This node does **not** yet pass Cor
 
 - **One process per agent.** Each MCP client launches its own `pai-node serve`, which opens the shared store. The client key in its environment identifies the agent. Grants are read again on every request.
 - **Storage.** One SQLite file (`node.db`, Node's built-in SQLite, WAL mode). Each record is sealed with XChaCha20-Poly1305 and bound to its table and row. What stays in plaintext columns is only what the node must index: opaque ids, status, timestamps, the hash of each client key, and a keyed BLAKE2b index of each slot. Categories, keys, content, values, grants, agent names and audit details are inside the sealed records.
+- **Identity.** The recovery key is 160 random bits. The node derives the Ed25519 identity key and the backup key from it as §7.2 says, and keeps both sealed in the store under the database key; the recovery key itself is never stored.
+- **Backup files.** The spec fixes the header and the cipher but not how the stream is framed or what the archive looks like. This node writes the 24-byte secretstream header, then length-prefixed chunks of at most 64 KiB, the last one tagged final; the plaintext is one JSON document. The exact layout is at the top of `src/backup.ts`. Another implementation may not be able to read it until the spec settles this; see [SPEC-QUESTIONS.md](SPEC-QUESTIONS.md), section F.
 - **Keys.** A random 32-byte database key, kept in the macOS keychain, in a `0600` file, or wrapped under an Argon2id key from a passphrase. In passphrase mode the node runs locked until `PAI_NODE_PASSPHRASE` (or `PAI_NODE_PASSPHRASE_FILE`) is supplied, and every tool answers `node_locked`.
 - **Search** is lexical (words, and character pairs for Chinese) and scans the readable memories in memory. That suits a personal store; there are no embeddings.
 - **Risk rules and the classifier** are heuristics (`src/risk.ts`, `src/classifier.ts`). They pass the protocol's conformance corpus. They will have false positives, which land in the queue or the quarantine for you to review, and they are not a guarantee against a determined attacker.
@@ -168,12 +190,13 @@ The tests need no build: Node runs the TypeScript sources directly.
 | `test/export.test.ts` | Export against the export schema; export then import round trips; sealed exports; the bridge text |
 | `test/owner.test.ts` | The queues, grants, the audit log, housekeeping |
 | `test/store.test.ts` | Encryption at rest, the key stores, the locked node |
+| `test/backup.test.ts` | The recovery key and its derivations; the backup file and what it holds; damaged files; daily backups and rotation; restore |
 | `test/mcp.test.ts` | End to end over stdio with the official MCP client, on 2026-07-28 and through the 2025 handshake |
 | `test/cli.test.ts` | The owner command line |
 
 Every tool result and error in the tests is validated against that tool's own output schema.
 
-Layout: `src/node.ts` holds the protocol rules, `src/owner.ts` the owner-only operations, `src/server.ts` the MCP wiring, `src/store.ts` and `src/keystore.ts` storage and keys, `src/cli.ts` the command line.
+Layout: `src/node.ts` holds the protocol rules, `src/owner.ts` the owner-only operations, `src/server.ts` the MCP wiring, `src/store.ts` and `src/keystore.ts` storage and keys, `src/identity.ts` and `src/backup.ts` the recovery key and backups, `src/cli.ts` the command line.
 
 ## License
 

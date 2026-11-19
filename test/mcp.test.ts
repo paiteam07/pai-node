@@ -238,6 +238,20 @@ describe('MCP over stdio', () => {
     node.store.close();
   });
 
+  it('writes the daily backup when a server starts', async () => {
+    const { home, node, assistantKey } = setUp();
+    const dir = join(home, '..', 'backups');
+    node.owner.setBackupDir(dir);
+    assert.equal(node.owner.backups().length, 0);
+    const client = await connect(home, assistantKey);
+    checked('memory_categories', await client.callTool({ name: 'memory_categories', arguments: {} }));
+    assert.equal(node.owner.backups().length, 1, 'the server wrote today\'s backup when it opened the node');
+    const again = await connect(home, assistantKey);
+    checked('memory_categories', await again.callTool({ name: 'memory_categories', arguments: {} }));
+    assert.equal(node.owner.backups().length, 1, 'not a second one on the same day');
+    node.store.close();
+  });
+
   it('answers node_locked while the node waits for the owner to unlock it', async () => {
     const home = tempHome();
     const node = initNode(home, 'passphrase', { PAI_NODE_PASSPHRASE: 'open sesame' });

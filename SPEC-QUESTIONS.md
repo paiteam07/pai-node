@@ -199,3 +199,55 @@ Already open in OPEN-QUESTIONS ("Content classifier"). Two things the corpus cou
 ### E2. What the audit log records for the owner and for the node itself
 - **Spec:** §6.7 covers tool calls and inbox messages.
 - **This node:** also logs every owner action (principal `user`) and its own deletions of expired memories (principal `node`), with ids and counts, never content.
+
+## F. The recovery key and backups
+
+### F1. Which bytes of the recovery key are hashed **(blocks interop)**
+- **Spec:** §7.2 "`master = BLAKE2b-256(recovery key bytes)`". The key is "160 random bits, shown once as 32 Crockford base32 characters".
+- **Problem:** "recovery key bytes" can mean the 20 raw bytes or the 32 ASCII characters (with or without the hyphens). Each gives a different identity and backup key.
+- **This node:** hashes the 20 raw bytes.
+- **Suggested fix:** say "the 20 bytes the characters encode", and add a test vector (recovery key, identity public key, fingerprint, backup key) to the conformance data.
+
+### F2. How the backup stream is framed **(blocks interop)**
+- **Spec:** §10.3 "The second [part] is a `crypto_secretstream_xchacha20poly1305` stream under the backup key."
+- **Problem:** a secretstream is a 24-byte header plus separately authenticated messages. The spec does not say where the header goes, how large a chunk is, how chunks are delimited, or whether anything is passed as additional data.
+- **This node:** after the header line: the 24-byte secretstream header, then chunks, each a 4-byte big-endian ciphertext length followed by the ciphertext; plaintext chunks of at most 64 KiB; no additional data; the last chunk carries `TAG_FINAL`, and a file without it is rejected as truncated.
+
+### F3. What the archive inside a backup looks like **(blocks interop)**
+- **Spec:** §10.3 "The stream holds an archive with" six kinds of content; no format is given, and `export.schema.json` describes only the header.
+- **This node:** one JSON document: `{format: "pai-backup-archive", v, created_at, user_id, memories, principals, grants, streams, node_cert, audit, settings, node_state}`. `memories` are owner-view objects and tombstones (memory schema), `principals` and `grants` follow the grant schema. `node_state` holds what only this implementation needs (see F5).
+- **Suggested fix:** add an archive schema to `schemas/`.
+
+### F4. The backup key has to stay on the node
+- **Spec:** §7.1 lists the identity key as held by the node and does not list the backup key. §7.2 shows the recovery key once; §10.3 asks for a backup every day.
+- **Problem:** an unattended daily backup needs the backup key, so the node must keep it (or the master).
+- **This node:** keeps the identity seed and the backup key, sealed in its store under the database key. Neither is ever written into a backup.
+- **Suggested fix:** add the backup key to the table in §7.1, with where it is held.
+
+### F5. Waiting proposals and their reasons in a backup
+- **Spec:** §10.3 "all memories, in the owner view, including superseded versions and tombstones". Pending and quarantined proposals, the reasons they wait for, and pending forget requests are not mentioned.
+- **Problem:** the owner view (§3.1) has no field for a proposal's reasons, its suggested category, or the memory it would supersede. Without them a restored queue cannot say why an item waits.
+- **This node:** backs up pending and quarantined proposals as memories, and puts their reasons, the forget requests, the chain each version belongs to (needed for C3) and the "always ask" flag of each agent in a `node_state` section that another implementation may ignore.
+
+### F6. Local agents on a restored node
+- **Spec:** §7.2 a backup holds "the principals, with their public keys and inbox ids" and the grants. §7.3 "Local agents belong to a machine, so they are added again on the new machine."
+- **Problem:** it is unclear whether agent principals and their grants are restored, and whether the hash of a client key is part of a backup.
+- **This node:** restores agents and grants, so that memory sources, the audit log and the owner's choices stay meaningful, but backs up no client key hash. Every restored agent has no key until the owner issues a new one. A restore on the same machine after a disk failure therefore also needs new keys.
+
+### F7. Node certificate and stream state when there are no devices
+- **Spec:** a backup holds "the current node certificate" and "the state of every stream".
+- **This node:** has neither yet; the archive carries `node_cert: null` and `streams: []`, and a restore performs steps 1 and 2 of §7.3 only.
+
+### F8. Rotation, file names and where the fingerprint is visible
+- **Spec:** §10.3 the node "SHOULD replace older backups, so that forgotten content is gone from every backup within 30 days". No file name or extension is given.
+- **This node:** names files `pai-backup-<created_at>.paibak`, deletes its own identity's backups older than 30 days after each new one, and always keeps the newest. If the node does not run, old backups stay.
+- **Note:** the header's `fp` is readable by whoever hosts the backup folder (for example a cloud drive), while §7.1 says the user id, which is the same value with a prefix, "is shared only with the user's own paired devices and agents".
+
+### F9. Typing a recovery key
+- **Spec:** Crockford base32, no check character.
+- **This node:** accepts any case, spaces or hyphens, and Crockford's look-alikes (O as 0, I and L as 1). A typo is only caught against a node (`recovery verify`) or a backup's fingerprint.
+
+### F10. Which settings belong in a backup
+- **Spec:** "the node's settings".
+- **This node:** leaves out what describes the machine rather than the user's node: the backup folder and the times of the last backup and housekeeping run.
+
