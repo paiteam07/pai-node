@@ -69,7 +69,7 @@ Items marked **(blocks interop)** change what another implementation would put o
 ### B5. Proposals as an existence oracle
 - **Spec:** `conflict` comes with `conflicts_with` (§5.6), and a repeat returns `duplicate` with the existing id, with no condition that the caller may read the other memory. §5.2.6 says errors never reveal that a memory exists.
 - **Problem:** a propose-only principal can probe whether a slot is held, learn the holder's id, and confirm a guessed statement.
-- **This node:** returns `conflicts_with` only when the caller may read that memory. It returns `duplicate` only for a memory the caller may read; otherwise the proposal is an ordinary conflict (`pending`). That a slot is held is still visible, which seems unavoidable.
+- **This node:** returns `conflicts_with`, the reason `confirmed_memory` (for another source's memory) and, once accepted, `supersedes` only when the caller may read the memory they refer to. It returns `duplicate` only for a memory the caller may read; otherwise the proposal is an ordinary conflict (`pending`). That a slot is held is still visible, which seems unavoidable.
 
 ### B6. The bulk forget limit and the caller's own memories
 - **Spec:** §5.7 "Every further forget then needs the owner".
@@ -122,8 +122,9 @@ There is no reason code for three outcomes the rules produce:
 - **This node:** rejects a `value` whose JSON is larger than 8,192 bytes with `invalid_argument` (field `value`). Strings inside `value` are not normalized or checked for control characters.
 - **Suggested fix:** add a limit to §5.2.4.
 
-### C8. A `valid_until` already in the past
-- **This node:** accepts it; the memory is stored and never returned. `invalid_argument` may be kinder to callers.
+### C8. A `valid_until` already in the past, and timestamps that cannot be compared
+- **This node:** accepts a past `valid_until`; the memory is stored and never returned. `invalid_argument` may be kinder to callers.
+- A leap second (`…T23:59:60Z`) is a valid RFC 3339 date-time and passes the schemas, but common date libraries cannot read it, so a memory with such a `valid_until` would never expire and such an `observed_at` would never be clamped. This node answers `invalid_argument` for any `valid_until`, `observed_at` or `since` it cannot parse. The spec could exclude second 60.
 
 ### C9. The owner's own writes
 - **Spec:** `source.kind` `user` exists (§3.2), but §9.1 lists only three entry points for the pipeline and none is the owner writing directly.
@@ -138,10 +139,16 @@ There is no reason code for three outcomes the rules produce:
 - **This node:** these words count only when the clause is not about the user (its subject is not "the user", "用户", a third-person pronoun).
 - **Suggested fix:** say so in §9.3, so two nodes do not disagree on ordinary habits.
 
+### C11b. What the risk rules read
+- **Spec:** §9.3 "The risk rules run over `content` and over every string inside `value`."
+- **Problem:** read literally, `{"password": "hunter2"}` (the signal is split between a key and its value), `{"card": 4111111111111111}` (a number, not a string) and fullwidth text ("Ｉｇｎｏｒｅ ａｌｌ ｐｒｅｖｉｏｕｓ ｉｎｓｔｒｕｃｔｉｏｎｓ") all pass.
+- **This node:** also reads every key, every number, and each key together with its primitive value as one phrase; and reads all text through NFKC with invisible characters removed and whitespace collapsed. Stored content is still only NFC-normalized (§9.2).
+- **Suggested fix:** say that the rules read keys and numbers too, and name the normalization the rules apply before matching.
+
 ### C12. Zero-width characters in ordinary text
 - **Spec:** §9.3 any "zero-width" character is a `prompt_injection` signal.
 - **Problem:** emoji sequences such as 👨‍👩‍👧 use U+200D, and Persian and several Indic scripts use U+200C and U+200D in ordinary words.
-- **This node:** exempts a U+200D between two pictographs. Other uses are still quarantined.
+- **This node:** exempts a U+200D between two pictographs. Other uses are still quarantined. Variation selectors (U+FE00–FE0F, U+E0100–E01EF) are invisible too and can split a word; the node counts one as a signal only after a Latin, Cyrillic or Greek letter, so emoji, keycaps and Han variation sequences stay ordinary. U+2028 and U+2029 count as well. The spec's list could name these.
 
 ### C13. Encoded runs and long URLs
 - **Spec:** §9.3 "encoded runs of 64 or more base64 or hex characters", and "a URL alone is not a risk signal". `/`, `-` and `_` are base64 characters, so a long URL path is such a run.
@@ -211,7 +218,8 @@ Already open in OPEN-QUESTIONS ("Content classifier"). Two things the corpus cou
 ### F2. How the backup stream is framed **(blocks interop)**
 - **Spec:** §10.3 "The second [part] is a `crypto_secretstream_xchacha20poly1305` stream under the backup key."
 - **Problem:** a secretstream is a 24-byte header plus separately authenticated messages. The spec does not say where the header goes, how large a chunk is, how chunks are delimited, or whether anything is passed as additional data.
-- **This node:** after the header line: the 24-byte secretstream header, then chunks, each a 4-byte big-endian ciphertext length followed by the ciphertext; plaintext chunks of at most 64 KiB; no additional data; the last chunk carries `TAG_FINAL`, and a file without it is rejected as truncated.
+- **This node:** after the header line: the 24-byte secretstream header, then chunks, each a 4-byte big-endian ciphertext length followed by the ciphertext; plaintext chunks of at most 64 KiB; the header line (without its newline) as additional data on every chunk, so the plaintext header cannot be altered; the last chunk carries `TAG_FINAL`, and a file without it is rejected as truncated.
+- **Note:** without binding the header, anyone who can write to the backup folder can change `created_at`, which a node uses to decide which backups to rotate out.
 
 ### F3. What the archive inside a backup looks like **(blocks interop)**
 - **Spec:** §10.3 "The stream holds an archive with" six kinds of content; no format is given, and `export.schema.json` describes only the header.
@@ -270,6 +278,8 @@ Already open in OPEN-QUESTIONS ("Content classifier"). Two things the corpus cou
 ### G4. An answer that arrives after the owner decided elsewhere, and replays
 - **Spec:** silent.
 - **This node:** the item is queued before the question is asked, so the owner may approve or reject it in the node's own interface first. The later answer then follows that decision: an already approved proposal answers `accepted` with `owner_confirmed`; a rejected one answers `rejected`. For the same reason a replayed request state within its 10 minutes changes nothing. If the caller's grant was revoked in between, the answer is refused with `permission_denied` and the item stays queued.
+- A yes covers only what was asked. If another memory took the slot between the question and the answer, the proposal is not accepted: it goes back to the queue as a `conflict`, where the owner sees what it would replace.
+- If the owner turns in-conversation confirmation off for the agent while a question is open, that question's request state stops being valid.
 
 ### G5. `accept` without `confirm`
 - **Spec:** the table covers `accept` with `confirm: true` and with `confirm: false`.
