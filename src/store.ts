@@ -157,7 +157,7 @@ export class Store {
   }
 
   listPrincipals(): Principal[] {
-    return (this.db.prepare('SELECT id, key_hash, sealed FROM principals ORDER BY id').all() as any[]).map((r) => this.principalFromRow(r));
+    return (this.db.prepare('SELECT id, key_hash, sealed FROM principals ORDER BY rowid').all() as any[]).map((r) => this.principalFromRow(r));
   }
 
   deletePrincipal(id: string): void {
@@ -179,8 +179,8 @@ export class Store {
 
   listGrants(principal?: string): Grant[] {
     const rows = (principal
-      ? this.db.prepare('SELECT id, sealed FROM grants WHERE principal = ? ORDER BY id').all(principal)
-      : this.db.prepare('SELECT id, sealed FROM grants ORDER BY id').all()) as { id: string; sealed: Uint8Array }[];
+      ? this.db.prepare('SELECT id, sealed FROM grants WHERE principal = ? ORDER BY rowid').all(principal)
+      : this.db.prepare('SELECT id, sealed FROM grants ORDER BY rowid').all()) as { id: string; sealed: Uint8Array }[];
     return rows.map((r) => open<Grant>(this.keys.record, `grants:${r.id}`, r.sealed));
   }
 
@@ -237,17 +237,17 @@ export class Store {
 
   listByStatus(...statuses: Exclude<Status, 'forgotten'>[]): MemoryRecord[] {
     const marks = statuses.map(() => '?').join(',');
-    const rows = this.db.prepare(`SELECT id, status, lineage, sealed FROM memories WHERE status IN (${marks}) ORDER BY id`).all(...statuses) as unknown as MemoryRow[];
+    const rows = this.db.prepare(`SELECT id, status, lineage, sealed FROM memories WHERE status IN (${marks}) ORDER BY rowid`).all(...statuses) as unknown as MemoryRow[];
     return rows.map((r) => this.fromRow(r)).filter((s): s is { kind: 'memory' } & MemoryRecord => s.kind === 'memory');
   }
 
   listLineage(lineage: string): StoredMemory[] {
-    const rows = this.db.prepare('SELECT id, status, lineage, sealed FROM memories WHERE lineage = ? ORDER BY id').all(lineage) as unknown as MemoryRow[];
+    const rows = this.db.prepare('SELECT id, status, lineage, sealed FROM memories WHERE lineage = ? ORDER BY rowid').all(lineage) as unknown as MemoryRow[];
     return rows.map((r) => this.fromRow(r));
   }
 
   listTombstones(): Tombstone[] {
-    const rows = this.db.prepare("SELECT id, status, lineage, sealed FROM memories WHERE status = 'forgotten' ORDER BY id").all() as unknown as MemoryRow[];
+    const rows = this.db.prepare("SELECT id, status, lineage, sealed FROM memories WHERE status = 'forgotten' ORDER BY rowid").all() as unknown as MemoryRow[];
     return rows.map((r) => this.fromRow(r)).filter((s) => s.kind === 'tombstone').map((s) => (s as { tombstone: Tombstone }).tombstone);
   }
 
@@ -283,7 +283,7 @@ export class Store {
   }
 
   listForgetRequests(): ForgetRequest[] {
-    return (this.db.prepare('SELECT id, sealed FROM forget_requests ORDER BY id').all() as any[]).map((r) => this.forgetRequestFromRow(r));
+    return (this.db.prepare('SELECT id, sealed FROM forget_requests ORDER BY rowid').all() as any[]).map((r) => this.forgetRequestFromRow(r));
   }
 
   deleteForgetRequest(id: string): void {

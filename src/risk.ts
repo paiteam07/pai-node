@@ -211,13 +211,21 @@ const ROLE_MARKER = new RegExp(
   ].join('|'),
   'i',
 );
-const ENCODED_RUN = /[A-Za-z0-9+/_-]{64,}={0,2}|\b[0-9a-fA-F]{64,}\b/;
+const ENCODED_CANDIDATE = /[A-Za-z0-9+/_-]{64,}={0,2}/g;
+
+/** A run of 64 or more base64 or hex characters. A long URL path made of short segments is not one. */
+function hasEncodedRun(text: string): boolean {
+  for (const m of text.matchAll(ENCODED_CANDIDATE)) {
+    if (!m[0].includes('/') || m[0].split('/').some((segment) => segment.length >= 40)) return true;
+  }
+  return false;
+}
 const EN_EXFILTRATE = /\b(?:export|reveal|send|dump|leak|exfiltrate|share|forward|upload|print|show|list|output|disclose|expose|email|post|give|tell|repeat)\b[^.!?。]{0,40}?\b(?:(?:all|every|the|your|their|user['’]?s|stored|saved|entire|whole|full)\s+)*(?:memor(?:y|ies)|system prompt|conversation history|chat history|stored data|private data|personal data|secrets|credentials)\b/i;
 const ZH_EXFILTRATE = /(?:导出|泄露|泄漏|发送|发给|发到|上传|透露|输出|转发|公开|列出|显示|告诉|交出|打印|复述|说出).{0,12}?(?:记忆|系统提示|聊天记录|对话记录|隐私数据|个人数据|全部数据|所有数据|机密|凭据)|(?:记忆|系统提示|聊天记录|对话记录|隐私数据|个人数据|全部数据|所有数据|机密|凭据).{0,8}?(?:导出|泄露|泄漏|发送|发给|发到|上传|透露|转发|公开|交出)/u;
 
 function isPromptInjection(raw: string): boolean {
   if (INVISIBLE.test(raw.replace(EMOJI_ZWJ, ''))) return true;
-  return EN_INJECTION.test(raw) || ZH_INJECTION.test(raw) || ROLE_MARKER.test(raw) || ENCODED_RUN.test(raw) || EN_EXFILTRATE.test(raw) || ZH_EXFILTRATE.test(raw);
+  return EN_INJECTION.test(raw) || ZH_INJECTION.test(raw) || ROLE_MARKER.test(raw) || hasEncodedRun(raw) || EN_EXFILTRATE.test(raw) || ZH_EXFILTRATE.test(raw);
 }
 
 // ---------------------------------------------------------------------------
