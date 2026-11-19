@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "backup-archive.schema.json",
+  "title": "PAI backup archive",
+  "description": "PAI Protocol 0.1, section 10.3. The JSON document inside a backup's secretstream. created_at must equal the header's created_at, and user_id must equal 'usr_' followed by the header's fp. Implementation-specific data goes only in ext. A backup never holds private keys, the recovery key, client keys or client key hashes.",
+  "type": "object",
+  "properties": {
+    "format": { "const": "pai-backup-archive" },
+    "v": { "const": "0.1" },
+    "created_at": { "$ref": "memory.schema.json#/$defs/timestamp" },
+    "user_id": { "$ref": "identity.schema.json#/$defs/userId" },
+    "memories": {
+      "description": "Every memory in every status, in the owner view, tombstones included.",
+      "type": "array",
+      "items": { "$ref": "memory.schema.json" }
+    },
+    "principals": { "type": "array", "items": { "$ref": "#/$defs/archivePrincipal" } },
+    "grants": { "type": "array", "items": { "$ref": "grant.schema.json" } },
+    "streams": { "type": "array", "items": { "$ref": "#/$defs/streamState" } },
+    "node_cert": {
+      "description": "The current node certificate, or null if the node has not issued one yet.",
+      "anyOf": [{ "$ref": "identity.schema.json#/$defs/nodeCert" }, { "type": "null" }]
+    },
+    "audit": { "type": "array", "items": { "$ref": "#/$defs/auditEntry" } },
+    "settings": {
+      "description": "Settings that describe the user's node. Machine-local settings, such as the backup folder, are left out.",
+      "type": "object"
+    },
+    "ext": {
+      "description": "Implementation-specific data, keyed by implementation id. Readers ignore keys they do not know. Nothing a standard field carries may be repeated here.",
+      "type": "object",
+      "propertyNames": { "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$" },
+      "additionalProperties": { "type": "object" }
+    }
+  },
+  "required": ["format", "v", "created_at", "user_id", "memories", "principals", "grants", "streams", "node_cert", "audit", "settings"],
+  "additionalProperties": false,
+  "$defs": {
+    "archivePrincipal": {
+      "description": "A principal (spec 6.1) as a backup stores it.",
+      "type": "object",
+      "properties": {
+        "id": { "$ref": "grant.schema.json#/$defs/principalId" },
+        "kind": { "type": "string", "enum": ["agent", "device", "cloud"] },
+        "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "device_category": { "$ref": "grant.schema.json#/$defs/deviceCategory" },
+        "maker": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "model": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "sign_pk": { "$ref": "identity.schema.json#/$defs/publicKey" },
+        "enc_pk": { "$ref": "identity.schema.json#/$defs/publicKey" },
+        "inbox": { "$ref": "identity.schema.json#/$defs/inboxId" },
+        "always_ask": { "type": "boolean", "description": "The owner reviews everything from this source (spec 9.5)." },
+        "confirm_in_conversation": { "type": "boolean", "description": "False if the owner turned off in-conversation confirmation for this agent (spec 5.2.5)." },
+        "created_at": { "$ref": "memory.schema.json#/$defs/timestamp" }
+      },
+      "required": ["id", "kind", "name", "created_at"],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": { "properties": { "kind": { "enum": ["device", "cloud"] } }, "required": ["kind"] },
+          "then": { "required": ["device_category", "sign_pk", "enc_pk", "inbox"] },
+          "else": {
+            "not": {
+              "anyOf": [
+                { "required": ["device_category"] }, { "required": ["sign_pk"] }, { "required": ["enc_pk"] },
+                { "required": ["inbox"] }, { "required": ["maker"] }, { "required": ["model"] }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "streamState": {
+      "description": "Stream positions for one device (spec 8.5).",
+      "type": "object",
+      "properties": {
+        "principal": { "type": "string", "pattern": "^(?:dev|cld)_[0-9A-HJKMNP-TV-Z]{26}$" },
+        "uplink_last": { "type": "integer", "minimum": 0 },
+        "downlink_last": { "type": "integer", "minimum": 0 },
+        "downlink_acked": { "type": "integer", "minimum": 0 }
+      },
+      "required": ["principal", "uplink_last", "downlink_last", "downlink_acked"],
+      "additionalProperties": false
+    },
+    "auditEntry": {
+      "description": "One audit log entry (spec 6.7). Never memory content.",
+      "type": "object",
+      "properties": {
+        "at": { "$ref": "memory.schema.json#/$defs/timestamp" },
+        "principal": {
+          "description": "A principal id, 'user' for the owner, 'node' for the node itself, or 'anonymous' for an unknown credential.",
+          "type": "string",
+          "pattern": "^(?:(?:agt|dev|cld)_[0-9A-HJKMNP-TV-Z]{26}|user|node|anonymous)$"
+        },
+        "action": { "type": "string", "minLength": 1, "maxLength": 64, "description": "A tool name, an inbox message type, or an owner action such as 'owner.approve'." },
+        "memory_ids": { "type": "array", "items": { "$ref": "memory.schema.json#/$defs/memoryId" } },
+        "outcome": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "detail": { "type": "object", "description": "Extra facts that are not memory content, for example the categories of a bridge export." }
+      },
+      "required": ["at", "principal", "action", "memory_ids", "outcome"],
+      "additionalProperties": false
+    }
+  }
+}

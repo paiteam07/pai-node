@@ -72,6 +72,8 @@ export interface ImportItemResult {
 }
 
 const OWNER = 'user';
+/** The additional data of a sealed export (spec 10.1). */
+const SEALED_EXPORT_AD = 'pai-export-sealed/0.1';
 const DAY = 24 * 60 * 60 * 1000;
 
 export class Owner {
@@ -451,16 +453,17 @@ export class Owner {
   }
 
   /**
-   * Seals an export under a passphrase (spec 10.1): Argon2id (crypto_pwhash)
-   * and libsodium's crypto_secretbox. See SPEC-QUESTIONS.md on which cipher
-   * the spec means by "crypto_secretbox (XChaCha20-Poly1305)".
+   * Seals an export under a passphrase (spec 10.1): the key comes from
+   * Argon2id (crypto_pwhash) over the NFC-normalized passphrase, and the export
+   * JSON is encrypted with the XChaCha20-Poly1305 IETF AEAD, with the fixed
+   * additional data "pai-export-sealed/0.1".
    */
   sealExport(file: ExportFile, passphrase: string): SealedExportFile {
     if (passphrase.length === 0) throw new OwnerError('The passphrase is empty.');
     const salt = randomBytes(sodium.crypto_pwhash_SALTBYTES);
-    const nonce = randomBytes(sodium.crypto_secretbox_NONCEBYTES);
-    const key = passphraseKey(passphrase, salt, PWHASH_OPSLIMIT, PWHASH_MEMLIMIT);
-    const ct = sodium.crypto_secretbox_easy(utf8.encode(JSON.stringify(file)), nonce, key);
+    const nonce = randomBytes(sodium.crypto_aead_xchacha20poly1305_ietf_NPUBBYTES);
+    const key = passphraseKey(passphrase.normalize('NFC'), salt, PWHASH_OPSLIMIT, PWHASH_MEMLIMIT);
+    const ct = sodium.crypto_aead_xchacha20poly1305_ietf_encrypt(utf8.encode(JSON.stringify(file)), SEALED_EXPORT_AD, null, nonce, key);
     sodium.memzero(key);
     return { format: 'pai-export-sealed', v: PROTOCOL_VERSION, kdf: { alg: 'argon2id13', salt: b64u(salt), opslimit: PWHASH_OPSLIMIT, memlimit: PWHASH_MEMLIMIT }, nonce: b64u(nonce), ct: b64u(ct) };
   }
@@ -478,13 +481,36 @@ export class Owner {
       if (problem) throw new OwnerError(`Not a valid sealed PAI export: ${problem}`);
       if (!passphrase) throw new OwnerError('This export is sealed. Give its passphrase.');
       const sealed = parsed as SealedExportFile;
-      const key = passphraseKey(passphrase, fromB64u(sealed.kdf.salt), sealed.kdf.opslimit, sealed.kdf.memlimit);
+      const [salt, nonce, ct] = [fromB64u(sealed.kdf.salt), fromB64u(sealed.nonce), fromB64u(sealed.ct)];
+      // The file names its own Argon2id cost, and the schema sets no upper bound on it.
+      const derive = (phrase: string) => {
+        try {
+          return passphraseKey(phrase, salt, sealed.kdf.opslimit, sealed.kdf.memlimit);
+        } catch {
+          throw new OwnerError('This export asks for key-derivation settings this node cannot run.');
+        }
+      };
+      const nfc = passphrase.normalize('NFC');
+      const key = derive(nfc);
+      let plain: Uint8Array | undefined;
       try {
-        parsed = JSON.parse(utf8.decode(sodium.crypto_secretbox_open_easy(fromB64u(sealed.ct), fromB64u(sealed.nonce), key)));
+        plain = sodium.crypto_aead_xchacha20poly1305_ietf_decrypt(null, ct, SEALED_EXPORT_AD, nonce, key);
       } catch {
-        throw new OwnerError('The passphrase does not open this export.');
+        // Exports sealed by this node before protocol commit 3c19fa9 used crypto_secretbox
+        // (XSalsa20-Poly1305) and the passphrase as typed. They still open; none are written.
+        const oldKey = nfc === passphrase ? key : derive(passphrase);
+        try {
+          plain = sodium.crypto_secretbox_open_easy(ct, nonce, oldKey);
+        } catch { /* neither form opens */ }
+        if (oldKey !== key) sodium.memzero(oldKey);
       } finally {
         sodium.memzero(key);
+      }
+      if (!plain) throw new OwnerError('The passphrase does not open this export.');
+      try {
+        parsed = JSON.parse(utf8.decode(plain));
+      } catch {
+        throw new OwnerError('The sealed export opens, but does not hold JSON.');
       }
     }
     const problem = validateWith('export.schema.json#/$defs/export', parsed);

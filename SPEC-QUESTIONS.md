@@ -1,14 +1,15 @@
 # Questions for the PAI Protocol 0.1 spec
 
-Found while building this node against `pai-protocol` commit `a572425` (spec v0.1 draft, 2026-11-18).
+Found while building this node against `pai-protocol` commit `a572425` (spec v0.1 draft, 2026-11-18). The node now follows commit `3c19fa9` (2026-11-20), which settled A1, D1, F1, F2 and F3; those items are kept below, marked **Resolved**, with what changed in the node.
 
 Each item says what the spec says, why it is a problem, what this node does today (always the most conservative reading we could find), and what would settle it. Nothing in the protocol repo was changed. Section numbers refer to `spec/pai-spec-0.1.md`.
 
-Items marked **(blocks interop)** change what another implementation would put on the wire or in a file. The rest are behavior a second implementation could reasonably do differently.
+Items marked **(blocks interop)** change what another implementation would put on the wire or in a file. Of the six, D2 is the one still open. The rest are behavior a second implementation could reasonably do differently.
 
 ## A. MCP interface
 
-### A1. Tool output schemas have no object-typed root **(blocks interop)**
+### A1. Tool output schemas have no object-typed root **(Resolved in `3c19fa9`)**
+- **Resolved:** every output schema now has `"type": "object"` at its root (§5.2.3). The node no longer relies on the SDK's legacy projection: clients on either MCP era get the same definitions and the same `structuredContent`, unwrapped. The rest of this item describes the earlier state.
 - **Spec:** every `schemas/tools/*.json` has `outputSchema: { "oneOf": [success, toolError], "$defs": … }`, with no `"type": "object"` at the root. §5.1 says a node MUST serve the definitions as given, and §5.2.3/§5.2.6 fix `structuredContent` to the success object or `{"error": {...}}`.
 - **Problem:** MCP revisions before 2026-07-28 require `outputSchema.type` to be `"object"`, so served as given to such a client these are invalid tool definitions (the official TypeScript SDK v1 client's `tools/list` result schema requires `type: "object"` there; read from its source, not run). The official SDK v2 server (2.4.0) therefore serves 2025-era clients through a legacy projection, which the tests here exercise: it lists each schema wrapped as `{type: "object", properties: {result: <schema>}, required: ["result"]}` and expects `structuredContent` to be `{"result": {...}}`. The SDK v2 client still defaults to the 2025 handshake, so this is the common path today, not an edge case.
 - **This node:** serves the definitions byte-for-byte on 2026-07-28. For 2025-era clients it lets the SDK apply its projection, so they see the wrapped schema and `structuredContent: {"result": {...}}` (errors: `{"result": {"error": {...}}}`). The text block is unchanged in both eras.
@@ -178,7 +179,8 @@ Already open in OPEN-QUESTIONS ("Content classifier"). Two things the corpus cou
 
 ## D. Export and import
 
-### D1. `crypto_secretbox` is not XChaCha20-Poly1305 **(blocks interop)**
+### D1. `crypto_secretbox` is not XChaCha20-Poly1305 **(Resolved in `3c19fa9`)**
+- **Resolved:** §10.1 and §8.2 now name `crypto_aead_xchacha20poly1305_ietf_encrypt`, with the additional data `pai-export-sealed/0.1` and the passphrase NFC-normalized. The node seals exports that way and opens the protocol's `sealed_export` vector. Exports it sealed earlier with `crypto_secretbox_easy` still open. The rest of this item describes the earlier state.
 - **Spec:** §10.1 and `export.schema.json`: "`crypto_secretbox` (XChaCha20-Poly1305)". The same wording is in §8.2 for pairing drops. §7.1 lists the allowed primitives as Ed25519, X25519 sealed boxes, XChaCha20-Poly1305 and BLAKE2b.
 - **Problem:** libsodium's `crypto_secretbox` is XSalsa20-Poly1305. XChaCha20-Poly1305 in libsodium is either `crypto_secretbox_xchacha20poly1305_*` or the AEAD `crypto_aead_xchacha20poly1305_ietf_*`. The three produce different ciphertexts for the same key and 24-byte nonce.
 - **This node:** uses the function the spec names, `crypto_secretbox_easy` (XSalsa20-Poly1305), for sealed exports. Its own at-rest encryption, which the spec leaves to the node, uses the XChaCha20-Poly1305 IETF AEAD.
@@ -201,6 +203,12 @@ Already open in OPEN-QUESTIONS ("Content classifier"). Two things the corpus cou
 - **Spec:** "Import: <original source name>"; `source.name` is at most 64 characters, and so is the original name.
 - **This node:** truncates to 64 characters. A second export and import yields "Import: Import: …".
 
+### D6. No upper bound on a sealed export's key-derivation cost
+- **Spec:** §10.1 and `export.schema.json` give `opslimit` a minimum of 2 and `memlimit` a minimum of 64 MiB, and no maximum. The reader uses the values in the file.
+- **Problem:** a file can ask the reader for any amount of memory and time before the passphrase is even checked.
+- **This node:** uses the file's values, and refuses the file with a plain message if libsodium cannot run them (in this build, a `memlimit` of 2 GiB or more).
+- **Suggested fix:** a maximum for both, or a statement that a reader may refuse values above its own limit.
+
 ## E. Keys and logs
 
 ### E1. The client key hash
@@ -208,24 +216,28 @@ Already open in OPEN-QUESTIONS ("Content classifier"). Two things the corpus cou
 - **This node:** unkeyed BLAKE2b-256 over the whole key string, `paik_` included. Not an interop matter, but a backup restored on another implementation would need the same choice if client keys ever move.
 
 ### E2. What the audit log records for the owner and for the node itself
+- **Status after `3c19fa9`:** the archive schema's audit entry allows the principals `user`, `node` and `anonymous`, and owner actions such as `owner.approve`, so the node's log fits it. §6.7 itself is unchanged.
 - **Spec:** §6.7 covers tool calls and inbox messages.
 - **This node:** also logs every owner action (principal `user`) and its own deletions of expired memories (principal `node`), with ids and counts, never content.
 
 ## F. The recovery key and backups
 
-### F1. Which bytes of the recovery key are hashed **(blocks interop)**
+### F1. Which bytes of the recovery key are hashed **(Resolved in `3c19fa9`)**
+- **Resolved:** §7.2 now says the 20 bytes the characters encode, which is what the node did. The protocol's `recovery_key` vector is in the tests.
 - **Spec:** §7.2 "`master = BLAKE2b-256(recovery key bytes)`". The key is "160 random bits, shown once as 32 Crockford base32 characters".
 - **Problem:** "recovery key bytes" can mean the 20 raw bytes or the 32 ASCII characters (with or without the hyphens). Each gives a different identity and backup key.
 - **This node:** hashes the 20 raw bytes.
 - **Suggested fix:** say "the 20 bytes the characters encode", and add a test vector (recovery key, identity public key, fingerprint, backup key) to the conformance data.
 
-### F2. How the backup stream is framed **(blocks interop)**
+### F2. How the backup stream is framed **(Resolved in `3c19fa9`)**
+- **Resolved:** §10.3 adopted the framing below and made the reject rules explicit (a chunk over 65,553 bytes, a missing final chunk, bytes after it). The node no longer reads the stream without additional data that its very first builds wrote: the spec requires a reader to reject it, and no node outside this repository ever wrote one.
 - **Spec:** §10.3 "The second [part] is a `crypto_secretstream_xchacha20poly1305` stream under the backup key."
 - **Problem:** a secretstream is a 24-byte header plus separately authenticated messages. The spec does not say where the header goes, how large a chunk is, how chunks are delimited, or whether anything is passed as additional data.
 - **This node:** after the header line: the 24-byte secretstream header, then chunks, each a 4-byte big-endian ciphertext length followed by the ciphertext; plaintext chunks of at most 64 KiB; the header line (without its newline) as additional data on every chunk, so the plaintext header cannot be altered; the last chunk carries `TAG_FINAL`, and a file without it is rejected as truncated.
 - **Note:** without binding the header, anyone who can write to the backup folder can change `created_at`, which a node uses to decide which backups to rotate out. The first backups this node wrote had no additional data; it still reads those, and compares the archive's own `created_at` with the header.
 
-### F3. What the archive inside a backup looks like **(blocks interop)**
+### F3. What the archive inside a backup looks like **(Resolved in `3c19fa9`)**
+- **Resolved:** `schemas/backup-archive.schema.json`. The node writes and checks archives against it. Its own data moved from `node_state` to `ext["pai-node"]`; `always_ask` and `confirm_in_conversation` are standard principal fields; an archive with a top-level `node_state` is refused. The protocol's `backup` vector decodes and restores here. The rest of this item describes the earlier state.
 - **Spec:** §10.3 "The stream holds an archive with" six kinds of content; no format is given, and `export.schema.json` describes only the header.
 - **This node:** one JSON document: `{format: "pai-backup-archive", v, created_at, user_id, memories, principals, grants, streams, node_cert, audit, settings, node_state}`. `memories` are owner-view objects and tombstones (memory schema), `principals` and `grants` follow the grant schema. `node_state` holds what only this implementation needs (see F5).
 - **Suggested fix:** add an archive schema to `schemas/`.
@@ -239,9 +251,11 @@ Already open in OPEN-QUESTIONS ("Content classifier"). Two things the corpus cou
 ### F5. Waiting proposals and their reasons in a backup
 - **Spec:** §10.3 "all memories, in the owner view, including superseded versions and tombstones". Pending and quarantined proposals, the reasons they wait for, and pending forget requests are not mentioned.
 - **Problem:** the owner view (§3.1) has no field for a proposal's reasons, its suggested category, or the memory it would supersede. Without them a restored queue cannot say why an item waits.
-- **This node:** backs up pending and quarantined proposals as memories, and puts their reasons, the forget requests, the chain each version belongs to (needed for C3) and the "always ask" flag of each agent in a `node_state` section that another implementation may ignore.
+- **This node:** backs up pending and quarantined proposals as memories, and puts their reasons, the forget requests and the chain each version belongs to (needed for C3) in `ext["pai-node"]`, which another implementation ignores.
+- **Status after `3c19fa9`:** the archive schema covers every status, and "always ask" became a standard principal field. Reasons and forget requests have no standard place yet, so a queue restored by another implementation cannot say why an item waits.
 
 ### F6. Local agents on a restored node
+- **Status after `3c19fa9`:** settled the way the node does it. The archive schema carries agent principals and grants, and §10.3 says a backup never holds client keys or their hashes.
 - **Spec:** §7.2 a backup holds "the principals, with their public keys and inbox ids" and the grants. §7.3 "Local agents belong to a machine, so they are added again on the new machine."
 - **Problem:** it is unclear whether agent principals and their grants are restored, and whether the hash of a client key is part of a backup.
 - **This node:** restores agents and grants, so that memory sources, the audit log and the owner's choices stay meaningful, but backs up no client key hash. Every restored agent has no key until the owner issues a new one. A restore on the same machine after a disk failure therefore also needs new keys.
@@ -256,6 +270,7 @@ Already open in OPEN-QUESTIONS ("Content classifier"). Two things the corpus cou
 - **Note:** the header's `fp` is readable by whoever hosts the backup folder (for example a cloud drive), while §7.1 says the user id, which is the same value with a prefix, "is shared only with the user's own paired devices and agents".
 
 ### F9. Typing a recovery key
+- **Status after `3c19fa9`:** settled the same way. §7.1 now defines reading typed input: ignore case, hyphens and spaces; `O` is `0`, `I` and `L` are `1`; anything else is rejected.
 - **Spec:** Crockford base32, no check character.
 - **This node:** accepts any case, spaces or hyphens, and Crockford's look-alikes (O as 0, I and L as 1). A typo is only caught against a node (`recovery verify`) or a backup's fingerprint.
 

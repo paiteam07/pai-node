@@ -26,6 +26,7 @@ const COPY = [
   'schemas/grant.schema.json',
   'schemas/identity.schema.json',
   'schemas/export.schema.json',
+  'schemas/backup-archive.schema.json',
   'schemas/tools/memory_profile.json',
   'schemas/tools/memory_search.json',
   'schemas/tools/memory_get.json',
@@ -33,6 +34,7 @@ const COPY = [
   'schemas/tools/memory_forget.json',
   'schemas/tools/memory_categories.json',
   'conformance/write-validation-corpus.json',
+  'conformance/crypto-vectors.json',
 ];
 const SPEC = 'spec/pai-spec-0.1.md';
 const GENERATED = 'taxonomy.json';

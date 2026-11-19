@@ -25,6 +25,7 @@
     "additionalProperties": false
   },
   "outputSchema": {
+    "type": "object",
     "oneOf": [
       {
         "type": "object",

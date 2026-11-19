@@ -43,7 +43,7 @@
     },
     "sealedExport": {
       "title": "Passphrase-sealed export (spec 10.1)",
-      "description": "ct is the export JSON encrypted with crypto_secretbox (XChaCha20-Poly1305) under a key from crypto_pwhash (Argon2id).",
+      "description": "ct = crypto_aead_xchacha20poly1305_ietf_encrypt(export JSON, ad = \"pai-export-sealed/0.1\", nonce, key), key = crypto_pwhash(32, NFC passphrase as UTF-8, salt, opslimit, memlimit, ALG_ARGON2ID13). See spec 10.1 and conformance/crypto-vectors.json.",
       "type": "object",
       "properties": {
         "format": { "const": "pai-export-sealed" },

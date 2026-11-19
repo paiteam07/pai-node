@@ -143,11 +143,9 @@ export function createServer(deps: ServerDeps): Server {
         requestState: out.requestState,
       }) as never;
     }
-    // On the 2026-07-28 wire this is the identity. For a 2025-era client the SDK applies MCP's
-    // legacy projection, because the protocol's output schemas have no `type: "object"` root:
-    // structuredContent is wrapped as {"result": ...}, matching the wrapped schema it lists
-    // (see SPEC-QUESTIONS.md). The text block always carries the result as the spec gives it.
-    return server.projectCallToolResult(out, toolDefinitions[name as ToolName].outputSchema) as never;
+    // The protocol's output schemas have an object-typed root, so the same result is valid as it
+    // stands on every MCP revision: 2026-07-28 and the 2025 handshake get identical content.
+    return out as never;
   });
 
   // Resources mirror the tools and go through the same grants, limits and audit log (spec 5.9).

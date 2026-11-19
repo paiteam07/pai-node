@@ -206,7 +206,7 @@ describe('MCP over stdio', () => {
     node.store.close();
   });
 
-  it('serves 2025-era clients through MCP\'s legacy projection', async () => {
+  it('serves 2025-era clients the same definitions and results, unwrapped', async () => {
     const { home, node, assistantKey } = setUp();
     const client = await connect(home, assistantKey, {}, true);
     assert.equal(client.getNegotiatedProtocolVersion(), '2025-11-25');
@@ -216,16 +216,16 @@ describe('MCP over stdio', () => {
       const source = JSON.parse(readFileSync(fileURLToPath(new URL(`../protocol/schemas/tools/${tool.name}.json`, import.meta.url)), 'utf8'));
       assert.deepEqual(tool.inputSchema, source.inputSchema);
       assert.equal(tool.description, source.description);
-      // MCP before 2026-07-28 requires an object-typed output schema root, which the protocol's
-      // schemas do not have, so the SDK lists them wrapped under "result".
-      assert.deepEqual([tool.outputSchema!.type, tool.outputSchema!.required], ['object', ['result']]);
+      // MCP before 2026-07-28 requires an object-typed output schema root. The protocol's schemas
+      // have one, so the definition is listed exactly as the protocol gives it.
+      assert.deepEqual(tool.outputSchema, source.outputSchema);
     }
     const run = async (name: string, args: Record<string, unknown>) => {
       const result: any = await client.callTool({ name, arguments: args });
-      assertMatchesOutputSchema(name, result.structuredContent.result);
-      // The text block carries the result exactly as the spec gives it.
-      if (!result.isError) assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent.result);
-      return result.structuredContent.result;
+      assertMatchesOutputSchema(name, result.structuredContent);
+      // The text block carries the same JSON (spec 5.2.3).
+      if (!result.isError) assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
+      return result.structuredContent;
     };
     const proposed = await run('memory_propose', { category: 'preference.food', content: 'The user likes tea.' });
     assert.equal(proposed.status, 'accepted');
@@ -274,9 +274,8 @@ describe('MCP over stdio', () => {
         return client;
       };
       const unwrap = (name: string, result: any) => {
-        const structured = era === '2026-07-28' ? result.structuredContent : result.structuredContent.result;
-        assertMatchesOutputSchema(name, structured);
-        return structured;
+        assertMatchesOutputSchema(name, result.structuredContent);
+        return result.structuredContent;
       };
       const client = await elicitingClient(writer.clientKey);
 

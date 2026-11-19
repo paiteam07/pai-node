@@ -459,8 +459,12 @@ describe('second review: the store', () => {
   });
 });
 
-describe('second review: backups written before the header was bound', () => {
-  it('still restore, and still notice a changed header', async () => {
+describe('second review: a backup whose header is not bound to its contents', () => {
+  // The first builds wrote the stream with no additional data, and the second review asked that
+  // those files stay readable. The protocol has since fixed the framing (spec 10.3, protocol
+  // commit 3c19fa9): the header line is the additional data, and a reader must reject a chunk
+  // that does not decrypt that way. No node outside this repository ever wrote the old form.
+  it('is rejected', async () => {
     const { sodium, utf8 } = await import('../src/crypto.ts');
     const t = makeNode();
     const { recoveryKey } = t.owner.setupRecovery();
@@ -468,8 +472,7 @@ describe('second review: backups written before the header was bound', () => {
     const secrets = deriveIdentity(parseRecoveryKey(recoveryKey));
     const key = fromB64u(secrets.backup_key);
     const archive = buildArchive(t.store, secrets, iso(t.now()));
-    // The first framing: the same stream, with no additional data.
-    const legacy = (header: object): Buffer => {
+    const unbound = (header: object): Buffer => {
       const { state, header: streamHeader } = sodium.crypto_secretstream_xchacha20poly1305_init_push(key);
       const ct = sodium.crypto_secretstream_xchacha20poly1305_push(state, utf8.encode(JSON.stringify(archive)), null, sodium.crypto_secretstream_xchacha20poly1305_TAG_FINAL);
       const length = Buffer.alloc(4);
@@ -477,12 +480,13 @@ describe('second review: backups written before the header was bound', () => {
       return Buffer.concat([Buffer.from(JSON.stringify(header) + '\n'), streamHeader, length, ct]);
     };
     const header = { format: 'pai-backup', v: '0.1', fp: secrets.fingerprint, created_at: archive.created_at };
-    const file = join(temp(), 'old.paibak');
-    writeFileSync(file, legacy(header));
-    const restored = restoreNode(join(temp(), 'home'), 'file', file, recoveryKey);
-    assert.equal(restored.owner.listMemories()[0].content, 'The user likes tea.');
-    restored.store.close();
-    assert.throws(() => decodeBackup(legacy({ ...header, created_at: '2030-01-01T00:00:00.000Z' }), key), /does not belong to its contents/);
+    assert.throws(() => decodeBackup(unbound(header), key), /cannot be decrypted/);
+    // The same archive, framed as the protocol says, opens; with its header changed it does not.
+    const bound = Buffer.from(encodeBackup(header as never, archive, key));
+    assert.equal(decodeBackup(bound, key).archive.memories.length, 1);
+    const line = bound.subarray(0, bound.indexOf(10)).toString();
+    const moved = Buffer.concat([Buffer.from(line.replace(archive.created_at, '2030-01-01T00:00:00.000Z')), bound.subarray(bound.indexOf(10))]);
+    assert.throws(() => decodeBackup(moved, key), /cannot be decrypted/);
   });
 });
 

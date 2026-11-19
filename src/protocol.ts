@@ -32,6 +32,7 @@ export const schemas = {
   grant: load<JsonSchema>('schemas/grant.schema.json'),
   identity: load<JsonSchema>('schemas/identity.schema.json'),
   export: load<JsonSchema>('schemas/export.schema.json'),
+  backupArchive: load<JsonSchema>('schemas/backup-archive.schema.json'),
 };
 
 export interface TaxonomyFile {

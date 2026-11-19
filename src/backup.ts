@@ -2,17 +2,17 @@
 //
 // A backup file is one line of JSON (the header) followed by a libsodium
 // secretstream (XChaCha20-Poly1305) under the backup key, which is derived
-// from the recovery key. The spec fixes the header and the cipher but not the
-// framing of the stream or the layout of the archive inside it; this file
-// defines both for this node (see SPEC-QUESTIONS.md, section F):
+// from the recovery key:
 //
 //   <header JSON>\n
 //   <24-byte secretstream header>
 //   repeated: <4-byte big-endian length> <ciphertext chunk>     (the last chunk carries TAG_FINAL)
 //
-// The plaintext is the UTF-8 JSON of a BackupArchive, cut into 64 KiB chunks.
-// Every chunk is authenticated together with the header line (without its
-// newline) as additional data, so the header cannot be altered or swapped.
+// The plaintext is the UTF-8 JSON of the archive (schemas/backup-archive.schema.json),
+// cut into 64 KiB pieces. Every chunk is authenticated together with the header
+// line (without its newline) as additional data, so the header cannot be altered
+// or swapped. What only this implementation needs goes in the archive's
+// `ext["pai-node"]`; another node ignores it.
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { sodium, utf8 } from './crypto.ts';
@@ -40,7 +40,30 @@ export interface BackupHeader {
   created_at: string;
 }
 
-/** What the secretstream holds (spec 10.3). */
+/** The key of this implementation's own data in the archive's `ext`. */
+export const EXT_KEY = 'pai-node';
+
+/** A principal as a backup stores it. Devices and maker clouds also carry their keys and inbox. */
+export interface ArchivePrincipal {
+  id: string;
+  kind: 'agent' | 'device' | 'cloud';
+  name: string;
+  created_at: string;
+  always_ask?: boolean;
+  confirm_in_conversation?: boolean;
+  [deviceField: string]: unknown;
+}
+
+/** What this implementation needs to restore itself exactly. Another node may drop it. */
+export interface NodeExt {
+  state_version: 2;
+  /** Per memory id: its lineage, and for a waiting item what the owner sees about it (reasons, target, open question). */
+  memories: Record<string, { lineage: string; internal?: MemoryInternal }>;
+  forget_requests: ForgetRequest[];
+  forget_events: { principal: string; at_ms: number }[];
+}
+
+/** What the secretstream holds (spec 10.3, schemas/backup-archive.schema.json). */
 export interface BackupArchive {
   format: 'pai-backup-archive';
   v: string;
@@ -48,8 +71,8 @@ export interface BackupArchive {
   user_id: string;
   /** Every memory in the owner view, in the order first written: all statuses, with tombstones. */
   memories: (Memory | Tombstone)[];
-  /** Principals as in grant.schema.json. Client keys and their hashes are not included. */
-  principals: { id: string; kind: 'agent'; name: string; created_at: string }[];
+  /** Client keys and their hashes are never included. */
+  principals: ArchivePrincipal[];
   grants: Grant[];
   /** The state of every device stream. Empty: this node has no inbox yet. */
   streams: unknown[];
@@ -57,44 +80,37 @@ export interface BackupArchive {
   node_cert: unknown | null;
   audit: Omit<AuditEntry, 'seq'>[];
   settings: Record<string, unknown>;
-  /** What this implementation needs to restore itself exactly. Another node may ignore it. */
-  node_state?: {
-    implementation: 'pai-node';
-    state_version: 1;
-    memories: Record<string, { lineage: string; internal?: MemoryInternal }>;
-    principals: Record<string, { always_ask: boolean; confirm_in_conversation?: boolean }>;
-    forget_requests: ForgetRequest[];
-    forget_events: { principal: string; at_ms: number }[];
-  };
+  ext?: Record<string, Record<string, unknown>>;
 }
 
 export function buildArchive(store: Store, identity: Identity, createdAt: string): BackupArchive {
   const stored = store.listAllStored();
-  const principals = store.listPrincipals();
+  const ext: NodeExt = {
+    state_version: 2,
+    memories: Object.fromEntries(stored.map((s) => {
+      const id = s.kind === 'memory' ? s.memory.id : s.tombstone.id;
+      const internal = s.kind === 'memory' && Object.keys(s.internal).length > 0 ? s.internal : undefined;
+      return [id, { lineage: s.lineage, ...(internal && { internal }) }];
+    })),
+    forget_requests: store.listForgetRequests(),
+    forget_events: store.listForgetEvents(),
+  };
   return {
     format: 'pai-backup-archive',
     v: PROTOCOL_VERSION,
     created_at: createdAt,
     user_id: identity.user_id,
     memories: stored.map((s) => (s.kind === 'memory' ? s.memory : s.tombstone)),
-    principals: principals.map((p) => ({ id: p.id, kind: p.kind, name: p.name, created_at: p.created_at })),
+    principals: store.listPrincipals().map((p) => ({
+      id: p.id, kind: p.kind, name: p.name, created_at: p.created_at, always_ask: p.always_ask,
+      ...(p.confirm_in_conversation === false && { confirm_in_conversation: false }),
+    })),
     grants: store.listGrants(),
     streams: [],
     node_cert: null,
     audit: store.allAudit().map(({ seq: _seq, ...entry }) => entry),
     settings: Object.fromEntries(Object.entries(store.listSettings()).filter(([k]) => !LOCAL_SETTINGS.has(k))),
-    node_state: {
-      implementation: 'pai-node',
-      state_version: 1,
-      memories: Object.fromEntries(stored.map((s) => {
-        const id = s.kind === 'memory' ? s.memory.id : s.tombstone.id;
-        const internal = s.kind === 'memory' && Object.keys(s.internal).length > 0 ? s.internal : undefined;
-        return [id, { lineage: s.lineage, ...(internal && { internal }) }];
-      })),
-      principals: Object.fromEntries(principals.map((p) => [p.id, { always_ask: p.always_ask, ...(p.confirm_in_conversation === false && { confirm_in_conversation: false }) }])),
-      forget_requests: store.listForgetRequests(),
-      forget_events: store.listForgetEvents(),
-    },
+    ext: { [EXT_KEY]: ext as unknown as Record<string, unknown> },
   };
 }
 
@@ -138,20 +154,7 @@ export function readBackupHeader(bytes: Uint8Array): { header: BackupHeader; bod
 export function decodeBackup(bytes: Uint8Array, backupKey: Uint8Array): { header: BackupHeader; archive: BackupArchive } {
   const { header, bodyOffset } = readBackupHeader(bytes);
   const headerLine = bytes.subarray(0, bodyOffset - 1);
-  let plain: Uint8Array;
-  try {
-    plain = decryptStream(bytes, bodyOffset, backupKey, headerLine);
-  } catch (err) {
-    if (!(err instanceof BackupError)) throw err;
-    // The first backups this node wrote did not bind the header line. A stream that was written
-    // with the header bound can never open this way, so trying it weakens nothing; and the
-    // archive's own created_at is compared with the header below either way.
-    try {
-      plain = decryptStream(bytes, bodyOffset, backupKey, null);
-    } catch {
-      throw err;
-    }
-  }
+  const plain = decryptStream(bytes, bodyOffset, backupKey, headerLine);
   let archive: BackupArchive;
   try {
     archive = JSON.parse(utf8.decode(plain)) as BackupArchive;
@@ -159,11 +162,11 @@ export function decodeBackup(bytes: Uint8Array, backupKey: Uint8Array): { header
     throw new BackupError('The backup decrypts, but its archive is not JSON.');
   }
   checkArchive(archive);
-  if (archive.created_at !== header.created_at) throw new BackupError('The backup header does not belong to its contents.');
+  if (archive.created_at !== header.created_at || archive.user_id !== `usr_${header.fp}`) throw new BackupError('The backup header does not belong to its contents.');
   return { header, archive };
 }
 
-function decryptStream(bytes: Uint8Array, bodyOffset: number, backupKey: Uint8Array, additionalData: Uint8Array | null): Uint8Array {
+function decryptStream(bytes: Uint8Array, bodyOffset: number, backupKey: Uint8Array, additionalData: Uint8Array): Uint8Array {
   const damaged = new BackupError('The backup cannot be decrypted: it is damaged, incomplete, or was written under another key.');
   if (bytes.length < bodyOffset + STREAM_HEADER_BYTES) throw damaged;
   const state = sodium.crypto_secretstream_xchacha20poly1305_init_pull(bytes.subarray(bodyOffset, bodyOffset + STREAM_HEADER_BYTES), backupKey);
@@ -194,24 +197,11 @@ function decryptStream(bytes: Uint8Array, bodyOffset: number, backupKey: Uint8Ar
   return plain;
 }
 
-/** Checks an archive against the protocol's own schemas before anything is written from it. */
+/** Checks an archive against the protocol's archive schema before anything is written from it. */
 export function checkArchive(archive: BackupArchive): void {
   if (archive?.format !== 'pai-backup-archive' || archive.v !== PROTOCOL_VERSION) throw new BackupError('The backup holds an archive this node does not understand.');
-  for (const field of ['memories', 'principals', 'grants', 'audit'] as const) {
-    if (!Array.isArray(archive[field])) throw new BackupError(`The backup archive has no "${field}" list.`);
-  }
-  for (const m of archive.memories) {
-    const problem = validateWith('memory.schema.json', m);
-    if (problem) throw new BackupError(`The backup holds a memory that does not match the memory schema: ${problem}`);
-  }
-  for (const g of archive.grants) {
-    const problem = validateWith('grant.schema.json', g);
-    if (problem) throw new BackupError(`The backup holds a grant that does not match the grant schema: ${problem}`);
-  }
-  for (const p of archive.principals) {
-    const problem = validateWith('grant.schema.json#/$defs/principal', p);
-    if (problem) throw new BackupError(`The backup holds a principal that does not match the principal schema: ${problem}`);
-  }
+  const problem = validateWith('backup-archive.schema.json', archive);
+  if (problem) throw new BackupError(`The backup archive does not match the archive schema: ${problem}`);
 }
 
 export interface RestoreSummary {
@@ -226,7 +216,10 @@ export interface RestoreSummary {
 
 /** Writes an archive into an empty store. Agents come back without client keys (spec 7.3). */
 export function restoreArchive(store: Store, archive: BackupArchive): RestoreSummary {
-  const state = archive.node_state?.implementation === 'pai-node' ? archive.node_state : undefined;
+  // Another implementation's archive has no state of ours, and one from a newer version of this
+  // node may have a shape this version cannot read: both restore from the standard fields alone.
+  const own = archive.ext?.[EXT_KEY] as Partial<NodeExt> | undefined;
+  const state = own?.state_version === 2 ? (own as NodeExt) : undefined;
   const supersedes = new Map<string, string | undefined>(archive.memories.map((m) => [m.id, 'supersedes' in m ? m.supersedes : undefined]));
   // Without this node's own state, a memory's lineage is the root of its supersedes chain.
   const lineageOf = (id: string): string => {
@@ -239,7 +232,7 @@ export function restoreArchive(store: Store, archive: BackupArchive): RestoreSum
     const agents = new Set<string>();
     for (const p of archive.principals) {
       if (p.kind !== 'agent') { summary.skipped_principals++; continue; }
-      const principal: Principal = { id: p.id, kind: 'agent', name: p.name, created_at: p.created_at, always_ask: state?.principals[p.id]?.always_ask ?? false, has_key: false, ...(state?.principals[p.id]?.confirm_in_conversation === false && { confirm_in_conversation: false }) };
+      const principal: Principal = { id: p.id, kind: 'agent', name: p.name, created_at: p.created_at, always_ask: p.always_ask === true, has_key: false, ...(p.confirm_in_conversation === false && { confirm_in_conversation: false }) };
       store.putPrincipal(principal, null);
       agents.add(p.id);
       summary.agents++;
@@ -250,12 +243,12 @@ export function restoreArchive(store: Store, archive: BackupArchive): RestoreSum
       summary.grants++;
     }
     for (const m of archive.memories) {
-      const lineage = state?.memories[m.id]?.lineage ?? lineageOf(m.id);
+      const lineage = state?.memories?.[m.id]?.lineage ?? lineageOf(m.id);
       if (m.status === 'forgotten') {
         store.insertTombstone(m, lineage);
         summary.tombstones++;
       } else {
-        store.putMemory({ memory: m, internal: state?.memories[m.id]?.internal ?? {}, lineage });
+        store.putMemory({ memory: m, internal: state?.memories?.[m.id]?.internal ?? {}, lineage });
         summary.memories++;
       }
     }

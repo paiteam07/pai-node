@@ -1,0 +1,122 @@
+{
+  "format": "pai-crypto-vectors",
+  "v": "0.1",
+  "description": "Test vectors for PAI Protocol 0.1: the recovery key derivation (spec 7.2), sealed exports (10.1), pairing drops (8.2) and backup files (10.3). Generated with libsodium. Test data only: never use these keys. scripts/check_schemas.py checks every part that the Python standard library can compute (BLAKE2b, crypto_kdf, Crockford base32, framing, schemas); the AEAD, Argon2id and secretstream parts need libsodium.",
+  "recovery_key": {
+    "note": "Test data only. Never use this key.",
+    "recovery_key_hex": "000102030405060708090a0b0c0d0e0f10111213",
+    "recovery_key_shown": "000G-40R4-0M30-E209-185G-R38E-1W81-24GK",
+    "master_hex": "5d597f201ead11daa0687185c579efd702e288d5bd72b6b21238a4ecb52d288a",
+    "identity_seed_hex": "3cf7c24805f8711327c4b518cd5a19eebc7fa7cc3b4c53ec673cdef16391f04b",
+    "identity_public_key_hex": "3ca50b27633d9dd41499e2f2cdb6dfa834e482a427d3022a7d3293208c02e03a",
+    "identity_public_key_b64u": "PKULJ2M9ndQUmeLyzbbfqDTkgqQn0wIqfTKTIIwC4Do",
+    "fingerprint": "YXGZDZ6X339XA272",
+    "user_id": "usr_YXGZDZ6X339XA272",
+    "backup_key_hex": "f2cbc274fa05a8c524a7a0e654e3bc4aed07e9b733b8a04ab9feb261bb155133"
+  },
+  "sealed_export": {
+    "passphrase": "correct horse battery staple",
+    "salt_hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+    "opslimit": 2,
+    "memlimit": 67108864,
+    "key_hex": "26995e5466d39be7d873e16782c02b073c718664e4dab83edaa7ef6d93fbc61b",
+    "nonce_hex": "101112131415161718191a1b1c1d1e1f2021222324252627",
+    "additional_data": "pai-export-sealed/0.1",
+    "plaintext": "{\"format\":\"pai-export\",\"v\":\"0.1\",\"exported_at\":\"2026-12-01T08:00:00+08:00\",\"memories\":[]}",
+    "file": {
+      "format": "pai-export-sealed",
+      "v": "0.1",
+      "kdf": {
+        "alg": "argon2id13",
+        "salt": "oKGio6SlpqeoqaqrrK2urw",
+        "opslimit": 2,
+        "memlimit": 67108864
+      },
+      "nonce": "EBESExQVFhcYGRobHB0eHyAhIiMkJSYn",
+      "ct": "xb1AwW_0ciqjJEy-PyW8UKOkjJ_ctwduJa7y5n5Bb7HLVlGfn9IzrgAaulKiCilsyBNgKurOs6f2zC-AtKlJgq8dCKlSVQViNK8M-V22uDFxtCyI4Xw1c0GAiKLSBWqt9pJ9vD7QVcdT"
+    }
+  },
+  "pairing_drop": {
+    "code_shown": "7K2Q-9XMB-T4RW",
+    "code_bytes": "7K2Q9XMBT4RW",
+    "lookup_id": "A8JV3GJQJF9YFHDRB9BB9V8FSW",
+    "drop_key_hex": "14012ad2b244465fb81d729394eaca960bd3ec945ee892916841e44641e2759a",
+    "invitation_secret_b64u": "3QD8iWmnB698C4_pVQY_aDBGfQHXvOnmWlTjrqRKZNY",
+    "nonce_hex": "303132333435363738393a3b3c3d3e3f4041424344454647",
+    "additional_data": "pai-drop/0.1A8JV3GJQJF9YFHDRB9BB9V8FSW",
+    "plaintext": "{\"type\":\"pair_invite\",\"v\":\"0.1\",\"relay\":\"https://relay.example\",\"inbox\":\"ibx_00000000000000000000000000\",\"node_enc_pk\":\"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc\",\"fp\":\"YXGZDZ6X339XA272\",\"secret\":\"3QD8iWmnB698C4_pVQY_aDBGfQHXvOnmWlTjrqRKZNY\",\"exp\":\"2026-12-01T07:50:00+08:00\"}",
+    "body_b64u": "MDEyMzQ1Njc4OTo7PD0-P0BBQkNERUZH0iRdy-qZXtitrU8eJ9mFK8ApeM5QkCtCdCaNJV2Lxh8URqV21mA17qedebchw5S85YLXeUrgz394SO2IFjrM6a-tOrWElUISEaEdmclt5yY59wK43rjb6M-Rvbk0qpcl48S2tdJL9IEjrq0QkxQf6cPDYlDcPvJGBn1TJ0lH2VRLLZfj9skyAY4YDOtNnjr3geKFMbIzOJDfdtGuFyPUOqVVa1ha5Uxu3bsyr9rN7h-KQocvXcs9DYyPVw7J_empB2JmAAVGt1yYJgxnNu-oe3xSbPFvrDkwsypHSRuaCo9RfoFD7qIuL3n_EtmayEZE2GxQURLQ9TUdLLs4kREGDmkx3TIfOnzBPkgTK1Hvx9GhXJV69l46gticrlfOuwYAn-kaBYbH"
+  },
+  "backup": {
+    "note": "Decode vector. The secretstream header is random, so a fresh encoding gives different bytes.",
+    "backup_key_hex": "f2cbc274fa05a8c524a7a0e654e3bc4aed07e9b733b8a04ab9feb261bb155133",
+    "header_line": "{\"format\":\"pai-backup\",\"v\":\"0.1\",\"fp\":\"YXGZDZ6X339XA272\",\"created_at\":\"2026-12-01T03:00:00+08:00\"}",
+    "archive": {
+      "format": "pai-backup-archive",
+      "v": "0.1",
+      "created_at": "2026-12-01T03:00:00+08:00",
+      "user_id": "usr_YXGZDZ6X339XA272",
+      "memories": [
+        {
+          "id": "mem_01JD8K2Q7XG5VN3M4T6WZ9RB0C",
+          "category": "preference.communication",
+          "key": "reply_length",
+          "content": "The user prefers short answers.",
+          "value": {
+            "length": "short"
+          },
+          "lang": "en",
+          "source": {
+            "kind": "agent",
+            "id": "agt_01JD8H0000000000000000000A",
+            "name": "Desktop assistant"
+          },
+          "sensitivity": "low",
+          "status": "accepted",
+          "confirmed": false,
+          "version": 1,
+          "created_at": "2026-12-01T02:00:00+08:00",
+          "updated_at": "2026-12-01T02:00:00+08:00"
+        }
+      ],
+      "principals": [
+        {
+          "id": "agt_01JD8H0000000000000000000A",
+          "kind": "agent",
+          "name": "Desktop assistant",
+          "created_at": "2026-12-01T01:00:00+08:00"
+        }
+      ],
+      "grants": [
+        {
+          "id": "grt_01JD8H0000000000000000000B",
+          "principal": "agt_01JD8H0000000000000000000A",
+          "category": "preference.*",
+          "actions": [
+            "read",
+            "propose"
+          ],
+          "max_sensitivity": "medium",
+          "auto_accept_up_to": "medium",
+          "expires_at": null,
+          "created_at": "2026-12-01T01:00:00+08:00"
+        }
+      ],
+      "streams": [],
+      "node_cert": null,
+      "audit": [
+        {
+          "at": "2026-12-01T02:00:00+08:00",
+          "principal": "agt_01JD8H0000000000000000000A",
+          "action": "memory_propose",
+          "memory_ids": [
+            "mem_01JD8K2Q7XG5VN3M4T6WZ9RB0C"
+          ],
+          "outcome": "accepted"
+        }
+      ],
+      "settings": {}
+    },
+    "file_b64u": "eyJmb3JtYXQiOiJwYWktYmFja3VwIiwidiI6IjAuMSIsImZwIjoiWVhHWkRaNlgzMzlYQTI3MiIsImNyZWF0ZWRfYXQiOiIyMDI2LTEyLTAxVDAzOjAwOjAwKzA4OjAwIn0KMA1MOOlyiDz2GifhtqTtzqvS_ftnLCU-AAAEs0hhwN6QQ_PXwwkx87SzUCrUVj4r6N5WiDCFUD42l4KbPR_qYFMfMi1oGmmidDF9CPLXgZ561x1AwEFLrW4SdSQgy7Pc1gh11G3Xg1Z3Y6Ye3Mdl3sglstV6DlSvCBS5Il6dOE-ubldrijq7hb-25NjunkMXeCCTxzy-p9xjG3F1yLm2CoSxLRhGbvyi4JkrsQoYIhEcOttM24IciSKTw-XVr_bEcsRWbQCJmc607CmaCKGLGa26OxXJUd7_vwuoYNPCfSUhCzTwLyi09foM7nmlEV8DmOxxSIdckL1Q8_sD4xaTANXhFwZiP0Y8eHI8uQUd2sbTGNEIp3lS3WeUvwPN3O2ohsO_p-4NosuyCUKpZcWCebe9YFkE71ekUsc-40rZNIXHcxDmRaRx4Ehq11ho7LVRnrUiG_UlqEtdvuZLlzi1eWvlpvWsrMXd2TCCVbP4rur7oKRvMHUUeu1f4ahsJdjAoImtTKoryR3kGjd8zCJXYEj3e_dmuLbrxgAxhshuctCd7fUoVXCvj6zJILQOY5f2DmC7huco6qJmR4z0HhtRmJeQmHzRf5HmDJLussuJ8tyNNoBzA1xHR3NutlgQlLzHBYvb93t405nGbQnau4NuVfCZ9JWzPnXE_vVEGi85k210bLqa1XJ-MMmMb3daveUCBWWGKRqfRwHvpn_Y3c7a0huRzEshtyFM1X8ku1PAWa8_ikHFlFuLjLTmbv-EbptDshBG9OGymYzoiwButtQO_jjtKVmnUdqkPIssxz6iBTT3fMyO4P834EBYIa3UBscyb8o25txIenLU0sd3FSjCD_OtRsmPlvpD8Ui8Kbm5FTy2lDCYN-IU3io0RbP3uuNXr6DFnSW-Lke-7H6TwEk40FGhLjokdgS9NPVQFNieQtb_osYX58FpQFl5LrNYiMi3cOHk2FA4_9KweJUFb28BI_ALMO-AKcf75xJ1Th8daUNkICpQC4NZQ1ZZtnRheIK3Qtp_DwEGgg3UpH61aLZJCUPKhNmf-WKwh_j3pxnXRe3sWXGAksqjkYXNH5XdzbYh96pKCRpT5JG9O9ugkfehLAxsBaF_pbf6VHd4iMHu2rO5CMSNTSHWWcok7MftUDHdUpJcV5LwcRNXoQT47gyeb9H2NtDkJZelFPTM2fepW_igLnUxSHWG_Vgbu7Mtci95ko6751x2Ddy68ekgRK9cBM559k0tlMZEnWUXEhe0Pf66yZIxlrszehycnonjw4S5KSsrpWsg2cucl0uCA2LT-lumc-qgVhIy9gLCnjpGEn3zyXZAGsttKogWY_jqtWd9sE_FIOa5ViY_beVvoAToJhxH3YKtKIc3wZS5xCnhSINru7lW2CiI5ZX5tqndsphQvelD3uIXeEJQ1rFXq2_xsnbgYicV6yKRweCqghn075aDwfRsYwKLbm88i6Pnqaj-_l_vePVlHl3QY0ndSCSaGm-Xq6SOTRV1FR53Cos_nKN1ktrnYXC9lk6bwmq7YRUCh-PujACc7rEf3MXD-AP2Ur9b_9_zNY2rYJrXib_07FA6djWvqlRG3Y097OhkY0o1cQtd1gsiOC8H9qyK3aeRzSSKDzOQ-zOmGe4aP817nw"
+  }
+}

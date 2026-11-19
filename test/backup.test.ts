@@ -140,13 +140,19 @@ describe('backups', () => {
     assert.ok(!JSON.stringify(archive).includes('marzipan'), 'forgotten content is not in a backup written after the forget');
     // Principals and grants.
     assert.deepEqual(archive.principals.map((p) => [p.id, p.kind, p.name]), [[a.principal.id, 'agent', 'Assistant'], [b.principal.id, 'agent', 'Reader']]);
-    for (const p of archive.principals) assert.equal(validateWith('grant.schema.json#/$defs/principal', p), undefined);
+    for (const p of archive.principals) assert.deepEqual(Object.keys(p).sort(), ['always_ask', 'created_at', 'id', 'kind', 'name']);
     assert.equal(archive.grants.length, 5);
     for (const g of archive.grants) assert.equal(validateWith('grant.schema.json', g), undefined);
     // The audit log, the settings, and the parts this node has nothing for yet.
     assert.equal(archive.audit.length, t.owner.auditLog({ limit: 10_000 }).length - 1, 'everything up to the backup itself');
     assert.deepEqual(archive.settings, { rate_per_minute: 77 });
     assert.deepEqual([archive.streams, archive.node_cert], [[], null]);
+    // The whole document matches the protocol's archive schema, and what only this node needs sits under ext.
+    assert.equal(validateWith('backup-archive.schema.json', archive), undefined);
+    assert.equal(archive.user_id, `usr_${secrets.fingerprint}`);
+    assert.deepEqual(Object.keys(archive.ext!), ['pai-node']);
+    assert.ok(!('node_state' in archive));
+    for (const entry of archive.audit) assert.ok(!('seq' in entry));
     // No private keys, no client keys or their hashes, no machine paths.
     const text = JSON.stringify(archive);
     const keyHash = Buffer.from(blake2b(a.key)).toString('base64url');
