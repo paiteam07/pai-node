@@ -75,6 +75,13 @@ export interface MemoryInternal {
   suggested_category?: string;
   /** The memory this proposal supersedes once accepted: the slot's holder or the `replaces` target at proposal time. */
   target?: string;
+  /**
+   * The id of the in-conversation question that is open for this proposal, if
+   * any. Only the request state of that question can decide it. It is removed
+   * when the question is cancelled or its yes cannot be applied, so the same
+   * request state cannot be used again.
+   */
+  question?: string;
 }
 
 export interface MemoryRecord {
@@ -122,6 +129,8 @@ export interface ForgetRequest {
   reason?: string;
   reasons: ForgetReason[];
   created_at: string;
+  /** The id of the in-conversation question that is open for this request, if any. Removed when it is cancelled. */
+  question?: string;
 }
 
 export interface AuditEntry {

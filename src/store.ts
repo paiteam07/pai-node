@@ -10,7 +10,9 @@ import { b64u, blake2b, type DerivedKeys, open, seal } from './crypto.ts';
 import type { AuditEntry, ForgetRequest, Grant, MemoryInternal, MemoryRecord, Principal, Status, Tombstone, Memory } from './model.ts';
 import { slotName, timestamp } from './model.ts';
 
-const SCHEMA_VERSION = 1;
+// 2: the lineage of a memory and the key hash of a principal are sealed with the record, so every
+// plaintext index column can be checked against it. Stores at 1 are re-sealed once, on open.
+const SCHEMA_VERSION = 2;
 
 const DDL = `
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
@@ -61,7 +63,15 @@ interface MemoryRow {
   id: string;
   status: Status;
   lineage: string;
+  slot_idx: Uint8Array | null;
   sealed: Uint8Array;
+}
+
+const MEMORY_COLUMNS = 'id, status, lineage, slot_idx, sealed';
+
+function sameBytes(a: Uint8Array | null, b: Uint8Array | null): boolean {
+  if (a === null || b === null) return a === b;
+  return a.length === b.length && a.every((byte, i) => byte === b[i]);
 }
 
 // The lineage is sealed with the record, and the status is part of the memory, so the plaintext
@@ -103,13 +113,39 @@ export class Store {
     if (!check) {
       this.db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('key_check', seal(keys.record, 'meta:key_check', { schema: SCHEMA_VERSION }));
     } else {
+      let schema: number;
       try {
-        open(keys.record, 'meta:key_check', check.value);
+        schema = open<{ schema: number }>(keys.record, 'meta:key_check', check.value).schema;
       } catch {
         this.db.close();
         throw new WrongKeyError();
       }
+      if (schema < SCHEMA_VERSION) this.upgrade();
     }
+    this.strict = true;
+  }
+
+  /** While false (only during an upgrade), records sealed the old way are accepted. */
+  private strict = false;
+
+  /**
+   * Re-seals the records of an older store so that the index columns are
+   * covered. This once, the columns are taken as they are; from then on they
+   * are checked on every read.
+   */
+  private upgrade(): void {
+    this.tx(() => {
+      this.db.exec('DROP INDEX IF EXISTS memories_slot; CREATE UNIQUE INDEX memories_slot ON memories (slot_idx) WHERE slot_idx IS NOT NULL;');
+      for (const row of this.db.prepare('SELECT id, key_hash, sealed FROM principals').all() as { id: string; key_hash: Uint8Array | null; sealed: Uint8Array }[]) {
+        this.putPrincipal(this.principalFromRow(row));
+      }
+      for (const row of this.db.prepare(`SELECT ${MEMORY_COLUMNS} FROM memories ORDER BY rowid`).all() as unknown as MemoryRow[]) {
+        const stored = this.fromRow(row);
+        if (stored.kind === 'memory') this.putMemory(stored);
+        else this.putTombstone(stored.tombstone, stored.lineage);
+      }
+      this.db.prepare('UPDATE meta SET value = ? WHERE key = ?').run(seal(this.keys.record, 'meta:key_check', { schema: SCHEMA_VERSION }), 'key_check');
+    });
   }
 
   close(): void {
@@ -178,7 +214,8 @@ export class Store {
   private principalFromRow(row: { id: string; key_hash: Uint8Array | null; sealed: Uint8Array }): Principal {
     const { key_hash: sealedHash, ...p } = open<Omit<Principal, 'id' | 'has_key'> & { key_hash?: string | null }>(this.keys.record, `principals:${row.id}`, row.sealed);
     // The client key hash is sealed with the principal, so a hash cannot be planted on another agent's row.
-    if (sealedHash !== undefined && (sealedHash === null ? row.key_hash !== null : row.key_hash === null || b64u(row.key_hash) !== sealedHash)) {
+    const hashMatches = sealedHash === undefined ? !this.strict : sealedHash === null ? row.key_hash === null : row.key_hash !== null && b64u(row.key_hash) === sealedHash;
+    if (!hashMatches) {
       throw new TamperedError('a client key hash does not belong to its agent');
     }
     return { ...p, id: row.id, has_key: row.key_hash !== null };
@@ -256,8 +293,10 @@ export class Store {
   private fromRow(row: MemoryRow): StoredMemory {
     const sealed = open<SealedMemory>(this.keys.record, `memories:${row.id}`, row.sealed);
     const status = 'tombstone' in sealed ? 'forgotten' : sealed.memory.status;
-    // The status and lineage columns only index what is sealed; a row whose columns say otherwise was edited.
-    if (status !== row.status || (sealed.lineage !== undefined && sealed.lineage !== row.lineage)) throw new TamperedError('a memory row does not match its sealed record');
+    // The status, lineage and slot columns only index what is sealed; a row whose columns say otherwise was edited.
+    const lineageMatches = sealed.lineage === undefined ? !this.strict : sealed.lineage === row.lineage;
+    const slot = !('tombstone' in sealed) && sealed.memory.status === 'accepted' && sealed.memory.key !== undefined ? this.slotIndex(sealed.memory.category, sealed.memory.key) : null;
+    if (status !== row.status || !lineageMatches || (this.strict && !sameBytes(row.slot_idx, slot))) throw new TamperedError('a memory row does not match its sealed record');
     if ('tombstone' in sealed) return { kind: 'tombstone', tombstone: sealed.tombstone, lineage: row.lineage };
     return { kind: 'memory', memory: sealed.memory, internal: sealed.internal, lineage: row.lineage };
   }
@@ -287,12 +326,12 @@ export class Store {
 
   /** Every stored row, live memories and tombstones, in the order they were first written. */
   listAllStored(): StoredMemory[] {
-    const rows = this.db.prepare('SELECT id, status, lineage, sealed FROM memories ORDER BY rowid').all() as unknown as MemoryRow[];
+    const rows = this.db.prepare(`SELECT ${MEMORY_COLUMNS} FROM memories ORDER BY rowid`).all() as unknown as MemoryRow[];
     return rows.map((r) => this.fromRow(r));
   }
 
   getStored(id: string): StoredMemory | undefined {
-    const row = this.db.prepare('SELECT id, status, lineage, sealed FROM memories WHERE id = ?').get(id) as MemoryRow | undefined;
+    const row = this.db.prepare(`SELECT ${MEMORY_COLUMNS} FROM memories WHERE id = ?`).get(id) as MemoryRow | undefined;
     return row ? this.fromRow(row) : undefined;
   }
 
@@ -304,24 +343,24 @@ export class Store {
 
   /** The current accepted memory in a slot, if any. */
   getSlot(category: string, key: string): MemoryRecord | undefined {
-    const row = this.db.prepare("SELECT id, status, lineage, sealed FROM memories WHERE slot_idx = ? AND status = 'accepted'").get(this.slotIndex(category, key)) as MemoryRow | undefined;
+    const row = this.db.prepare(`SELECT ${MEMORY_COLUMNS} FROM memories WHERE slot_idx = ? AND status = 'accepted'`).get(this.slotIndex(category, key)) as MemoryRow | undefined;
     const s = row ? this.fromRow(row) : undefined;
     return s && s.kind === 'memory' ? s : undefined;
   }
 
   listByStatus(...statuses: Exclude<Status, 'forgotten'>[]): MemoryRecord[] {
     const marks = statuses.map(() => '?').join(',');
-    const rows = this.db.prepare(`SELECT id, status, lineage, sealed FROM memories WHERE status IN (${marks}) ORDER BY rowid`).all(...statuses) as unknown as MemoryRow[];
+    const rows = this.db.prepare(`SELECT ${MEMORY_COLUMNS} FROM memories WHERE status IN (${marks}) ORDER BY rowid`).all(...statuses) as unknown as MemoryRow[];
     return rows.map((r) => this.fromRow(r)).filter((s): s is { kind: 'memory' } & MemoryRecord => s.kind === 'memory');
   }
 
   listLineage(lineage: string): StoredMemory[] {
-    const rows = this.db.prepare('SELECT id, status, lineage, sealed FROM memories WHERE lineage = ? ORDER BY rowid').all(lineage) as unknown as MemoryRow[];
+    const rows = this.db.prepare(`SELECT ${MEMORY_COLUMNS} FROM memories WHERE lineage = ? ORDER BY rowid`).all(lineage) as unknown as MemoryRow[];
     return rows.map((r) => this.fromRow(r));
   }
 
   listTombstones(): Tombstone[] {
-    const rows = this.db.prepare("SELECT id, status, lineage, sealed FROM memories WHERE status = 'forgotten' ORDER BY rowid").all() as unknown as MemoryRow[];
+    const rows = this.db.prepare(`SELECT ${MEMORY_COLUMNS} FROM memories WHERE status = 'forgotten' ORDER BY rowid`).all() as unknown as MemoryRow[];
     return rows.map((r) => this.fromRow(r)).filter((s) => s.kind === 'tombstone').map((s) => (s as { tombstone: Tombstone }).tombstone);
   }
 
@@ -338,7 +377,7 @@ export class Store {
   // ---- forget requests and the bulk limit ---------------------------------
 
   putForgetRequest(r: ForgetRequest): void {
-    this.db.prepare('INSERT INTO forget_requests (id, memory_id, principal, created_at_ms, sealed) VALUES (?, ?, ?, ?, ?)')
+    this.db.prepare('INSERT INTO forget_requests (id, memory_id, principal, created_at_ms, sealed) VALUES (?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET sealed = excluded.sealed')
       .run(r.id, r.memory_id, r.principal, Date.parse(r.created_at), seal(this.keys.record, `forget_requests:${r.id}`, r));
   }
 

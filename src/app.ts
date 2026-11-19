@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { BackupError, type BackupHeader, decodeBackup, readBackupHeader, restoreArchive, type RestoreSummary } from './backup.ts';
 import { deriveKeys, sodium } from './crypto.ts';
 import { backupKeyOf, deriveIdentity, parseRecoveryKey } from './identity.ts';
-import { createKey, dbPath, keychainDelete, type KeyStoreKind, loadKey, readConfig } from './keystore.ts';
+import { createKey, dbPath, keychainDelete, keychainHas, type KeyStoreKind, loadKey, readConfig } from './keystore.ts';
 import { timestamp } from './model.ts';
 import { PaiNode } from './node.ts';
 import { Owner } from './owner.ts';
@@ -61,6 +61,7 @@ export function restoreNode(home: string, keyStore: KeyStoreKind, backupPath: st
   const created = ['node.db', 'node.db-wal', 'node.db-shm', 'node.key', 'node.key.sealed', 'config.json'];
   const stray = created.find((name) => existsSync(join(home, name)));
   if (stray) throw new BackupError(`${join(home, stray)} already exists. Restore into a new, empty home.`);
+  const hadKeychainEntry = keyStore === 'keychain' && keychainHas(home);
   let opened: OpenNode | undefined;
   try {
     opened = open(home, createKey(home, keyStore, timestamp(Date.now()), env));
@@ -71,7 +72,7 @@ export function restoreNode(home: string, keyStore: KeyStoreKind, backupPath: st
   } catch (err) {
     try { opened?.store.close(); } catch { /* already closed */ }
     for (const name of created) rmSync(join(home, name), { force: true });
-    if (keyStore === 'keychain') keychainDelete(home);
+    if (keyStore === 'keychain' && !hadKeychainEntry) keychainDelete(home);
     throw err;
   }
 }

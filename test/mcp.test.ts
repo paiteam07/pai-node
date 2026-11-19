@@ -338,6 +338,18 @@ describe('MCP over stdio', () => {
     node.store.close();
   });
 
+  it('says nothing about the store when the database file was edited', async () => {
+    const { home, node, assistantKey, readerKey } = setUp();
+    const client = await connect(home, readerKey);
+    const assistantId = node.owner.getAgent('Assistant').id;
+    node.store.db.prepare('UPDATE grants SET principal = ? WHERE principal = ?').run(node.owner.getAgent('Reader').id, assistantId);
+    await assert.rejects(client.listTools({}, { cacheMode: 'refresh' } as never), (e: Error) => /Internal error/.test(e.message) && !/modified|grant|store/i.test(e.message));
+    const result: any = await client.callTool({ name: 'memory_categories', arguments: {} });
+    assert.deepEqual(result.structuredContent.error, { code: 'internal', message: 'The node could not complete this call.' });
+    void assistantKey;
+    node.store.close();
+  });
+
   it('answers node_locked while the node waits for the owner to unlock it', async () => {
     const home = tempHome();
     const node = initNode(home, 'passphrase', { PAI_NODE_PASSPHRASE: 'open sesame' });

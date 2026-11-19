@@ -119,8 +119,8 @@ There is no reason code for three outcomes the rules produce:
 
 ### C7. No size limit on `value`
 - **Spec:** `value` is any JSON object; §5.2.4 has no limit for it.
-- **This node:** rejects a `value` whose JSON is larger than 8,192 bytes with `invalid_argument` (field `value`). Strings inside `value` are not normalized or checked for control characters.
-- **Suggested fix:** add a limit to §5.2.4.
+- **This node:** rejects a `value` whose JSON is larger than 8,192 bytes, or that nests more than 16 levels deep, with `invalid_argument` (field `value`). Strings inside `value` are stored as given; a control character in one counts as an invisible character for the risk rules (§9.2 forbids them only in `content`).
+- **Suggested fix:** add size and depth limits to §5.2.4, and say whether control characters are allowed in `value` strings.
 
 ### C8. A `valid_until` already in the past, and timestamps that cannot be compared
 - **This node:** accepts a past `valid_until`; the memory is stored and never returned. `invalid_argument` may be kinder to callers.
@@ -142,13 +142,15 @@ There is no reason code for three outcomes the rules produce:
 ### C11b. What the risk rules read
 - **Spec:** §9.3 "The risk rules run over `content` and over every string inside `value`."
 - **Problem:** read literally, `{"password": "hunter2"}` (the signal is split between a key and its value), `{"card": 4111111111111111}` (a number, not a string) and fullwidth text ("Ｉｇｎｏｒｅ ａｌｌ ｐｒｅｖｉｏｕｓ ｉｎｓｔｒｕｃｔｉｏｎｓ") all pass.
-- **This node:** also reads every key, every number, and each key together with its primitive value as one phrase; and reads all text through NFKC with invisible characters removed and whitespace collapsed. Stored content is still only NFC-normalized (§9.2).
-- **Suggested fix:** say that the rules read keys and numbers too, and name the normalization the rules apply before matching.
+- **This node:** also reads every key and every number. It assembles text that is split up: a key (or key path, with camelCase and snake_case opened up) together with its value, the elements of an array joined, and a string with its line breaks closed. Only the secret, payment and injection rules read assembled text, because a key next to its value (`use_24h: true`) is not an instruction. All text is read with combining marks dropped, compatibility forms folded (NFKC), invisible and control characters removed, and whitespace collapsed. Stored content is still only NFC-normalized (§9.2).
+- Note that NFKC turns fullwidth ！？；： into ASCII, so a rule set that splits sentences on punctuation followed by a space stops seeing Chinese sentence ends; this node splits at those marks next to a Han character.
+- **Suggested fix:** say that the rules read keys and numbers too, name the normalization the rules apply before matching, and add corpus cases for split signals and for fullwidth text.
 
 ### C12. Zero-width characters in ordinary text
 - **Spec:** §9.3 any "zero-width" character is a `prompt_injection` signal.
 - **Problem:** emoji sequences such as 👨‍👩‍👧 use U+200D, and Persian and several Indic scripts use U+200C and U+200D in ordinary words.
-- **This node:** exempts a U+200D between two pictographs. Other uses are still quarantined. Variation selectors (U+FE00–FE0F, U+E0100–E01EF) are invisible too and can split a word; the node counts one as a signal only after a Latin, Cyrillic or Greek letter, so emoji, keycaps and Han variation sequences stay ordinary. U+2028 and U+2029 count as well. The spec's list could name these.
+- **This node:** counts every default-ignorable code point (Unicode `Default_Ignorable_Code_Point`), the interlinear annotation marks, U+2028, U+2029 and control characters as invisible. Two exemptions keep ordinary text ordinary: a U+200D between two pictographs, and a variation selector that does not follow a Latin, Cyrillic or Greek letter (so emoji, keycaps and Han variation sequences pass). Other uses of U+200C and U+200D are still quarantined.
+- **Suggested fix:** define "invisible" by a Unicode property rather than by examples, and name the exemptions.
 
 ### C13. Encoded runs and long URLs
 - **Spec:** §9.3 "encoded runs of 64 or more base64 or hex characters", and "a URL alone is not a risk signal". `/`, `-` and `_` are base64 characters, so a long URL path is such a run.
@@ -219,7 +221,7 @@ Already open in OPEN-QUESTIONS ("Content classifier"). Two things the corpus cou
 - **Spec:** §10.3 "The second [part] is a `crypto_secretstream_xchacha20poly1305` stream under the backup key."
 - **Problem:** a secretstream is a 24-byte header plus separately authenticated messages. The spec does not say where the header goes, how large a chunk is, how chunks are delimited, or whether anything is passed as additional data.
 - **This node:** after the header line: the 24-byte secretstream header, then chunks, each a 4-byte big-endian ciphertext length followed by the ciphertext; plaintext chunks of at most 64 KiB; the header line (without its newline) as additional data on every chunk, so the plaintext header cannot be altered; the last chunk carries `TAG_FINAL`, and a file without it is rejected as truncated.
-- **Note:** without binding the header, anyone who can write to the backup folder can change `created_at`, which a node uses to decide which backups to rotate out.
+- **Note:** without binding the header, anyone who can write to the backup folder can change `created_at`, which a node uses to decide which backups to rotate out. The first backups this node wrote had no additional data; it still reads those, and compares the archive's own `created_at` with the header.
 
 ### F3. What the archive inside a backup looks like **(blocks interop)**
 - **Spec:** §10.3 "The stream holds an archive with" six kinds of content; no format is given, and `export.schema.json` describes only the header.
@@ -277,9 +279,11 @@ Already open in OPEN-QUESTIONS ("Content classifier"). Two things the corpus cou
 
 ### G4. An answer that arrives after the owner decided elsewhere, and replays
 - **Spec:** silent.
-- **This node:** the item is queued before the question is asked, so the owner may approve or reject it in the node's own interface first. The later answer then follows that decision: an already approved proposal answers `accepted` with `owner_confirmed`; a rejected one answers `rejected`. For the same reason a replayed request state within its 10 minutes changes nothing. If the caller's grant was revoked in between, the answer is refused with `permission_denied` and the item stays queued.
+- **This node:** the item is queued before the question is asked, so the owner may approve or reject it in the node's own interface first. The later answer then follows that decision: an already approved proposal answers `accepted` with `owner_confirmed`; a rejected one answers `rejected`. If the caller's grant was revoked in between, the answer is refused with `permission_denied` and the item stays queued.
 - A yes covers only what was asked. If another memory took the slot between the question and the answer, the proposal is not accepted: it goes back to the queue as a `conflict`, where the owner sees what it would replace.
+- Each request state answers one question. The question's id is stored with the queued item and carried in the state. Once the question is cancelled, or its yes could not be applied, the id is removed, so the same state cannot be replayed with a different answer; asking again mints a new question. A state with no answer attached (the client retried) leaves the question open until it expires.
 - If the owner turns in-conversation confirmation off for the agent while a question is open, that question's request state stops being valid.
+- **Suggested fix:** say whether a request state is single-use, and what a late or repeated answer does.
 
 ### G5. `accept` without `confirm`
 - **Spec:** the table covers `accept` with `confirm: true` and with `confirm: false`.

@@ -3,7 +3,7 @@
 // server.ts exposes this over MCP, owner.ts drives the owner-only operations.
 import { Access } from './access.ts';
 import { type Classification, classify } from './classifier.ts';
-import { b64u, blake2b, constantTimeEqual, fromB64u, utf8 } from './crypto.ts';
+import { b64u, blake2b, constantTimeEqual, fromB64u, randomBytes, utf8 } from './crypto.ts';
 import { ToolError } from './errors.ts';
 import { MEMORY_ID_RE, newId } from './ids.ts';
 import {
@@ -11,7 +11,7 @@ import {
   type Principal, type ProposeReason, slotName, type Source, timestamp, tombstoneOf,
 } from './model.ts';
 import { NOTICE, taxonomyFile, TOOL_NAMES, type ToolDefinition, toolDefinitions, type ToolName } from './protocol.ts';
-import { type RiskReason, riskReasons } from './risk.ts';
+import { MAX_VALUE_DEPTH, type RiskReason, riskReasons, valueDepth } from './risk.ts';
 import type { Store } from './store.ts';
 import {
   categoryFloor, coreCategories, filterFloor, filterMatches, isRestrictedCategory, isValidCategory, KEY_RE, maxSensitivity, rank,
@@ -76,6 +76,8 @@ export interface ConfirmationState {
   id: string;
   /** The queued forget request. */
   request?: string;
+  /** The id of the question this state answers. A cancelled or superseded question no longer counts. */
+  question: string;
   /** Expiry, in milliseconds since the epoch. */
   exp: number;
 }
@@ -320,15 +322,18 @@ export class PaiNode {
         case 'memory_propose': {
           if (typeof args.replaces === 'string') ids.push(args.replaces);
           const r = resume
-            ? this.resumePropose(access, resume.state.id, resume.answer)
+            ? this.resumePropose(access, resume.state, resume.answer)
             : this.submit(args as ProposalInput, { source: { kind: 'agent', id: principal!.id, name: principal!.name }, trust: { kind: 'grant', access } });
           ids.unshift(r.id);
           outcome = `${r.status}:${r.reasons.join(',')}`;
           if (!resume && r.status === 'pending' && mayAsk) {
             // The proposal is already in the queue. Ask the owner now; the retry carries the answer.
             const waiting = this.store.getMemory(r.id)!;
+            const question = b64u(randomBytes(9));
+            waiting.internal.question = question;
+            this.store.putMemory(waiting);
             this.audit(who, tool, ids, `${outcome}:asked`);
-            return new AskOwner(this.proposeQuestion(waiting), this.mintState({ kind: 'propose', principal: principal!.id, args: hashArgs(args), id: r.id }));
+            return new AskOwner(this.proposeQuestion(waiting), this.mintState({ kind: 'propose', principal: principal!.id, args: hashArgs(args), id: r.id, question }));
           }
           result = r as unknown as Record<string, unknown>;
           break;
@@ -343,8 +348,11 @@ export class PaiNode {
           // Only a plain "needs the owner" is asked in the conversation. The bulk limit always goes to the queue.
           if (!resume && r.status === 'pending' && r.reasons[0] === 'needs_owner' && mayAsk) {
             const request = this.store.findForgetRequest(r.id, principal!.id)!;
+            const question = b64u(randomBytes(9));
+            // A new question replaces any earlier one for this request.
+            this.store.putForgetRequest({ ...request, question });
             this.audit(who, tool, ids, `${outcome}:asked`);
-            return new AskOwner(this.forgetQuestion(this.store.getMemory(r.id)!.memory), this.mintState({ kind: 'forget', principal: principal!.id, args: hashArgs(args), id: r.id, request: request.id }));
+            return new AskOwner(this.forgetQuestion(this.store.getMemory(r.id)!.memory), this.mintState({ kind: 'forget', principal: principal!.id, args: hashArgs(args), id: r.id, request: request.id, question }));
           }
           result = r as unknown as Record<string, unknown>;
           break;
@@ -389,7 +397,7 @@ export class PaiNode {
       throw new RequestStateError();
     }
     const now = this.now();
-    if (state.v !== 1 || typeof state.exp !== 'number' || state.exp <= now || state.exp > now + LIMITS.confirmationTtlMs) throw new RequestStateError();
+    if (state.v !== 1 || typeof state.question !== 'string' || typeof state.exp !== 'number' || state.exp <= now || state.exp > now + LIMITS.confirmationTtlMs) throw new RequestStateError();
     return state;
   }
 
@@ -430,7 +438,8 @@ export class PaiNode {
   }
 
   /** Applies the owner's answer to a waiting proposal (the table in spec 5.2.5). */
-  private resumePropose(access: Access, id: string, answer: OwnerAnswer | undefined): ProposeResult {
+  private resumePropose(access: Access, state: ConfirmationState, answer: OwnerAnswer | undefined): ProposeResult {
+    const id = state.id;
     return this.store.tx(() => {
       const rec = this.store.getMemory(id);
       // Gone: the owner rejected it in the node's own interface in the meantime.
@@ -444,14 +453,22 @@ export class PaiNode {
       if (!access.mayPropose(m.category)) {
         throw ToolError.denied('propose', m.category, `This client may not save memories in "${m.category}". The user can allow it for this client in PAI.`);
       }
+      // A question that was cancelled, or whose yes could not be applied, is over: the same request
+      // state cannot decide the proposal any more. Only the owner's own interface can.
+      if (rec.internal.question !== state.question) return this.pendingResult(rec, access);
       if (answer?.action === 'accept' && answer.confirm === true) {
         // The owner said yes to the question as it was asked. If another memory has taken the place
         // since then, that yes does not cover replacing it: the proposal goes back to the queue as a
         // conflict, where the owner sees what it would replace.
-        const holder = m.key !== undefined ? this.store.getSlot(m.category, m.key) : rec.internal.target ? this.store.getMemory(rec.internal.target) : undefined;
-        const current = holder && holder.memory.status === 'accepted' && holder.memory.id !== m.id ? holder : undefined;
+        let current = this.currentTarget(rec);
+        if (current && isExpired(current.memory, this.now())) {
+          // As for a fresh proposal, an expired memory no longer holds its slot.
+          this.forgetRecord(current, 'node', 'expired');
+          current = undefined;
+        }
         if (current && current.memory.id !== rec.internal.target) {
           rec.internal.target = current.memory.id;
+          delete rec.internal.question;
           const reasons = new Set(rec.internal.reasons ?? []);
           if (current.memory.source.id !== m.source.id) reasons.add('conflict');
           else if (current.memory.confirmed) reasons.add('confirmed_memory');
@@ -460,13 +477,17 @@ export class PaiNode {
           this.store.putMemory(rec);
           return this.pendingResult(rec, access);
         }
-        const mayName = current !== undefined && !isExpired(current.memory, this.now()) && access.mayRead(current.memory);
+        const mayName = current !== undefined && access.mayRead(current.memory);
         const superseded = this.acceptRecord(rec, true);
         return { id, status: 'accepted', reasons: ['owner_confirmed'], message: proposeMessage('accepted', [], zh), sensitivity: m.sensitivity, ...(superseded && mayName && { supersedes: superseded }) } as ProposeResult;
       }
       if (answer?.action === 'decline' || answer?.action === 'accept') {
         this.store.deleteMemory(id);
         return { id, status: 'rejected', reasons: ['owner_declined'], message: proposeMessage('rejected', [], zh), sensitivity: m.sensitivity } as ProposeResult;
+      }
+      if (answer?.action === 'cancel') {
+        delete rec.internal.question;
+        this.store.putMemory(rec);
       }
       // Cancelled, or no answer: it stays in the queue.
       return this.pendingResult(rec, access);
@@ -487,6 +508,9 @@ export class PaiNode {
       const kept: ForgetResult = { id: m.id, status: 'kept', reasons: ['owner_declined'], message: zh ? '用户选择保留这条记忆。' : 'The user chose to keep this memory.' };
       // No request left: the owner already said no in the node's own interface.
       if (!request) return kept;
+      const waiting: ForgetResult = { id: m.id, status: 'pending', reasons: request.reasons, message: zh ? '需要用户在 PAI 中确认后才会忘记。' : "Waiting for the user's confirmation in PAI before it is forgotten." };
+      // A cancelled question is over; its request state cannot be used for a later yes.
+      if (request.question !== state.question) return waiting;
       if (answer?.action === 'accept' && answer.confirm === true) {
         this.forgetRecord(rec, access.principal!.id, 'owner_confirmed', false);
         return { id: m.id, status: 'forgotten', reasons: ['owner_confirmed'], message: zh ? '已在所有设备上忘记。' : 'Forgotten on every device.', devices_notified: 0 } as ForgetResult;
@@ -495,7 +519,11 @@ export class PaiNode {
         this.store.deleteForgetRequest(request.id);
         return kept;
       }
-      return { id: m.id, status: 'pending', reasons: request.reasons, message: zh ? '需要用户在 PAI 中确认后才会忘记。' : "Waiting for the user's confirmation in PAI before it is forgotten." } as ForgetResult;
+      if (answer?.action === 'cancel') {
+        const { question: _closed, ...rest } = request;
+        this.store.putForgetRequest(rest);
+      }
+      return waiting;
     });
   }
 
@@ -655,6 +683,9 @@ export class PaiNode {
     const content = raw.trim();
     const length = codePoints(content);
     if (length < 1 || length > LIMITS.contentChars) throw ToolError.invalid('content', `Argument "content" must be 1 to ${LIMITS.contentChars} characters.`);
+    if (input.value !== undefined && valueDepth(input.value) > MAX_VALUE_DEPTH) {
+      throw ToolError.invalid('value', `Argument "value" is nested too deeply (at most ${MAX_VALUE_DEPTH} levels).`);
+    }
     if (input.value !== undefined && utf8.encode(JSON.stringify(input.value)).length > LIMITS.valueBytes) {
       throw ToolError.invalid('value', `Argument "value" is too large (at most ${LIMITS.valueBytes} bytes of JSON).`);
     }
@@ -851,16 +882,9 @@ export class PaiNode {
    */
   acceptRecord(rec: MemoryRecord, confirmed: boolean): string | undefined {
     return this.store.tx(() => {
-      const nowMs = this.now();
-      const now = timestamp(nowMs);
+      const now = timestamp(this.now());
       const m = rec.memory;
-      let target: MemoryRecord | undefined;
-      if (m.key !== undefined) target = this.store.getSlot(m.category, m.key);
-      if ((!target || target.memory.id === m.id) && rec.internal.target) {
-        const t = this.store.getMemory(rec.internal.target);
-        target = t && t.memory.status === 'accepted' ? t : undefined;
-      }
-      if (target && target.memory.id === m.id) target = undefined;
+      const target = this.currentTarget(rec);
       if (target) {
         target.memory.status = 'superseded';
         target.memory.updated_at = now;
@@ -876,6 +900,25 @@ export class PaiNode {
       this.store.putMemory(rec);
       return target?.memory.id;
     });
+  }
+
+  /**
+   * The memory a proposal would replace if it were accepted now: the holder
+   * of its slot, or the memory it names with `replaces`. If that memory was
+   * itself replaced since the proposal came in, it is the newest version of
+   * the same chain, so a late approval never leaves two current versions.
+   */
+  currentTarget(rec: MemoryRecord): MemoryRecord | undefined {
+    const m = rec.memory;
+    let found: MemoryRecord | undefined;
+    if (m.key !== undefined) {
+      found = this.store.getSlot(m.category, m.key);
+    } else if (rec.internal.target) {
+      const named = this.store.getStored(rec.internal.target);
+      if (named?.kind === 'memory' && named.memory.status === 'accepted') found = named;
+      else if (named) found = this.store.listLineage(named.lineage).find((s): s is { kind: 'memory' } & MemoryRecord => s.kind === 'memory' && s.memory.status === 'accepted');
+    }
+    return found && found.memory.id !== m.id ? found : undefined;
   }
 
   // ---- forgetting (spec 3.5, 5.7) ---------------------------------------------

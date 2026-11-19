@@ -271,9 +271,7 @@ export class Owner {
    * Looked up live, since the slot may have changed since the proposal came in.
    */
   wouldReplace(rec: MemoryRecord): Memory | undefined {
-    const m = rec.memory;
-    const holder = m.key !== undefined ? this.store.getSlot(m.category, m.key) : rec.internal.target ? this.store.getMemory(rec.internal.target) : undefined;
-    return holder && holder.memory.status === 'accepted' && holder.memory.id !== m.id ? holder.memory : undefined;
+    return this.node.currentTarget(rec)?.memory;
   }
 
   private refile(rec: MemoryRecord, category: string): void {

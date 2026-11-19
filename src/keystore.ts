@@ -70,6 +70,10 @@ function keychainRead(account: string): string | undefined {
   }
 }
 
+export function keychainHas(home: string): boolean {
+  return platform() === 'darwin' && keychainRead(home) !== undefined;
+}
+
 export function keychainDelete(home: string): void {
   try {
     execFileSync('security', ['delete-generic-password', '-s', KEYCHAIN_SERVICE, '-a', home], { stdio: 'ignore' });

@@ -109,8 +109,14 @@ export function createServer(deps: ServerDeps): Server {
   // tools/list returns only what this credential may use; it is recomputed on every request (spec 5.2.1).
   server.setRequestHandler('tools/list', () => {
     const node = nodeOrNull();
-    const tools = node ? node.listTools(node.authenticate(deps.clientKey)) : [toolDefinitions.memory_categories];
-    return { tools } as never;
+    try {
+      const tools = node ? node.listTools(node.authenticate(deps.clientKey)) : [toolDefinitions.memory_categories];
+      return { tools } as never;
+    } catch {
+      // Whatever went wrong inside the node, the client learns nothing about it.
+      deps.log?.('internal error in tools/list');
+      throw new ProtocolError(ProtocolErrorCode.InternalError, 'Internal error');
+    }
   });
 
   server.setRequestHandler('tools/call', (request, ctx) => {
