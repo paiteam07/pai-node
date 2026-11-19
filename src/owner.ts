@@ -1,0 +1,546 @@
+// Operations the spec gives only to the owner, in the node's own interface:
+// adding agents and grants (6.2, 7.5), the pending and quarantine queues (9.6),
+// forgetting, history (3.6), export and import (chapter 10), and the audit log (6.7).
+import { b64u, blake2b, fromB64u, passphraseKey, PWHASH_MEMLIMIT, PWHASH_OPSLIMIT, randomBytes, sodium, utf8 } from './crypto.ts';
+import { ToolError } from './errors.ts';
+import { AGENT_ID_RE, MEMORY_ID_RE, newId } from './ids.ts';
+import {
+  type Action, type AuditEntry, type ForgetRequest, type Grant, isExpired, type Memory, type MemoryRecord, type Principal,
+  slotName, timestamp, type Tombstone,
+} from './model.ts';
+import { LIMITS, type PaiNode, type ProposalInput, type ProposeResult } from './node.ts';
+import { PROTOCOL_VERSION } from './protocol.ts';
+import {
+  type AutoAccept, categoryFloor, filterMatches, isKnownFilter, isRestrictedCategory, isValidCategory, maxSensitivity, parseFilter, rank,
+  SENSITIVITIES, type Sensitivity, topSegment,
+} from './taxonomy.ts';
+import { registeredSlots, validateWith } from './validate.ts';
+
+export class OwnerError extends Error {}
+
+export interface GrantInput {
+  category: string;
+  actions: Action[];
+  max_sensitivity?: Sensitivity;
+  auto_accept_up_to?: AutoAccept;
+  expires_at?: string | null;
+}
+
+/** Informative presets (spec 6.6). */
+export const PRESETS: Record<string, GrantInput[]> = {
+  general: ['profile.*', 'preference.*', 'schedule.*', 'goal.*', 'interest.*'].map((category) => ({ category, actions: ['read', 'propose'] })),
+  work: ['profile.*', 'preference.*', 'schedule.*', 'goal.*', 'interest.*', 'work.*'].map((category) => ({ category, actions: ['read', 'propose'] })),
+};
+
+/** What every grant screen must state (spec 2.8, 6.4). */
+export const GRANT_NOTICE = 'Whatever an agent reads from your memory enters that AI provider\'s context and is governed by that provider.';
+/** What the export screen must state (spec 10.1). */
+export const EXPORT_WARNING = 'This export is NOT encrypted. Anyone who can read the file can read your memory.';
+/** What the manual-bridge screen must state (spec 2.7, 10.4). */
+export const BRIDGE_WARNING = 'A copy pasted into another assistant is outside PAI\'s control: grants, revocation and forgetting do not reach it.';
+
+export interface ExportFile {
+  format: 'pai-export';
+  v: string;
+  exported_at: string;
+  memories: Memory[];
+  history?: Memory[];
+}
+
+export interface SealedExportFile {
+  format: 'pai-export-sealed';
+  v: string;
+  kdf: { alg: 'argon2id13'; salt: string; opslimit: number; memlimit: number };
+  nonce: string;
+  ct: string;
+}
+
+export interface ImportItemResult {
+  original_id: string;
+  category: string;
+  result?: ProposeResult;
+  error?: string;
+}
+
+const OWNER = 'user';
+const DAY = 24 * 60 * 60 * 1000;
+
+export class Owner {
+  readonly node: PaiNode;
+
+  constructor(node: PaiNode) {
+    this.node = node;
+  }
+
+  private get store() {
+    return this.node.store;
+  }
+
+  private nowIso(): string {
+    return timestamp(this.node.now());
+  }
+
+  // ---- agents and client keys (spec 7.5) ------------------------------------
+
+  private newClientKey(): { key: string; hash: Uint8Array } {
+    const key = `paik_${b64u(randomBytes(32))}`;
+    return { key, hash: blake2b(utf8.encode(key)) };
+  }
+
+  /** Adds a local agent. The client key is returned once; the node keeps only its hash. */
+  addAgent(name: string, grants: GrantInput[]): { principal: Principal; clientKey: string; grants: Grant[] } {
+    const trimmed = name.trim();
+    if (trimmed.length < 1 || trimmed.length > 64) throw new OwnerError('An agent name must be 1 to 64 characters.');
+    const inputs = grants.map((g) => this.checkGrantInput(g));
+    const { key, hash } = this.newClientKey();
+    const principal: Principal = { id: newId('agt', this.node.now()), kind: 'agent', name: trimmed, created_at: this.nowIso(), always_ask: false, has_key: true };
+    const created = this.store.tx(() => {
+      this.store.putPrincipal(principal, hash);
+      return inputs.map((g) => this.writeGrant(principal.id, g));
+    });
+    this.node.audit(OWNER, 'owner.agent.add', [], 'ok', { principal: principal.id, grants: created.length });
+    return { principal, clientKey: key, grants: created };
+  }
+
+  private requireAgent(id: string): Principal {
+    const p = AGENT_ID_RE.test(id) ? this.store.getPrincipal(id) : this.store.listPrincipals().find((x) => x.name === id);
+    if (!p) throw new OwnerError(`No agent "${id}".`);
+    return p;
+  }
+
+  listAgents(): Principal[] {
+    return this.store.listPrincipals();
+  }
+
+  getAgent(idOrName: string): Principal {
+    return this.requireAgent(idOrName);
+  }
+
+  renameAgent(idOrName: string, name: string): Principal {
+    const p = this.requireAgent(idOrName);
+    const trimmed = name.trim();
+    if (trimmed.length < 1 || trimmed.length > 64) throw new OwnerError('An agent name must be 1 to 64 characters.');
+    p.name = trimmed;
+    this.store.putPrincipal(p);
+    this.node.audit(OWNER, 'owner.agent.rename', [], 'ok', { principal: p.id });
+    return p;
+  }
+
+  /** "Always ask": every proposal from this agent waits for the owner (spec 9.5). */
+  setAlwaysAsk(idOrName: string, on: boolean): Principal {
+    const p = this.requireAgent(idOrName);
+    p.always_ask = on;
+    this.store.putPrincipal(p);
+    this.node.audit(OWNER, 'owner.agent.always_ask', [], on ? 'on' : 'off', { principal: p.id });
+    return p;
+  }
+
+  /** Replaces the client key. The old key stops working on the next request. */
+  rotateKey(idOrName: string): { principal: Principal; clientKey: string } {
+    const p = this.requireAgent(idOrName);
+    const { key, hash } = this.newClientKey();
+    p.has_key = true;
+    this.store.putPrincipal(p, hash);
+    this.node.audit(OWNER, 'owner.agent.rotate_key', [], 'ok', { principal: p.id });
+    return { principal: p, clientKey: key };
+  }
+
+  /** Revokes the client key without removing the agent's grants or history. */
+  revokeKey(idOrName: string): Principal {
+    const p = this.requireAgent(idOrName);
+    p.has_key = false;
+    this.store.putPrincipal(p, null);
+    this.node.audit(OWNER, 'owner.agent.revoke_key', [], 'ok', { principal: p.id });
+    return p;
+  }
+
+  /** Removes the agent, its key and its grants. Memories it proposed stay, with their source. */
+  removeAgent(idOrName: string): Principal {
+    const p = this.requireAgent(idOrName);
+    this.store.tx(() => this.store.deletePrincipal(p.id));
+    this.node.audit(OWNER, 'owner.agent.remove', [], 'ok', { principal: p.id });
+    return p;
+  }
+
+  // ---- grants (spec 6.2) ----------------------------------------------------
+
+  private checkGrantInput(input: GrantInput): Required<GrantInput> {
+    const g: Required<GrantInput> = {
+      category: input.category,
+      actions: [...new Set(input.actions)],
+      max_sensitivity: input.max_sensitivity ?? 'medium',
+      auto_accept_up_to: input.auto_accept_up_to ?? 'medium',
+      expires_at: input.expires_at ?? null,
+    };
+    if (!isKnownFilter(g.category)) throw new OwnerError(`"${g.category}" is not a category filter. Use a category path, a path followed by ".*", or "*".`);
+    if (g.actions.length === 0 || g.actions.some((a) => !['read', 'propose', 'forget'].includes(a))) throw new OwnerError('Actions must be one or more of read, propose and forget.');
+    if (!SENSITIVITIES.includes(g.max_sensitivity)) throw new OwnerError('max_sensitivity must be low, medium, high or restricted.');
+    if (!['none', ...SENSITIVITIES].includes(g.auto_accept_up_to)) throw new OwnerError('auto_accept_up_to must be none, low, medium, high or restricted.');
+    if (rank(g.auto_accept_up_to) >= rank('high')) {
+      // The auto-accept exception: one exact path of at least two segments, no wildcard (spec 4.4, 6.2).
+      const f = parseFilter(g.category);
+      if (f.kind !== 'exact' || !f.path.includes('.')) {
+        throw new OwnerError('Auto-accepting high or restricted memories is allowed only for one exact subcategory, such as health.sleep.');
+      }
+    }
+    if (g.expires_at !== null && Number.isNaN(Date.parse(g.expires_at))) throw new OwnerError('expires_at must be an RFC 3339 date-time.');
+    return g;
+  }
+
+  private writeGrant(principal: string, g: Required<GrantInput>): Grant {
+    const grant: Grant = { id: newId('grt', this.node.now()), principal, ...g, created_at: this.nowIso() };
+    const problem = validateWith('grant.schema.json', grant);
+    if (problem) throw new OwnerError(`The grant does not match the grant schema: ${problem}`);
+    this.store.putGrant(grant);
+    return grant;
+  }
+
+  addGrant(idOrName: string, input: GrantInput): Grant {
+    const p = this.requireAgent(idOrName);
+    const grant = this.writeGrant(p.id, this.checkGrantInput(input));
+    this.node.audit(OWNER, 'owner.grant.add', [], 'ok', { principal: p.id, grant: grant.id });
+    return grant;
+  }
+
+  listGrants(idOrName?: string): Grant[] {
+    return this.store.listGrants(idOrName ? this.requireAgent(idOrName).id : undefined);
+  }
+
+  /** Revokes a grant. It takes effect on the principal's next request (spec 6.5). */
+  revokeGrant(id: string): Grant {
+    const grant = this.store.getGrant(id);
+    if (!grant) throw new OwnerError(`No grant "${id}".`);
+    this.store.deleteGrant(id);
+    this.node.audit(OWNER, 'owner.grant.revoke', [], 'ok', { principal: grant.principal, grant: id });
+    return grant;
+  }
+
+  // ---- the queues (spec 9.6) --------------------------------------------------
+
+  queue(): { pending: MemoryRecord[]; quarantined: MemoryRecord[]; forgets: { request: ForgetRequest; memory?: Memory }[] } {
+    return {
+      pending: this.store.listByStatus('pending'),
+      quarantined: this.store.listByStatus('quarantined'),
+      forgets: this.store.listForgetRequests().map((request) => ({ request, memory: this.store.getMemory(request.memory_id)?.memory })),
+    };
+  }
+
+  private requireWaiting(id: string, status: 'pending' | 'quarantined'): MemoryRecord {
+    const rec = MEMORY_ID_RE.test(id) ? this.store.getMemory(id) : undefined;
+    if (!rec || rec.memory.status !== status) throw new OwnerError(`No ${status} item "${id}".`);
+    return rec;
+  }
+
+  /** Approves a pending proposal. The owner may file it under another category, such as the suggested one. */
+  approve(id: string, opts: { category?: string } = {}): Memory {
+    const rec = this.requireWaiting(id, 'pending');
+    if (opts.category !== undefined && opts.category !== rec.memory.category) this.refile(rec, opts.category);
+    this.node.acceptRecord(rec, true);
+    this.node.audit(OWNER, 'owner.approve', [id], 'accepted');
+    return rec.memory;
+  }
+
+  private refile(rec: MemoryRecord, category: string): void {
+    if (!isValidCategory(category)) throw new OwnerError(`"${category}" is not a valid category.`);
+    const m = rec.memory;
+    if (m.key !== undefined) {
+      const slot = registeredSlots.get(slotName(category, m.key));
+      if (slot && !slot.validate(m.value)) throw new OwnerError(`The value does not match the format of the slot ${slot.slot}.`);
+    }
+    m.category = category;
+    m.sensitivity = maxSensitivity(m.sensitivity, categoryFloor(category));
+    // The proposal no longer targets the memory it was compared with in its old category.
+    delete rec.internal.target;
+  }
+
+  /** Rejects a pending proposal. It is deleted, with no tombstone (spec 3.3). */
+  reject(id: string): void {
+    this.requireWaiting(id, 'pending');
+    this.store.deleteMemory(id);
+    this.node.audit(OWNER, 'owner.reject', [id], 'deleted');
+  }
+
+  /** Releases a quarantined item: it is accepted, with confirmed set (spec 9.6). */
+  release(id: string): Memory {
+    const rec = this.requireWaiting(id, 'quarantined');
+    this.node.acceptRecord(rec, true);
+    this.node.audit(OWNER, 'owner.release', [id], 'accepted');
+    return rec.memory;
+  }
+
+  discard(id: string): void {
+    this.requireWaiting(id, 'quarantined');
+    this.store.deleteMemory(id);
+    this.node.audit(OWNER, 'owner.discard', [id], 'deleted');
+  }
+
+  private requireForgetRequest(id: string): ForgetRequest {
+    const req = this.store.getForgetRequest(id);
+    if (!req) throw new OwnerError(`No forget request "${id}".`);
+    return req;
+  }
+
+  approveForget(requestId: string): string[] {
+    const req = this.requireForgetRequest(requestId);
+    const rec = this.store.getMemory(req.memory_id);
+    this.store.deleteForgetRequest(requestId);
+    if (!rec) return [];
+    const ids = this.node.forgetRecord(rec, OWNER, 'owner_confirmed', false);
+    this.node.audit(OWNER, 'owner.forget.approve', ids, 'forgotten', { requested_by: req.principal });
+    return ids;
+  }
+
+  rejectForget(requestId: string): void {
+    const req = this.requireForgetRequest(requestId);
+    this.store.deleteForgetRequest(requestId);
+    this.node.audit(OWNER, 'owner.forget.reject', [req.memory_id], 'kept', { requested_by: req.principal });
+  }
+
+  // ---- memories in the owner view (spec 3.6, 3.7) ----------------------------
+
+  listMemories(opts: { status?: Memory['status'][]; category?: string } = {}): Memory[] {
+    const statuses = opts.status ?? ['accepted'];
+    return this.store.listByStatus(...statuses).map((r) => r.memory).filter((m) => !opts.category || filterMatches(opts.category, m.category));
+  }
+
+  private resolve(idOrSlot: string): MemoryRecord | undefined {
+    if (MEMORY_ID_RE.test(idOrSlot)) return this.store.getMemory(idOrSlot);
+    const hash = idOrSlot.indexOf('#');
+    if (hash < 0) throw new OwnerError('Give a memory id (mem_…) or a slot (category#key).');
+    return this.store.getSlot(idOrSlot.slice(0, hash), idOrSlot.slice(hash + 1));
+  }
+
+  getMemory(idOrSlot: string): MemoryRecord {
+    const rec = this.resolve(idOrSlot);
+    if (!rec) throw new OwnerError(`No memory "${idOrSlot}".`);
+    return rec;
+  }
+
+  /** Every version in the memory's chain, oldest first. Superseded versions appear only here (spec 3.6). */
+  history(idOrSlot: string): Memory[] {
+    const rec = this.getMemory(idOrSlot);
+    return this.store.listLineage(rec.lineage)
+      .filter((s) => s.kind === 'memory')
+      .map((s) => (s as MemoryRecord).memory)
+      .sort((a, b) => a.version - b.version || Date.parse(a.created_at) - Date.parse(b.created_at));
+  }
+
+  tombstones(): Tombstone[] {
+    return this.store.listTombstones();
+  }
+
+  /**
+   * The owner writes a memory directly. Nothing waits for approval, since
+   * the owner is the one writing, but the risk rules still run: a risky
+   * statement is quarantined unless the owner passes `force`.
+   */
+  addMemory(input: ProposalInput, opts: { force?: boolean } = {}): ProposeResult {
+    let result = this.node.submit(input, { source: { kind: 'user', id: OWNER, name: 'User' }, trust: { kind: 'owner' } });
+    if (result.status === 'quarantined' && opts.force) {
+      this.release(result.id);
+      result = { ...result, status: 'accepted', reasons: ['owner_confirmed'], message: "Saved to the user's memory." };
+    }
+    this.node.audit(OWNER, 'owner.memory.add', [result.id], `${result.status}:${result.reasons.join(',')}`);
+    return result;
+  }
+
+  /** Marks an accepted memory as confirmed by the owner (spec 3.2). */
+  confirm(id: string): Memory {
+    const rec = this.getMemory(id);
+    if (rec.memory.status !== 'accepted') throw new OwnerError('Only an accepted memory can be confirmed.');
+    rec.memory.confirmed = true;
+    rec.memory.updated_at = this.nowIso();
+    this.store.putMemory(rec);
+    this.node.audit(OWNER, 'owner.memory.confirm', [rec.memory.id], 'ok');
+    return rec.memory;
+  }
+
+  /** Forgets a memory and its whole history. A waiting proposal is simply deleted. */
+  forget(idOrSlot: string): { forgotten: string[]; deleted: boolean } {
+    const rec = this.getMemory(idOrSlot);
+    if (rec.memory.status === 'pending' || rec.memory.status === 'quarantined') {
+      this.store.deleteMemory(rec.memory.id);
+      this.node.audit(OWNER, 'owner.memory.forget', [rec.memory.id], 'deleted');
+      return { forgotten: [], deleted: true };
+    }
+    const ids = this.node.forgetRecord(rec, OWNER, 'owner', false);
+    this.node.audit(OWNER, 'owner.memory.forget', ids, 'forgotten');
+    return { forgotten: ids, deleted: false };
+  }
+
+  // ---- export (spec 10.1) ------------------------------------------------------
+
+  /** Every accepted memory in the owner view, and optionally the superseded versions. Nothing else. */
+  exportData(opts: { history?: boolean } = {}): ExportFile {
+    const file: ExportFile = { format: 'pai-export', v: PROTOCOL_VERSION, exported_at: this.nowIso(), memories: this.store.listByStatus('accepted').map((r) => r.memory) };
+    if (opts.history) file.history = this.store.listByStatus('superseded').map((r) => r.memory);
+    this.node.audit(OWNER, 'owner.export', [], 'ok', { memories: file.memories.length, history: file.history?.length ?? 0 });
+    return file;
+  }
+
+  /** The readable Markdown copy, grouped by category. Not meant for import. */
+  exportMarkdown(file: ExportFile): string {
+    const lines = ['# PAI memory export', '', `Exported ${file.exported_at} · ${file.memories.length} memories · PAI Protocol ${file.v}`, '', `> ${EXPORT_WARNING}`, ''];
+    const byCategory = new Map<string, Memory[]>();
+    for (const m of file.memories) {
+      if (!byCategory.has(m.category)) byCategory.set(m.category, []);
+      byCategory.get(m.category)!.push(m);
+    }
+    for (const category of [...byCategory.keys()].sort()) {
+      lines.push(`## ${category}`, '');
+      for (const m of byCategory.get(category)!) {
+        const facts = [m.key !== undefined ? `key ${m.key}` : undefined, `source ${m.source.name}`, m.sensitivity, m.confirmed ? 'confirmed' : undefined, m.valid_until ? `valid until ${m.valid_until}` : undefined].filter(Boolean);
+        lines.push(`- ${m.content}`, `  - ${facts.join(' · ')}`);
+      }
+      lines.push('');
+    }
+    return lines.join('\n');
+  }
+
+  /**
+   * Seals an export under a passphrase (spec 10.1): Argon2id (crypto_pwhash)
+   * and libsodium's crypto_secretbox. See SPEC-QUESTIONS.md on which cipher
+   * the spec means by "crypto_secretbox (XChaCha20-Poly1305)".
+   */
+  sealExport(file: ExportFile, passphrase: string): SealedExportFile {
+    if (passphrase.length === 0) throw new OwnerError('The passphrase is empty.');
+    const salt = randomBytes(sodium.crypto_pwhash_SALTBYTES);
+    const nonce = randomBytes(sodium.crypto_secretbox_NONCEBYTES);
+    const key = passphraseKey(passphrase, salt, PWHASH_OPSLIMIT, PWHASH_MEMLIMIT);
+    const ct = sodium.crypto_secretbox_easy(utf8.encode(JSON.stringify(file)), nonce, key);
+    sodium.memzero(key);
+    return { format: 'pai-export-sealed', v: PROTOCOL_VERSION, kdf: { alg: 'argon2id13', salt: b64u(salt), opslimit: PWHASH_OPSLIMIT, memlimit: PWHASH_MEMLIMIT }, nonce: b64u(nonce), ct: b64u(ct) };
+  }
+
+  /** Reads a plaintext or sealed export and checks it against the export schema. */
+  openExport(text: string, passphrase?: string): ExportFile {
+    let parsed: any;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      throw new OwnerError('The file is not JSON.');
+    }
+    if (parsed?.format === 'pai-export-sealed') {
+      const problem = validateWith('export.schema.json#/$defs/sealedExport', parsed);
+      if (problem) throw new OwnerError(`Not a valid sealed PAI export: ${problem}`);
+      if (!passphrase) throw new OwnerError('This export is sealed. Give its passphrase.');
+      const sealed = parsed as SealedExportFile;
+      const key = passphraseKey(passphrase, fromB64u(sealed.kdf.salt), sealed.kdf.opslimit, sealed.kdf.memlimit);
+      try {
+        parsed = JSON.parse(utf8.decode(sodium.crypto_secretbox_open_easy(fromB64u(sealed.ct), fromB64u(sealed.nonce), key)));
+      } catch {
+        throw new OwnerError('The passphrase does not open this export.');
+      } finally {
+        sodium.memzero(key);
+      }
+    }
+    const problem = validateWith('export.schema.json#/$defs/export', parsed);
+    if (problem) throw new OwnerError(`Not a valid PAI export: ${problem}`);
+    return parsed as ExportFile;
+  }
+
+  // ---- import from a PAI export (spec 10.2) ------------------------------------
+
+  /**
+   * Each memory becomes a proposal from a new import source and goes through
+   * the validation pipeline. With `trusted`, an item that passes the risk
+   * rules and has no conflict is accepted and keeps its `confirmed`,
+   * `observed_at` and recorded sensitivity; without it, every item waits.
+   * Superseded versions in `history` are not imported (see SPEC-QUESTIONS.md).
+   */
+  importData(file: ExportFile, opts: { trusted?: boolean } = {}): { batch: string; results: ImportItemResult[] } {
+    const batch = newId('imp', this.node.now());
+    const idMap = new Map<string, string>();
+    const results: ImportItemResult[] = [];
+    // Memories that others derive from go first, so derived_from can be re-pointed at the new ids.
+    const ordered = [...file.memories].sort((a, b) => (a.derived_from?.length ? 1 : 0) - (b.derived_from?.length ? 1 : 0));
+    for (const m of ordered) {
+      const derived = (m.derived_from ?? []).map((id) => idMap.get(id)).filter((id): id is string => id !== undefined);
+      const input: ProposalInput = {
+        category: m.category,
+        content: m.content,
+        ...(m.key !== undefined && { key: m.key }),
+        ...(m.value !== undefined && { value: m.value }),
+        ...(m.lang !== undefined && { lang: m.lang }),
+        ...(m.valid_until !== undefined && { valid_until: m.valid_until }),
+        ...(m.confidence !== undefined && { confidence: m.confidence }),
+        observed_at: m.observed_at,
+        ...(derived.length > 0 && { derived_from: derived }),
+      };
+      const name = `Import: ${m.source.name}`;
+      try {
+        const result = this.node.submit(input, {
+          source: { kind: 'import', id: batch, name: [...name].slice(0, 64).join('') },
+          trust: { kind: 'import', trusted: opts.trusted === true, recorded: { confirmed: m.confirmed, sensitivity: m.sensitivity } },
+        });
+        if (result.status === 'accepted') idMap.set(m.id, result.id);
+        results.push({ original_id: m.id, category: m.category, result });
+      } catch (err) {
+        results.push({ original_id: m.id, category: m.category, error: err instanceof ToolError ? err.message : 'internal: the item could not be imported' });
+      }
+    }
+    const count = (s: string) => results.filter((r) => r.result?.status === s).length;
+    this.node.audit(OWNER, 'owner.import', results.flatMap((r) => (r.result ? [r.result.id] : [])), 'ok', {
+      batch, trusted: opts.trusted === true, items: results.length, accepted: count('accepted'), pending: count('pending'), quarantined: count('quarantined'), errors: results.filter((r) => r.error).length,
+    });
+    return { batch, results };
+  }
+
+  // ---- the manual bridge: export to an AI assistant (spec 10.4) -----------------
+
+  /**
+   * Plain text for pasting into another assistant: one opening line, then one
+   * statement per line, grouped by category. Content only. Restricted
+   * categories are included only when a filter names them.
+   */
+  bridgeExport(filters: string[]): { text: string; count: number } {
+    for (const f of filters) if (!isKnownFilter(f)) throw new OwnerError(`"${f}" is not a category filter.`);
+    const now = this.node.now();
+    const picked = this.store.listByStatus('accepted').map((r) => r.memory)
+      .filter((m) => !isExpired(m, now) && filters.some((f) => filterMatches(f, m.category)));
+    const byCategory = new Map<string, string[]>();
+    for (const m of picked) {
+      if (!byCategory.has(m.category)) byCategory.set(m.category, []);
+      byCategory.get(m.category)!.push(m.content);
+    }
+    const lines = [`Exported from the user's PAI memory on ${timestamp(now).slice(0, 10)}.`];
+    for (const category of [...byCategory.keys()].sort()) {
+      lines.push('', `${category}:`, ...byCategory.get(category)!);
+    }
+    this.node.audit(OWNER, 'owner.bridge.export', [], 'ok', { categories: filters, memories: picked.length });
+    return { text: lines.join('\n') + '\n', count: picked.length };
+  }
+
+  // ---- audit log and housekeeping ------------------------------------------------
+
+  auditLog(opts: { limit?: number; principal?: string } = {}): AuditEntry[] {
+    return this.store.listAudit(opts);
+  }
+
+  /**
+   * Housekeeping the spec asks for: waiting items untouched for 30 days are
+   * deleted (9.6); memories that expired more than `expiredAfterDays` ago are
+   * deleted, which counts as forgetting (3.2); the audit log keeps
+   * `auditDays` (at least 90, spec 6.7).
+   */
+  sweep(opts: { expiredAfterDays?: number; auditDays?: number } = {}): { proposals: number; forget_requests: number; expired: number; audit: number } {
+    const now = this.node.now();
+    const cutoff = now - LIMITS.queueRetentionMs;
+    const proposals = this.store.staleProposalIds(cutoff);
+    for (const id of proposals) this.store.deleteMemory(id);
+    const requests = this.store.staleForgetRequestIds(cutoff);
+    for (const id of requests) this.store.deleteForgetRequest(id);
+    const expiredCutoff = now - (opts.expiredAfterDays ?? 30) * DAY;
+    let expired = 0;
+    for (const rec of this.store.listByStatus('accepted')) {
+      if (rec.memory.valid_until !== undefined && Date.parse(rec.memory.valid_until) <= expiredCutoff) {
+        expired += this.node.forgetRecord(rec, 'node', 'expired').length;
+      }
+    }
+    const audit = this.store.pruneAudit(now - Math.max(90, opts.auditDays ?? 400) * DAY);
+    this.node.audit(OWNER, 'owner.sweep', [], 'ok', { proposals: proposals.length, forget_requests: requests.length, expired, audit });
+    return { proposals: proposals.length, forget_requests: requests.length, expired, audit };
+  }
+}
+
+export { isRestrictedCategory, topSegment };

@@ -1,0 +1,468 @@
+#!/usr/bin/env node
+// pai-node: the home node's own interface for the owner, and the MCP server entry point.
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { createInterface } from 'node:readline/promises';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+import { initNode, type OpenNode, openNode } from './app.ts';
+import { defaultKeyStore, type KeyStoreKind, NodeLockedError, NotInitializedError, readConfig, resolveHome } from './keystore.ts';
+import type { Action, Grant, Memory } from './model.ts';
+import type { ProposalInput } from './node.ts';
+import { BRIDGE_WARNING, EXPORT_WARNING, GRANT_NOTICE, type GrantInput, OwnerError, PRESETS } from './owner.ts';
+import { protocolSource } from './protocol.ts';
+import { NODE_VERSION, serve } from './server.ts';
+import { type AutoAccept, isRestrictedCategory, parseFilter, type Sensitivity } from './taxonomy.ts';
+
+const HELP = `pai-node ${NODE_VERSION} — a PAI home node (PAI Protocol 0.1, local MCP)
+
+Usage: pai-node [--home DIR] <command>
+
+Setup
+  init [--key-store keychain|file|passphrase]   Create the node (default home: ~/.pai-node, or $PAI_NODE_HOME)
+  status                                        Show the node, its agents and its queues
+  serve                                         Run the MCP server over stdio (reads PAI_CLIENT_KEY)
+
+Agents and grants
+  agent add --name NAME [--preset general|work] [--grant SPEC]... [--yes]
+  agent list
+  agent rename <agent> <name>
+  agent always-ask <agent> on|off               Make every proposal from this agent wait for you
+  agent rotate-key <agent>                      Issue a new client key; the old one stops working
+  agent revoke-key <agent>                      Stop the agent's key from working
+  agent remove <agent>                          Remove the agent, its key and its grants
+  grant add <agent> --category FILTER --actions read,propose,forget
+            [--max-sensitivity LEVEL] [--auto-accept none|LEVEL] [--expires RFC3339] [--yes]
+  grant list [<agent>]
+  grant revoke <grant-id>
+  SPEC is category:actions[:max-sensitivity[:auto-accept]], for example "work.*:read,propose".
+
+Queues
+  queue list                                    Proposals waiting for you, the quarantine, and forget requests
+  queue approve <mem-id> [--category CATEGORY]  Accept a pending proposal (optionally under another category)
+  queue reject <mem-id>                         Delete a pending proposal
+  queue release <mem-id>                        Accept a quarantined item
+  queue discard <mem-id>                        Delete a quarantined item
+  queue forget-approve <request-id>             Forget the memory an agent asked to forget
+  queue forget-reject <request-id>              Keep it
+
+Memories
+  memory list [--category FILTER] [--status accepted,pending,quarantined,superseded]
+  memory show <mem-id|category#key>
+  memory history <mem-id|category#key>
+  memory add --category C --content TEXT [--key K] [--value JSON] [--lang TAG] [--valid-until T] [--force]
+  memory confirm <mem-id>
+  memory forget <mem-id|category#key> [--yes]
+
+Export and import
+  export --out DIR [--history] [--passphrase-env VAR] [--yes]
+  import <file> [--trusted] [--passphrase-env VAR]
+  bridge export [--categories FILTER,...] [--out FILE] [--yes]
+
+Housekeeping
+  audit [--limit N] [--agent <agent>]
+  sweep                                         Delete expired waiting items and long-expired memories
+`;
+
+class UsageError extends Error {}
+
+const { values: flags, positionals } = parseArgs({
+  allowPositionals: true,
+  options: {
+    home: { type: 'string' },
+    help: { type: 'boolean', short: 'h' },
+    version: { type: 'boolean' },
+    yes: { type: 'boolean', short: 'y' },
+    json: { type: 'boolean' },
+    'key-store': { type: 'string' },
+    name: { type: 'string' },
+    preset: { type: 'string' },
+    grant: { type: 'string', multiple: true },
+    category: { type: 'string' },
+    categories: { type: 'string' },
+    actions: { type: 'string' },
+    'max-sensitivity': { type: 'string' },
+    'auto-accept': { type: 'string' },
+    expires: { type: 'string' },
+    status: { type: 'string' },
+    content: { type: 'string' },
+    key: { type: 'string' },
+    value: { type: 'string' },
+    lang: { type: 'string' },
+    'valid-until': { type: 'string' },
+    force: { type: 'boolean' },
+    out: { type: 'string' },
+    history: { type: 'boolean' },
+    'passphrase-env': { type: 'string' },
+    trusted: { type: 'boolean' },
+    limit: { type: 'string' },
+    agent: { type: 'string' },
+  },
+});
+
+const home = resolveHome(flags.home);
+const out = (text = ''): void => { process.stdout.write(text + '\n'); };
+const err = (text: string): void => { process.stderr.write(text + '\n'); };
+
+async function confirm(question: string): Promise<void> {
+  if (flags.yes) return;
+  if (!process.stdin.isTTY) throw new UsageError(`${question}\nThis needs your confirmation. Run it in a terminal, or pass --yes.`);
+  const rl = createInterface({ input: process.stdin, output: process.stderr });
+  const answer = (await rl.question(`${question} [y/N] `)).trim().toLowerCase();
+  rl.close();
+  if (answer !== 'y' && answer !== 'yes') throw new UsageError('Cancelled.');
+}
+
+function need(value: string | undefined, what: string): string {
+  if (value === undefined || value === '') throw new UsageError(`Missing ${what}. See "pai-node --help".`);
+  return value;
+}
+
+function parseGrantSpec(spec: string): GrantInput {
+  const [category, actions, max, auto] = spec.split(':');
+  if (!category || !actions) throw new UsageError(`Bad grant "${spec}". Use category:actions[:max-sensitivity[:auto-accept]].`);
+  return {
+    category,
+    actions: actions.split(',') as Action[],
+    ...(max && { max_sensitivity: max as Sensitivity }),
+    ...(auto && { auto_accept_up_to: auto as AutoAccept }),
+  };
+}
+
+function describeGrant(g: GrantInput | Grant): string {
+  const id = 'id' in g ? `${g.id}  ` : '';
+  const expires = g.expires_at ? `, until ${g.expires_at}` : '';
+  return `${id}${g.category}  ${g.actions.join(',')}  (reads up to ${g.max_sensitivity ?? 'medium'}, auto-accepts up to ${g.auto_accept_up_to ?? 'medium'}${expires})`;
+}
+
+function grantWarnings(g: GrantInput): string[] {
+  const warnings: string[] = [];
+  const f = parseFilter(g.category);
+  if (f.kind !== 'all' && isRestrictedCategory(f.path)) {
+    warnings.push(`"${g.category}" is a restricted category (health, finance, identity).`);
+    if (g.actions.includes('read') && (g.max_sensitivity ?? 'medium') !== 'restricted') warnings.push('Its memories can only be read with --max-sensitivity restricted.');
+  }
+  return warnings;
+}
+
+function describeMemory(m: Memory, extra: string[] = []): string {
+  const slot = m.key !== undefined ? `#${m.key}` : '';
+  const facts = [m.status, m.sensitivity, `v${m.version}`, m.confirmed ? 'confirmed' : undefined, `from ${m.source.name}`, m.valid_until ? `valid until ${m.valid_until}` : undefined, ...extra].filter(Boolean);
+  return `${m.id}  ${m.category}${slot}\n    ${m.content}\n    ${facts.join(' · ')}`;
+}
+
+function serverCommand(): { command: string; args: string[] } {
+  const self = fileURLToPath(import.meta.url);
+  return { command: process.execPath, args: [self, 'serve'] };
+}
+
+function printKey(n: OpenNode, name: string, clientKey: string): void {
+  const { command, args } = serverCommand();
+  out('Client key (shown once; the node keeps only a hash of it):');
+  out(`  ${clientKey}`);
+  out();
+  out('MCP launch configuration for this agent:');
+  out(JSON.stringify({ mcpServers: { pai: { command, args, env: { PAI_CLIENT_KEY: clientKey, PAI_NODE_HOME: n.home } } } }, null, 2));
+  out();
+  out(`Keep the key out of shared files. To replace it: pai-node agent rotate-key "${name}"`);
+}
+
+async function main(): Promise<void> {
+  const [cmd, sub, ...rest] = positionals;
+  if (flags.version) return out(NODE_VERSION);
+  if (flags.help || !cmd || cmd === 'help') return out(HELP);
+
+  if (cmd === 'init') {
+    const kind = (flags['key-store'] ?? defaultKeyStore()) as KeyStoreKind;
+    if (!['keychain', 'file', 'passphrase'].includes(kind)) throw new UsageError('--key-store must be keychain, file or passphrase.');
+    const n = initNode(home, kind);
+    n.node.audit('user', 'owner.init', [], 'ok', { key_store: kind });
+    n.store.close();
+    out(`Created a PAI node in ${home}`);
+    out(`Database key: ${kind === 'keychain' ? 'macOS keychain' : kind === 'file' ? join(home, 'node.key') + ' (readable only by you)' : 'wrapped under your passphrase'}`);
+    out('Memory is encrypted at rest. If the key is lost, the memory is lost: this version has no recovery key or backups yet.');
+    out('Next: pai-node agent add --name "My assistant" --preset general');
+    return;
+  }
+
+  if (cmd === 'serve') {
+    if (!readConfig(home)) throw new NotInitializedError(home);
+    let opened: OpenNode | undefined;
+    serve({
+      // Opened lazily and retried while locked, so the owner can unlock a running node.
+      getNode: () => (opened ??= openNode(home)).node,
+      clientKey: process.env.PAI_CLIENT_KEY,
+      log: (line) => err(`pai-node: ${line}`),
+    });
+    err(`pai-node ${NODE_VERSION}: serving MCP over stdio (home ${home})`);
+    return;
+  }
+
+  const n = openNode(home);
+  const { owner } = n;
+  try {
+    switch (`${cmd} ${sub ?? ''}`.trim()) {
+      case 'status': {
+        const config = readConfig(home)!;
+        const q = owner.queue();
+        out(`PAI node ${NODE_VERSION} · PAI Protocol ${protocolSource.spec_version} (protocol commit ${protocolSource.commit.slice(0, 7)})`);
+        out(`Home: ${home} · key store: ${config.key_store}`);
+        out(`Memories: ${owner.listMemories().length} accepted · ${q.pending.length} pending · ${q.quarantined.length} quarantined · ${q.forgets.length} forget requests · ${owner.tombstones().length} tombstones`);
+        const agents = owner.listAgents();
+        out(`Agents: ${agents.length}`);
+        for (const a of agents) out(`  ${a.id}  ${a.name}${a.has_key ? '' : '  (key revoked)'}${a.always_ask ? '  (always ask)' : ''} · ${owner.listGrants(a.id).length} grants`);
+        break;
+      }
+
+      case 'agent add': {
+        const name = need(flags.name, '--name');
+        const grants: GrantInput[] = [];
+        if (flags.preset) {
+          const preset = PRESETS[flags.preset];
+          if (!preset) throw new UsageError(`Unknown preset "${flags.preset}". Presets: ${Object.keys(PRESETS).join(', ')}.`);
+          grants.push(...preset);
+        }
+        for (const spec of flags.grant ?? []) grants.push(parseGrantSpec(spec));
+        err(`Add agent "${name}" with these grants:`);
+        for (const g of grants) err(`  ${describeGrant(g)}`);
+        if (grants.length === 0) err('  (none: it will only be able to list categories)');
+        for (const g of grants) for (const w of grantWarnings(g)) err(`  ! ${w}`);
+        err(GRANT_NOTICE);
+        await confirm('Add this agent?');
+        const added = owner.addAgent(name, grants);
+        out(`Added ${added.principal.id}  ${added.principal.name}`);
+        out();
+        printKey(n, added.principal.name, added.clientKey);
+        break;
+      }
+      case 'agent list':
+        for (const a of owner.listAgents()) {
+          out(`${a.id}  ${a.name}${a.has_key ? '' : '  (key revoked)'}${a.always_ask ? '  (always ask)' : ''}  · added ${a.created_at}`);
+          for (const g of owner.listGrants(a.id)) out(`    ${describeGrant(g)}`);
+        }
+        break;
+      case 'agent rename': {
+        const a = owner.renameAgent(need(rest[0], 'the agent'), need(rest[1], 'the new name'));
+        out(`Renamed ${a.id} to ${a.name}`);
+        break;
+      }
+      case 'agent always-ask': {
+        const on = need(rest[1], 'on or off');
+        if (on !== 'on' && on !== 'off') throw new UsageError('Say "on" or "off".');
+        const a = owner.setAlwaysAsk(need(rest[0], 'the agent'), on === 'on');
+        out(`${a.name}: always ask is ${on}`);
+        break;
+      }
+      case 'agent rotate-key': {
+        const r = owner.rotateKey(need(rest[0], 'the agent'));
+        out(`New client key for ${r.principal.name}. The old key no longer works.`);
+        out();
+        printKey(n, r.principal.name, r.clientKey);
+        break;
+      }
+      case 'agent revoke-key': {
+        const a = owner.revokeKey(need(rest[0], 'the agent'));
+        out(`Revoked the client key of ${a.name}. It takes effect on its next request.`);
+        break;
+      }
+      case 'agent remove': {
+        const target = owner.getAgent(need(rest[0], 'the agent'));
+        await confirm(`Remove agent "${target.name}" with its key and grants?`);
+        owner.removeAgent(target.id);
+        out(`Removed ${target.name}. Memories it proposed are kept.`);
+        break;
+      }
+
+      case 'grant add': {
+        const agent = owner.getAgent(need(rest[0], 'the agent'));
+        const input: GrantInput = {
+          category: need(flags.category, '--category'),
+          actions: need(flags.actions, '--actions').split(',') as Action[],
+          ...(flags['max-sensitivity'] && { max_sensitivity: flags['max-sensitivity'] as Sensitivity }),
+          ...(flags['auto-accept'] && { auto_accept_up_to: flags['auto-accept'] as AutoAccept }),
+          ...(flags.expires && { expires_at: flags.expires }),
+        };
+        err(`Grant to ${agent.name}:`);
+        err(`  ${describeGrant(input)}`);
+        for (const w of grantWarnings(input)) err(`  ! ${w}`);
+        err(GRANT_NOTICE);
+        await confirm('Create this grant?');
+        out(`Granted: ${describeGrant(owner.addGrant(agent.id, input))}`);
+        break;
+      }
+      case 'grant list':
+        for (const g of owner.listGrants(rest[0])) out(`${g.principal}  ${describeGrant(g)}`);
+        break;
+      case 'grant revoke': {
+        const g = owner.revokeGrant(need(rest[0], 'the grant id'));
+        out(`Revoked ${g.id} (${g.category}). It takes effect on the agent's next request.`);
+        break;
+      }
+
+      case 'queue list': {
+        const q = owner.queue();
+        out(`Waiting for you: ${q.pending.length}`);
+        for (const r of q.pending) out(describeMemory(r.memory, [`reasons: ${(r.internal.reasons ?? []).join(', ')}`, r.internal.suggested_category ? `suggested category: ${r.internal.suggested_category}` : undefined].filter(Boolean) as string[]));
+        out(`\nQuarantined: ${q.quarantined.length}`);
+        for (const r of q.quarantined) out(describeMemory(r.memory, [`reasons: ${(r.internal.reasons ?? []).join(', ')}`]));
+        out(`\nForget requests: ${q.forgets.length}`);
+        for (const f of q.forgets) {
+          const who = owner.listAgents().find((a) => a.id === f.request.principal)?.name ?? f.request.principal;
+          out(`${f.request.id}  ${who} asks to forget ${f.request.memory_id} (${f.request.reasons.join(', ')})`);
+          if (f.memory) out(`    "${f.memory.content}"  · from ${f.memory.source.name}`);
+          if (f.request.reason) out(`    In the agent's words: ${f.request.reason}`);
+        }
+        break;
+      }
+      case 'queue approve':
+        out(`Accepted:\n${describeMemory(owner.approve(need(rest[0], 'the memory id'), { category: flags.category }))}`);
+        break;
+      case 'queue reject':
+        owner.reject(need(rest[0], 'the memory id'));
+        out('Rejected and deleted.');
+        break;
+      case 'queue release':
+        out(`Released:\n${describeMemory(owner.release(need(rest[0], 'the memory id')))}`);
+        break;
+      case 'queue discard':
+        owner.discard(need(rest[0], 'the memory id'));
+        out('Discarded.');
+        break;
+      case 'queue forget-approve': {
+        const ids = owner.approveForget(need(rest[0], 'the request id'));
+        out(`Forgotten: ${ids.length} version(s).`);
+        break;
+      }
+      case 'queue forget-reject':
+        owner.rejectForget(need(rest[0], 'the request id'));
+        out('Kept.');
+        break;
+
+      case 'memory list': {
+        const status = flags.status ? (flags.status.split(',') as Memory['status'][]) : undefined;
+        const list = owner.listMemories({ status, category: flags.category });
+        if (flags.json) out(JSON.stringify(list, null, 2));
+        else for (const m of list) out(describeMemory(m));
+        break;
+      }
+      case 'memory show':
+        out(JSON.stringify(owner.getMemory(need(rest[0], 'a memory id or slot')).memory, null, 2));
+        break;
+      case 'memory history':
+        for (const m of owner.history(need(rest[0], 'a memory id or slot'))) out(describeMemory(m));
+        break;
+      case 'memory add': {
+        let value: Record<string, unknown> | undefined;
+        if (flags.value) {
+          try { value = JSON.parse(flags.value); } catch { throw new UsageError('--value must be a JSON object.'); }
+        }
+        const input: ProposalInput = {
+          category: need(flags.category, '--category'),
+          content: need(flags.content, '--content'),
+          ...(flags.key && { key: flags.key }),
+          ...(value && { value }),
+          ...(flags.lang && { lang: flags.lang }),
+          ...(flags['valid-until'] && { valid_until: flags['valid-until'] }),
+        };
+        const r = owner.addMemory(input, { force: flags.force });
+        out(`${r.status} (${r.reasons.join(', ')})  ${r.id}`);
+        if (r.status === 'quarantined') out('It looks risky, so it was quarantined. Release it with "pai-node queue release", or add it again with --force.');
+        break;
+      }
+      case 'memory confirm':
+        out(describeMemory(owner.confirm(need(rest[0], 'the memory id'))));
+        break;
+      case 'memory forget': {
+        const rec = owner.getMemory(need(rest[0], 'a memory id or slot'));
+        await confirm(`Forget "${rec.memory.content}" and its whole history? This cannot be undone.`);
+        const r = owner.forget(rec.memory.id);
+        out(r.deleted ? 'Deleted the waiting proposal.' : `Forgotten: ${r.forgotten.length} version(s). Tombstones kept.`);
+        break;
+      }
+
+      case 'export': {
+        const dir = resolve(need(flags.out, '--out'));
+        const envName = flags['passphrase-env'];
+        const passphrase = envName ? process.env[envName] : undefined;
+        if (envName && !passphrase) throw new UsageError(`The environment variable ${envName} is empty.`);
+        if (!passphrase) {
+          err(EXPORT_WARNING);
+          await confirm(`Write an unencrypted export to ${dir}?`);
+        }
+        const file = owner.exportData({ history: flags.history });
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        const stamp = file.exported_at.replace(/[:.]/g, '-');
+        if (passphrase) {
+          const path = join(dir, `pai-export-${stamp}.sealed.json`);
+          writeFileSync(path, JSON.stringify(owner.sealExport(file, passphrase)) + '\n', { mode: 0o600 });
+          out(`Wrote ${path} (sealed with your passphrase; ${file.memories.length} memories)`);
+        } else {
+          const path = join(dir, `pai-export-${stamp}.json`);
+          const md = join(dir, `pai-export-${stamp}.md`);
+          writeFileSync(path, JSON.stringify(file, null, 2) + '\n', { mode: 0o600 });
+          writeFileSync(md, owner.exportMarkdown(file), { mode: 0o600 });
+          out(`Wrote ${path} (${file.memories.length} memories${file.history ? `, ${file.history.length} superseded versions` : ''})`);
+          out(`Wrote ${md} (readable copy, not for import)`);
+        }
+        break;
+      }
+      case 'import': {
+        // "import <file>": the file is the first positional after the command.
+        throw new UsageError('Usage: pai-node import <file> [--trusted]');
+      }
+      case 'bridge export': {
+        const filters = (flags.categories ?? '*').split(',').map((s) => s.trim()).filter(Boolean);
+        err(BRIDGE_WARNING);
+        await confirm(`Export the categories ${filters.join(', ')} as plain text?`);
+        const r = owner.bridgeExport(filters);
+        if (flags.out) {
+          writeFileSync(resolve(flags.out), r.text, { mode: 0o600 });
+          out(`Wrote ${resolve(flags.out)} (${r.count} memories)`);
+        } else {
+          out(r.text);
+        }
+        break;
+      }
+
+      case 'audit': {
+        const principal = flags.agent ? owner.getAgent(flags.agent).id : undefined;
+        const entries = owner.auditLog({ limit: flags.limit ? Number(flags.limit) : 50, principal });
+        if (flags.json) out(JSON.stringify(entries, null, 2));
+        else for (const e of entries.reverse()) out(`${e.at}  ${e.principal.padEnd(30)}  ${e.action.padEnd(22)}  ${e.outcome}${e.memory_ids.length ? '  ' + e.memory_ids.join(',') : ''}${e.detail ? '  ' + JSON.stringify(e.detail) : ''}`);
+        break;
+      }
+      case 'sweep': {
+        const r = owner.sweep();
+        out(`Deleted ${r.proposals} waiting proposals and ${r.forget_requests} forget requests older than 30 days; forgot ${r.expired} long-expired memories; pruned ${r.audit} audit entries.`);
+        break;
+      }
+
+      default: {
+        if (cmd === 'import') {
+          const path = resolve(need(sub, 'the export file'));
+          if (!existsSync(path)) throw new UsageError(`No such file: ${path}`);
+          const envName = flags['passphrase-env'];
+          const file = owner.openExport(readFileSync(path, 'utf8'), envName ? process.env[envName] : undefined);
+          const r = owner.importData(file, { trusted: flags.trusted });
+          const count = (s: string) => r.results.filter((x) => x.result?.status === s).length;
+          out(`Import ${r.batch}: ${r.results.length} memories — ${count('accepted')} accepted, ${count('pending')} waiting for you, ${count('quarantined')} quarantined, ${r.results.filter((x) => x.error).length} failed.`);
+          for (const x of r.results.filter((x) => x.error)) out(`  failed ${x.original_id} (${x.category}): ${x.error}`);
+          if (!flags.trusted) out('The import was not marked --trusted, so every item waits in the queue: pai-node queue list');
+          break;
+        }
+        throw new UsageError(`Unknown command "${[cmd, sub].filter(Boolean).join(' ')}". See "pai-node --help".`);
+      }
+    }
+  } finally {
+    n.store.close();
+  }
+}
+
+main().catch((e: unknown) => {
+  if (e instanceof UsageError || e instanceof OwnerError || e instanceof NotInitializedError || e instanceof NodeLockedError) {
+    err(e.message);
+  } else {
+    err(e instanceof Error ? (e.stack ?? e.message) : String(e));
+  }
+  process.exitCode = 1;
+});
