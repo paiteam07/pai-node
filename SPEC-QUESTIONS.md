@@ -251,3 +251,27 @@ Already open in OPEN-QUESTIONS ("Content classifier"). Two things the corpus cou
 - **Spec:** "the node's settings".
 - **This node:** leaves out what describes the machine rather than the user's node: the backup folder and the times of the last backup and housekeeping run.
 
+## G. Confirming in the conversation (§5.2.5)
+
+### G1. Quoting content in the question against "content only in data fields"
+- **Spec:** §5.2.5 "The message MUST say what will happen, quote the memory's content, and name its source". §9.7 "It MUST NOT place memory content anywhere except the data fields: not in tool descriptions, not in prompts, not in error messages."
+- **This node:** follows §5.2.5. What it quotes is never new to the caller: for a proposal, the caller's own content; for a forget, a memory the caller must already be able to read. When a proposal would replace another source's memory, the question says so without quoting that memory.
+- **Suggested fix:** list the elicitation message as an exception in §9.7.
+
+### G2. The source named in a proposal's question
+- **Spec:** the question names the source "using the generic device name"; the example is a forget.
+- **This node:** for a proposal the source is the caller, so the question names the agent by the display name the owner gave it (never the client's self-reported name).
+
+### G3. Which waiting items may be confirmed in the conversation
+- **Spec:** "a proposal that ends up pending, or forgetting a memory from another source".
+- **Open:** whether that includes `restricted_category`, `sensitive_content` and the forget `bulk_limit`.
+- **This node:** every pending proposal is asked about, and a yes stores it in the category it was filed under (the suggested category is only offered in the node's own interface). A forget stopped by the bulk limit is **not** asked about: it only goes to the queue, since the limit exists to slow down an agent that is forgetting a lot.
+
+### G4. An answer that arrives after the owner decided elsewhere, and replays
+- **Spec:** silent.
+- **This node:** the item is queued before the question is asked, so the owner may approve or reject it in the node's own interface first. The later answer then follows that decision: an already approved proposal answers `accepted` with `owner_confirmed`; a rejected one answers `rejected`. For the same reason a replayed request state within its 10 minutes changes nothing. If the caller's grant was revoked in between, the answer is refused with `permission_denied` and the item stays queued.
+
+### G5. `accept` without `confirm`
+- **Spec:** the table covers `accept` with `confirm: true` and with `confirm: false`.
+- **This node:** an `accept` whose content has no boolean `confirm` counts as declined.
+
