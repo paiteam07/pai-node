@@ -105,6 +105,49 @@ describe('pai-node command line', () => {
     assert.match(run('sweep'), /Deleted 0 waiting proposals/);
   });
 
+  it('shows the recovery key once, writes backups and restores them', () => {
+    const dir = temp();
+    const { run, fails } = runner(join(dir, 'home'));
+    const created = run('init', '--key-store', 'file', '--backup-dir', join(dir, 'backups'));
+    const recoveryKey = /(?:[0-9A-HJKMNP-TV-Z]{4}-){7}[0-9A-HJKMNP-TV-Z]{4}/.exec(created)![0];
+    assert.match(created, /shown only this once/);
+    assert.match(created, /Write it down/);
+    run('agent', 'add', '--name', 'Assistant', '--preset', 'general', '--yes');
+    run('memory', 'add', '--category', 'profile.name', '--key', 'preferred', '--content', 'The user likes to be called Sam.', '--value', '{"name":"Sam"}');
+    const status = run('status');
+    assert.match(status, /Identity: usr_[0-9A-HJKMNP-TV-Z]{16}/);
+    assert.match(status, /last written never/);
+    assert.ok(!status.includes(recoveryKey) && !run('audit').includes(recoveryKey), 'the recovery key is never shown again');
+    assert.match(fails('recovery', 'setup'), /already has an identity/);
+
+    // Checking the recovery key, from an environment variable (it is never taken from an argument).
+    const withKey = (key: string) => runner(join(dir, 'home'), { RK: key });
+    assert.match(fails('recovery', 'verify'), /--recovery-key-env/);
+    assert.match(withKey(recoveryKey).run('recovery', 'verify', '--recovery-key-env', 'RK'), /That is this node's recovery key/);
+    assert.match(withKey(recoveryKey.replace(/.$/, recoveryKey.endsWith('A') ? 'B' : 'A')).fails('recovery', 'verify', '--recovery-key-env', 'RK'), /NOT this node's recovery key/);
+
+    // Backups.
+    const written = run('backup', 'now');
+    const file = /\S+\.paibak/.exec(written)![0];
+    assert.ok(!readFileSync(file).toString('latin1').includes('Sam'));
+    assert.match(run('backup', 'list'), /1 backup\(s\) of this identity/);
+    assert.match(run('status'), /last written 20\d\d-.* · 1 on disk/);
+
+    // Restore into a new home.
+    const second = runner(join(dir, 'restored'), { RK: recoveryKey });
+    assert.match(runner(join(dir, 'restored'), { RK: 'AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA' }).fails('restore', file, '--key-store', 'file', '--recovery-key-env', 'RK'), /does not belong to this backup/);
+    const restored = second.run('restore', file, '--key-store', 'file', '--recovery-key-env', 'RK');
+    assert.match(restored, /Restored the backup/);
+    assert.match(restored, /pai-node agent rotate-key "Assistant"/);
+    assert.match(second.run('memory', 'show', 'profile.name#preferred'), /The user likes to be called Sam\./);
+    assert.match(second.run('agent', 'list'), /Assistant  \(key revoked\)/);
+    assert.match(second.run('agent', 'rotate-key', 'Assistant'), /paik_/);
+    assert.match(second.run('status'), /Backups: no folder set/);
+    assert.match(second.fails('restore', file, '--key-store', 'file', '--recovery-key-env', 'RK'), /already exists/);
+    // Setting the folder writes the first backup at once.
+    assert.match(second.run('backup', 'set-folder', join(dir, 'backups-2')), /Wrote the first one/);
+  });
+
   it('prints help and rejects unknown commands', () => {
     const { run, fails } = runner(join(temp(), 'home'));
     assert.match(run('--help'), /pai-node .* — a PAI home node/);
