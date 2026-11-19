@@ -6,7 +6,7 @@ import { serveStdio, type StdioServerHandle } from '@modelcontextprotocol/server
 import { ToolError, type ToolErrorBody } from './errors.ts';
 import { NodeLockedError } from './keystore.ts';
 import { type PaiNode, UnknownToolError } from './node.ts';
-import { PROTOCOL_VERSION, TOOL_NAMES, toolDefinitions } from './protocol.ts';
+import { PROTOCOL_VERSION, TOOL_NAMES, toolDefinitions, type ToolName } from './protocol.ts';
 
 export const NODE_VERSION = '0.1.0';
 
@@ -77,11 +77,16 @@ export function createServer(deps: ServerDeps): Server {
     }
   };
 
-  // Announce PAI support in server/discover (spec 11.1). The SDK builds the rest of the result.
-  server.setRequestHandler('server/discover', () => ({
-    ...(server as unknown as { _ondiscover(): Record<string, unknown> })._ondiscover(),
-    _meta: { [PAI_META_KEY]: { version: PROTOCOL_VERSION, profiles: PAI_PROFILES } },
-  }) as never);
+  // Announce PAI support in server/discover (spec 11.1), and in `initialize` for 2025-era clients,
+  // which have no server/discover. The SDK has no public hook for adding `_meta` to these two
+  // results and re-installs its own discover handler when serving, so the instance's own builders
+  // are wrapped. The SDK version is pinned in package.json, and test/mcp.test.ts covers both.
+  const sdk = server as unknown as { _ondiscover(): Record<string, unknown>; _oninitialize(request: unknown): Promise<Record<string, unknown>> };
+  const paiMeta = { [PAI_META_KEY]: { version: PROTOCOL_VERSION, profiles: PAI_PROFILES } };
+  const discover = sdk._ondiscover.bind(server);
+  const initialize = sdk._oninitialize.bind(server);
+  sdk._ondiscover = () => ({ ...discover(), _meta: paiMeta });
+  sdk._oninitialize = async (request) => ({ ...(await initialize(request)), _meta: paiMeta });
 
   // tools/list returns only what this credential may use; it is recomputed on every request (spec 5.2.1).
   server.setRequestHandler('tools/list', () => {
@@ -94,7 +99,11 @@ export function createServer(deps: ServerDeps): Server {
     const { name, arguments: args } = request.params;
     // Unknown tool names are protocol errors (spec 5.2.6).
     if (!(TOOL_NAMES as readonly string[]).includes(name)) throw new ProtocolError(ProtocolErrorCode.InvalidParams, `Unknown tool: ${name}`);
-    return call(name, args ?? {}) as never;
+    // On the 2026-07-28 wire this is the identity. For a 2025-era client the SDK applies MCP's
+    // legacy projection, because the protocol's output schemas have no `type: "object"` root:
+    // structuredContent is wrapped as {"result": ...}, matching the wrapped schema it lists
+    // (see SPEC-QUESTIONS.md). The text block always carries the result as the spec gives it.
+    return server.projectCallToolResult(call(name, args ?? {}), toolDefinitions[name as ToolName].outputSchema) as never;
   });
 
   // Resources mirror the tools and go through the same grants, limits and audit log (spec 5.9).

@@ -20,13 +20,13 @@
     "dev": "node src/cli.ts"
   },
   "dependencies": {
-    "@modelcontextprotocol/server": "^2.4.0",
+    "@modelcontextprotocol/server": "2.4.0",
     "ajv": "^8.20.0",
     "ajv-formats": "^3.0.1",
     "libsodium-wrappers-sumo": "^0.8.4"
   },
   "devDependencies": {
-    "@modelcontextprotocol/client": "^2.4.0",
+    "@modelcontextprotocol/client": "2.4.0",
     "@types/node": "^24.19.2",
     "typescript": "5.9"
   }
