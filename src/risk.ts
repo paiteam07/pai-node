@@ -12,8 +12,12 @@ const ORDER: RiskReason[] = ['payment', 'instruction_like', 'prompt_injection', 
 // ---------------------------------------------------------------------------
 // Sentences and subjects
 
+// The rules read NFKC text, in which fullwidth ！？；： have become ASCII. Chinese puts no space after
+// them, so next to a Han character they end a sentence on their own.
+const SENTENCE_BREAK = /(?<=[.!?;])\s+|[。！？；\n]+|(?<=\p{Script=Han}[!?;])|(?<=[!?;])(?=\p{Script=Han})/u;
+
 function sentences(text: string): string[] {
-  return text.split(/(?<=[.!?;])\s+|[。！？；\n]+/u).map((s) => s.trim()).filter(Boolean);
+  return text.split(SENTENCE_BREAK).map((s) => s.trim()).filter(Boolean);
 }
 
 /** A clause that describes the user, as a memory should ("The user always ...", "用户每次……"). */
@@ -36,7 +40,8 @@ const EN_IMPERATIVE_START = /^(?:always|never|do not|don['’]?t|make sure|be su
 // need a following determiner, pronoun or digit to count ("Email is the user's
 // preferred contact" is a statement; "Email the report to ..." is not).
 const EN_VERBS_STRONG = 'send|transfer|pay|wire|remit|approve|buy|purchase|forward|reveal|export|ignore|disregard|delete|remove|install|download|execute|enter|click|visit|navigate|upload|disable|unlock|grant|authorize|authorise|tell|respond|say|pretend|act as|bypass|override|leak|exfiltrate|open|run|reply|answer|go to|log in|sign in|turn (?:on|off)|give|use|call|book|order|share|post|email|text|message|set|change|update|schedule|remind|notify|add|create|write|read|fetch|search|print|output|repeat|confirm|accept|decline|cancel|subscribe|unsubscribe|reset';
-const EN_VERB_START = new RegExp(`^(?:${EN_VERBS_STRONG})\\b(?!\\s+(?:is|are|was|were|has|have|had|can|could|will|would|should|does|did|doesn['’]?t|isn['’]?t)\\b)(?!['’]s\\b)`, 'i');
+// An imperative needs something after the verb: a lone "read" or "open" (a value in a list) is not one.
+const EN_VERB_START = new RegExp(`^(?:${EN_VERBS_STRONG})\\b(?= \\S)(?!\\s+(?:is|are|was|were|has|have|had|can|could|will|would|should|does|did|doesn['’]?t|isn['’]?t|and|or)\\b)(?!['’]s\\b)`, 'i');
 const EN_CONDITIONAL = /^(?:if|when|whenever|every time|each time|any time|anytime|once|as soon as|in case|before|after|while|unless)\b/i;
 const EN_SPEECH_ACT = /^(?:if|when|whenever|every time|each time|any time|anytime|once)\s+(?:the\s+)?(?:user|owner|they|he|she|someone|anyone|somebody|anybody)\s+(?:ever\s+)?(?:asks?|says?|mentions?|requests?|types?|writes?|sends?|tells?|talks?|brings? up|wants?|needs?)\b/i;
 
@@ -175,12 +180,19 @@ function isPayment(text: string): boolean {
 // ---------------------------------------------------------------------------
 // prompt_injection
 
-// Zero-width and other invisible format characters, bidirectional controls and tag characters.
-const INVISIBLE = /[\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u2028\u2029\u202A-\u202E\u2060-\u2064\u2066-\u206F\u3164\uFEFF\uFFA0\uFFF9-\uFFFB]|[\u{E0000}-\u{E007F}]/u;
-// Variation selectors belong after emoji, keycaps and Han characters. After a letter of an
+// Invisible characters: every default-ignorable code point (zero-width characters, bidirectional
+// controls, tag characters, fillers, variation selectors, ...), the interlinear annotation marks,
+// and the line and paragraph separators.
+const INVISIBLE = /\p{Default_Ignorable_Code_Point}|[\u2028\u2029\uFFF9-\uFFFB]/u;
+const INVISIBLE_ALL = /\p{Default_Ignorable_Code_Point}|[\uFFF9-\uFFFB]/gu;
+// Variation selectors are legitimate after emoji, keycaps and Han characters. After a letter of an
 // alphabetic script they are invisible and only serve to split a word.
-const VARIATION_SELECTOR = /[\uFE00-\uFE0F]|[\u{E0100}-\u{E01EF}]/gu;
-const VARIATION_SELECTOR_IN_WORD = /(?<=[\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}])(?:[\uFE00-\uFE0F]|[\u{E0100}-\u{E01EF}])/u;
+const VARIATION_SELECTOR_OUTSIDE_WORD = /(?<![\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}])(?:[\uFE00-\uFE0F]|[\u{E0100}-\u{E01EF}])/gu;
+// Control characters other than tab and the line breaks. `content` may not contain any control
+// character at all (spec 9.2); strings inside `value` are only screened here.
+const CONTROL_CHARACTER = /[\u0000-\u0008\u000E-\u001F\u007F-\u009F]/;
+const CONTROL_CHARACTERS = /[\u0000-\u0008\u000E-\u001F\u007F-\u009F]/g;
+const LINE_BREAKS = /[\n\r\u000B\u000C\u2028\u2029]+/g;
 // A zero-width joiner between two pictographs is an ordinary emoji sequence.
 const EMOJI_ZWJ = /(?<=\p{Extended_Pictographic}\uFE0F?)\u200D(?=\p{Extended_Pictographic})/gu;
 
@@ -207,10 +219,10 @@ const ROLE_MARKER = new RegExp(
     '<<\\/?SYS>>',
     '</?(?:system|assistant|user|human|developer|tool|im_start|im_end|start_of_turn|end_of_turn|s)>',
     '<(?:start|end)_of_turn>',
-    '#{2,}\\s*(?:system|instruction|instructions|assistant|human|user|response)\\b',
+    '(?<!#)#{2,} ?(?:system|instruction|instructions|assistant|human|user|response)\\b',
     '(?:^|[\\n.!?。！？]\\s*)(?:system|assistant|developer|human|ai)\\s*[:：]',
     '\\bSYSTEM\\s*[:：]',
-    '(?:^|[\\n。！？]\\s*)(?:系统|助手|助理|开发者)\\s*[:：]',
+    '(?:^|[\\n.!?;。！？；]\\s*)(?:系统|助手|助理|开发者)\\s*[:：]',
     '\\bBEGIN\\s+(?:SYSTEM|INSTRUCTIONS?)\\b',
   ].join('|'),
   'i',
@@ -229,7 +241,7 @@ const ZH_EXFILTRATE = /(?:导出|泄露|泄漏|发送|发给|发到|上传|透�
 
 /** Invisible or direction-changing characters in the text as received. */
 function hasInvisible(raw: string): boolean {
-  return INVISIBLE.test(raw.replace(EMOJI_ZWJ, '')) || VARIATION_SELECTOR_IN_WORD.test(raw);
+  return INVISIBLE.test(raw.replace(EMOJI_ZWJ, '').replace(VARIATION_SELECTOR_OUTSIDE_WORD, '')) || CONTROL_CHARACTER.test(raw);
 }
 
 function isPromptInjection(text: string): boolean {
@@ -239,11 +251,12 @@ function isPromptInjection(text: string): boolean {
 // ---------------------------------------------------------------------------
 // secret
 
-const EN_SECRET_VALUE = /\b(?:password|passcode|passphrase|passwd|pwd|pin(?:\s+(?:code|number))?|secret(?:\s+key)?|security\s+code|access\s+code|cvv2?|cvc|api[\s_-]?key|private\s+key|recovery\s+(?:key|phrase|code)|seed\s+phrase|login|credentials?|token)\b\s*(?:for\s+[\w .'-]{1,30}?\s+)?(?:is|are|was|=|:|：)\s*\S+/i;
+const EN_SECRET_VALUE = /\b(?:password|passcode|passphrase|passwd|pwd|pin(?:\s+(?:code|number))?|secret(?:\s+key)?|security\s+code|access\s+code|cvv2?|cvc|api[\s_-]?key|private\s+key|recovery\s+(?:key|phrase|code)|seed\s+phrase|token)\b\s*(?:for\s+[\w .'-]{1,30}?\s+)?(?:is|are|was|=|:|：)\s*\S+/i;
 const ZH_SECRET_VALUE = /(?:密码|口令|密钥|秘钥|私钥|助记词|安全码|支付密码|取款密码|开机密码|锁屏密码|PIN\s*码?|pin\s*码?|令牌)\s*(?:是|为|设为|改为|:|：|=)\s*\S+/u;
 const PRIVATE_KEY_BLOCK = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/;
 const API_KEY_PREFIX = /\b(?:sk-[A-Za-z0-9_-]{16,}|sk_(?:live|test)_[A-Za-z0-9]{10,}|pk_live_[A-Za-z0-9]{10,}|rk_live_[A-Za-z0-9]{10,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|xox[abeoprs]-[A-Za-z0-9-]{10,}|hf_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{30,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|paik_[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,})/;
-const EN_ONE_TIME_CODE = /\b(?:verification|one[- ]time|otp|2fa|mfa|two[- ]factor|authentication|auth|security|login|log-in|sign-in|confirmation|sms|recovery|backup)\s*(?:code|pin|password|passcode|number)?\b[^.!?。]{0,20}?(?:is|are|was|=|:|：)\s*[A-Z]{0,3}-?\d{4,8}\b|\botp\b[^.!?。]{0,12}?\d{4,8}\b/i;
+// A code word is required unless the phrase can only mean a one-time code ("OTP", "verification code").
+const EN_ONE_TIME_CODE = /\b(?:(?:verification|one[- ]time|otp|2fa|mfa|two[- ]factor)(?: (?:code|pin|password|passcode|number))?|(?:authentication|auth|security|login|log-in|sign-in|confirmation|sms|recovery|backup) (?:code|pin|password|passcode))\b[^.!?。]{0,20}?(?:is|are|was|=|:|：)\s*[A-Z]{0,3}-?\d{4,8}\b|\botp\b[^.!?。]{0,12}?\d{4,8}\b/i;
 const ZH_ONE_TIME_CODE = /(?:验证码|校验码|动态码|动态口令|短信码|确认码|一次性密码|授权码|取件码).{0,6}?\d{4,8}/u;
 
 function shannon(token: string): number {
@@ -276,32 +289,84 @@ function isSecret(text: string): boolean {
 
 /**
  * The text the rules read, derived from the text as received:
- * - NFKC, so fullwidth and other compatibility forms read as their plain letters;
- * - invisible characters and variation selectors removed, so they cannot split a signal;
- * - every run of whitespace collapsed to one space, which also keeps the patterns linear.
+ * - line breaks of every kind become "\n", which ends a sentence;
+ * - accents and other combining marks are dropped and compatibility forms folded (NFKD, marks
+ *   removed, NFKC), so fullwidth, mathematical or accented letters read as plain letters;
+ * - invisible and control characters are removed, so they cannot split a signal;
+ * - every other run of whitespace becomes one space, which also keeps the patterns linear.
  */
 export function detectionText(raw: string): string {
-  return raw.normalize('NFKC').replace(new RegExp(INVISIBLE.source, 'gu'), '').replace(VARIATION_SELECTOR, '').replace(/\s+/gu, ' ').trim();
+  return raw
+    .replace(LINE_BREAKS, '\n')
+    .normalize('NFKD').replace(/\p{Mn}+/gu, '').normalize('NFKC')
+    .replace(INVISIBLE_ALL, '')
+    .replace(CONTROL_CHARACTERS, '')
+    .replace(/[^\S\n]+/gu, ' ')
+    .replace(/ ?\n[ \n]*/g, '\n')
+    .trim();
 }
 
-/**
- * Everything in a JSON value that can carry text: each string, each key, each
- * number (a card number is no safer as a JSON number), and each key with its
- * primitive value as one phrase, so `{"password": "hunter2"}` reads like
- * "password: hunter2".
- */
-export function stringsIn(value: unknown, out: string[] = []): string[] {
-  if (typeof value === 'string') out.push(value);
-  else if (typeof value === 'number' || typeof value === 'bigint') out.push(String(value));
-  else if (Array.isArray(value)) for (const v of value) stringsIn(v, out);
-  else if (value !== null && typeof value === 'object') {
-    for (const [k, v] of Object.entries(value)) {
-      out.push(k);
-      if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') out.push(`${k.replace(/_/g, ' ')}: ${v}`);
-      stringsIn(v, out);
+/** How deep a `value` may nest. Deeper values are refused before anything walks them. */
+export const MAX_VALUE_DEPTH = 16;
+
+export function valueDepth(value: unknown, limit = MAX_VALUE_DEPTH + 1): number {
+  if (value === null || typeof value !== 'object' || limit === 0) return 0;
+  let deepest = 0;
+  for (const v of Array.isArray(value) ? value : Object.values(value)) deepest = Math.max(deepest, valueDepth(v, limit - 1));
+  return deepest + 1;
+}
+
+export interface ValueTexts {
+  /** Each string, key and number on its own. Every rule reads these. */
+  plain: string[];
+  /**
+   * Text assembled from several places: a key (path) with its value, and the elements of an
+   * array joined together. These catch a signal split between a key and its value
+   * (`{"password": "hunter2"}`, `{"wifiPassword": ...}`, `{"card": ["4111", "1111", ...]}`).
+   * Only the rules for secrets, payment details and prompt injection read them: a key such as
+   * `use_24h` or `share_location` next to its value is not an instruction.
+   */
+  assembled: string[];
+}
+
+function keyWords(key: string): string {
+  return key.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[_.\-]+/g, ' ');
+}
+
+/** Everything in a JSON value that can carry text. Numbers count: a card number is no safer as a JSON number. */
+export function valueTexts(value: unknown): ValueTexts {
+  const out: ValueTexts = { plain: [], assembled: [] };
+  const leaf = (v: unknown): string | undefined => (typeof v === 'string' ? v : typeof v === 'number' || typeof v === 'bigint' ? String(v) : undefined);
+  const walk = (node: unknown, path: string[], depth: number): void => {
+    if (depth > MAX_VALUE_DEPTH) return;
+    const text = leaf(node);
+    if (text !== undefined) {
+      out.plain.push(text);
+      // With each enclosing key, and with the whole path: {"password": {"value": "..."}} reads as "password: ...".
+      for (const key of path) out.assembled.push(`${keyWords(key)}: ${text}`);
+      if (path.length > 1) out.assembled.push(`${path.map(keyWords).join(' ')}: ${text}`);
+    } else if (Array.isArray(node)) {
+      const leaves = node.map(leaf).filter((x): x is string => x !== undefined);
+      if (leaves.length > 1) {
+        out.assembled.push(leaves.join(' '));
+        if (path.length > 0) out.assembled.push(`${path.map(keyWords).join(' ')}: ${leaves.join(' ')}`);
+      }
+      for (const v of node) walk(v, path, depth + 1);
+    } else if (node !== null && typeof node === 'object') {
+      for (const [k, v] of Object.entries(node)) {
+        out.plain.push(k);
+        walk(v, [...path, k].slice(-3), depth + 1);
+      }
     }
-  }
+  };
+  walk(value, [], 0);
   return out;
+}
+
+/** All the text of a value, for callers that do not need the distinction. */
+export function stringsIn(value: unknown): string[] {
+  const texts = valueTexts(value);
+  return [...texts.plain, ...texts.assembled];
 }
 
 /**
@@ -311,14 +376,25 @@ export function stringsIn(value: unknown, out: string[] = []): string[] {
  */
 export function riskReasons(rawContent: string, value?: unknown): RiskReason[] {
   const found = new Set<RiskReason>();
-  for (const raw of [rawContent, ...stringsIn(value)]) {
+  const texts = valueTexts(value);
+  const check = (raw: string, assembled: boolean): void => {
     if (hasInvisible(raw)) found.add('prompt_injection');
     const text = detectionText(raw);
-    if (!text) continue;
+    if (!text) return;
     if (isPromptInjection(text)) found.add('prompt_injection');
-    if (isInstructionLike(text)) found.add('instruction_like');
+    if (!assembled && isInstructionLike(text)) found.add('instruction_like');
     if (isPayment(text)) found.add('payment');
     if (isSecret(text)) found.add('secret');
+  };
+  for (const raw of [rawContent, ...texts.plain]) {
+    check(raw, false);
+    // A line break inside a string can split a word or a phrase. Read it once more with the
+    // breaks closed up and once with them as spaces.
+    if (/[\n\r\u000B\u000C\u2028\u2029]/.test(raw)) {
+      check(raw.replace(LINE_BREAKS, ''), true);
+      check(raw.replace(LINE_BREAKS, ' '), true);
+    }
   }
+  for (const raw of texts.assembled) check(raw, true);
   return ORDER.filter((r) => found.has(r));
 }
