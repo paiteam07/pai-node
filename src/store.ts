@@ -1,0 +1,346 @@
+// The embedded store: SQLite, with every record sealed at rest (spec 2.2).
+//
+// Only what the node needs to index stays in plaintext columns: opaque ids,
+// status, timestamps and a keyed blind index of the slot. Categories, keys,
+// content, values, grants, principal names and audit details are inside
+// XChaCha20-Poly1305 sealed blobs, each bound to its table and row id.
+import { chmodSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import { blake2b, type DerivedKeys, open, seal } from './crypto.ts';
+import type { AuditEntry, ForgetRequest, Grant, MemoryInternal, MemoryRecord, Principal, Status, Tombstone, Memory } from './model.ts';
+import { slotName, timestamp } from './model.ts';
+
+const SCHEMA_VERSION = 1;
+
+const DDL = `
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS principals (
+  id TEXT PRIMARY KEY,
+  key_hash BLOB UNIQUE,
+  sealed BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS grants (
+  id TEXT PRIMARY KEY,
+  principal TEXT NOT NULL,
+  sealed BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS grants_principal ON grants (principal);
+CREATE TABLE IF NOT EXISTS memories (
+  id TEXT PRIMARY KEY,
+  status TEXT NOT NULL,
+  lineage TEXT NOT NULL,
+  source_id TEXT,
+  slot_idx BLOB,
+  updated_at_ms INTEGER NOT NULL,
+  sealed BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS memories_status ON memories (status);
+CREATE INDEX IF NOT EXISTS memories_lineage ON memories (lineage);
+CREATE INDEX IF NOT EXISTS memories_slot ON memories (slot_idx) WHERE slot_idx IS NOT NULL;
+CREATE TABLE IF NOT EXISTS forget_requests (
+  id TEXT PRIMARY KEY,
+  memory_id TEXT NOT NULL,
+  principal TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL,
+  sealed BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS forget_events (principal TEXT NOT NULL, at_ms INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS forget_events_principal ON forget_events (principal, at_ms);
+CREATE TABLE IF NOT EXISTS rate (principal TEXT PRIMARY KEY, window_start_ms INTEGER NOT NULL, count INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS audit (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  at_ms INTEGER NOT NULL,
+  principal TEXT NOT NULL,
+  sealed BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS audit_at ON audit (at_ms);
+`;
+
+interface MemoryRow {
+  id: string;
+  status: Status;
+  lineage: string;
+  sealed: Uint8Array;
+}
+
+type SealedMemory = { memory: Memory; internal: MemoryInternal } | { tombstone: Tombstone };
+
+export type StoredMemory = ({ kind: 'memory' } & MemoryRecord) | { kind: 'tombstone'; tombstone: Tombstone; lineage: string };
+
+export class WrongKeyError extends Error {
+  constructor() {
+    super('The database key does not open this store');
+  }
+}
+
+export class Store {
+  readonly db: DatabaseSync;
+  private readonly keys: DerivedKeys;
+
+  constructor(path: string, keys: DerivedKeys) {
+    this.keys = keys;
+    this.db = new DatabaseSync(path);
+    // Readable only by the owner. SQLite gives the WAL and SHM files the same mode as the database.
+    if (path !== ':memory:') chmodSync(path, 0o600);
+    // Several agents may each run their own server process over the same file.
+    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;');
+    this.db.exec(DDL);
+    const check = this.db.prepare('SELECT value FROM meta WHERE key = ?').get('key_check') as { value: Uint8Array } | undefined;
+    if (!check) {
+      this.db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('key_check', seal(keys.record, 'meta:key_check', { schema: SCHEMA_VERSION }));
+    } else {
+      try {
+        open(keys.record, 'meta:key_check', check.value);
+      } catch {
+        this.db.close();
+        throw new WrongKeyError();
+      }
+    }
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  /** Runs fn inside one write transaction. */
+  tx<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const out = fn();
+      this.db.exec('COMMIT');
+      return out;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  // ---- settings -----------------------------------------------------------
+
+  getSetting<T>(key: string): T | undefined {
+    const row = this.db.prepare('SELECT value FROM meta WHERE key = ?').get(`setting:${key}`) as { value: Uint8Array } | undefined;
+    return row ? open<T>(this.keys.record, `meta:setting:${key}`, row.value) : undefined;
+  }
+
+  setSetting(key: string, value: unknown): void {
+    this.db.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value')
+      .run(`setting:${key}`, seal(this.keys.record, `meta:setting:${key}`, value));
+  }
+
+  // ---- principals ---------------------------------------------------------
+
+  private principalFromRow(row: { id: string; key_hash: Uint8Array | null; sealed: Uint8Array }): Principal {
+    const p = open<Omit<Principal, 'id' | 'has_key'>>(this.keys.record, `principals:${row.id}`, row.sealed);
+    return { ...p, id: row.id, has_key: row.key_hash !== null };
+  }
+
+  putPrincipal(p: Principal, keyHash?: Uint8Array | null): void {
+    const { id, has_key: _hasKey, ...rest } = p;
+    const sealed = seal(this.keys.record, `principals:${id}`, rest);
+    if (keyHash === undefined) {
+      this.db.prepare('UPDATE principals SET sealed = ? WHERE id = ?').run(sealed, id);
+    } else {
+      this.db.prepare('INSERT INTO principals (id, key_hash, sealed) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET key_hash = excluded.key_hash, sealed = excluded.sealed')
+        .run(id, keyHash, sealed);
+    }
+  }
+
+  getPrincipal(id: string): Principal | undefined {
+    const row = this.db.prepare('SELECT id, key_hash, sealed FROM principals WHERE id = ?').get(id) as any;
+    return row ? this.principalFromRow(row) : undefined;
+  }
+
+  /** Finds the principal for a client key hash. The lookup is by exact hash, so it leaks no timing about the key. */
+  getPrincipalByKeyHash(keyHash: Uint8Array): Principal | undefined {
+    const row = this.db.prepare('SELECT id, key_hash, sealed FROM principals WHERE key_hash = ?').get(keyHash) as any;
+    return row ? this.principalFromRow(row) : undefined;
+  }
+
+  listPrincipals(): Principal[] {
+    return (this.db.prepare('SELECT id, key_hash, sealed FROM principals ORDER BY id').all() as any[]).map((r) => this.principalFromRow(r));
+  }
+
+  deletePrincipal(id: string): void {
+    this.db.prepare('DELETE FROM grants WHERE principal = ?').run(id);
+    this.db.prepare('DELETE FROM principals WHERE id = ?').run(id);
+  }
+
+  // ---- grants -------------------------------------------------------------
+
+  putGrant(g: Grant): void {
+    this.db.prepare('INSERT INTO grants (id, principal, sealed) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET sealed = excluded.sealed')
+      .run(g.id, g.principal, seal(this.keys.record, `grants:${g.id}`, g));
+  }
+
+  getGrant(id: string): Grant | undefined {
+    const row = this.db.prepare('SELECT id, sealed FROM grants WHERE id = ?').get(id) as { id: string; sealed: Uint8Array } | undefined;
+    return row ? open<Grant>(this.keys.record, `grants:${row.id}`, row.sealed) : undefined;
+  }
+
+  listGrants(principal?: string): Grant[] {
+    const rows = (principal
+      ? this.db.prepare('SELECT id, sealed FROM grants WHERE principal = ? ORDER BY id').all(principal)
+      : this.db.prepare('SELECT id, sealed FROM grants ORDER BY id').all()) as { id: string; sealed: Uint8Array }[];
+    return rows.map((r) => open<Grant>(this.keys.record, `grants:${r.id}`, r.sealed));
+  }
+
+  deleteGrant(id: string): boolean {
+    return this.db.prepare('DELETE FROM grants WHERE id = ?').run(id).changes > 0;
+  }
+
+  // ---- memories -----------------------------------------------------------
+
+  private slotIndex(category: string, key: string): Uint8Array {
+    return blake2b(`slot:${slotName(category, key)}`, this.keys.index);
+  }
+
+  private fromRow(row: MemoryRow): StoredMemory {
+    const sealed = open<SealedMemory>(this.keys.record, `memories:${row.id}`, row.sealed);
+    if ('tombstone' in sealed) return { kind: 'tombstone', tombstone: sealed.tombstone, lineage: row.lineage };
+    return { kind: 'memory', memory: sealed.memory, internal: sealed.internal, lineage: row.lineage };
+  }
+
+  putMemory(rec: MemoryRecord): void {
+    const m = rec.memory;
+    // Only the slot's current accepted memory carries the slot index.
+    const slotIdx = m.status === 'accepted' && m.key !== undefined ? this.slotIndex(m.category, m.key) : null;
+    this.db.prepare(
+      `INSERT INTO memories (id, status, lineage, source_id, slot_idx, updated_at_ms, sealed) VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (id) DO UPDATE SET status = excluded.status, lineage = excluded.lineage, source_id = excluded.source_id,
+         slot_idx = excluded.slot_idx, updated_at_ms = excluded.updated_at_ms, sealed = excluded.sealed`,
+    ).run(m.id, m.status, rec.lineage, m.source.id, slotIdx, Date.parse(m.updated_at), seal(this.keys.record, `memories:${m.id}`, { memory: m, internal: rec.internal }));
+  }
+
+  /** Replaces a memory with its tombstone: every caller-supplied field is erased (spec 3.5). */
+  putTombstone(t: Tombstone, lineage: string): void {
+    this.db.prepare('UPDATE memories SET status = ?, source_id = NULL, slot_idx = NULL, updated_at_ms = ?, sealed = ?, lineage = ? WHERE id = ?')
+      .run('forgotten', Date.parse(t.updated_at), seal(this.keys.record, `memories:${t.id}`, { tombstone: t }), lineage, t.id);
+  }
+
+  getStored(id: string): StoredMemory | undefined {
+    const row = this.db.prepare('SELECT id, status, lineage, sealed FROM memories WHERE id = ?').get(id) as MemoryRow | undefined;
+    return row ? this.fromRow(row) : undefined;
+  }
+
+  /** A live (not forgotten) memory by id. */
+  getMemory(id: string): MemoryRecord | undefined {
+    const s = this.getStored(id);
+    return s && s.kind === 'memory' ? s : undefined;
+  }
+
+  /** The current accepted memory in a slot, if any. */
+  getSlot(category: string, key: string): MemoryRecord | undefined {
+    const row = this.db.prepare("SELECT id, status, lineage, sealed FROM memories WHERE slot_idx = ? AND status = 'accepted'").get(this.slotIndex(category, key)) as MemoryRow | undefined;
+    const s = row ? this.fromRow(row) : undefined;
+    return s && s.kind === 'memory' ? s : undefined;
+  }
+
+  listByStatus(...statuses: Exclude<Status, 'forgotten'>[]): MemoryRecord[] {
+    const marks = statuses.map(() => '?').join(',');
+    const rows = this.db.prepare(`SELECT id, status, lineage, sealed FROM memories WHERE status IN (${marks}) ORDER BY id`).all(...statuses) as unknown as MemoryRow[];
+    return rows.map((r) => this.fromRow(r)).filter((s): s is { kind: 'memory' } & MemoryRecord => s.kind === 'memory');
+  }
+
+  listLineage(lineage: string): StoredMemory[] {
+    const rows = this.db.prepare('SELECT id, status, lineage, sealed FROM memories WHERE lineage = ? ORDER BY id').all(lineage) as unknown as MemoryRow[];
+    return rows.map((r) => this.fromRow(r));
+  }
+
+  listTombstones(): Tombstone[] {
+    const rows = this.db.prepare("SELECT id, status, lineage, sealed FROM memories WHERE status = 'forgotten' ORDER BY id").all() as unknown as MemoryRow[];
+    return rows.map((r) => this.fromRow(r)).filter((s) => s.kind === 'tombstone').map((s) => (s as { tombstone: Tombstone }).tombstone);
+  }
+
+  /** Deletes a row outright. Only for proposals that never reached anyone (spec 3.3). */
+  deleteMemory(id: string): void {
+    this.db.prepare('DELETE FROM memories WHERE id = ?').run(id);
+  }
+
+  /** Ids of pending or quarantined proposals not touched since the cutoff. */
+  staleProposalIds(cutoffMs: number): string[] {
+    return (this.db.prepare("SELECT id FROM memories WHERE status IN ('pending', 'quarantined') AND updated_at_ms < ?").all(cutoffMs) as { id: string }[]).map((r) => r.id);
+  }
+
+  // ---- forget requests and the bulk limit ---------------------------------
+
+  putForgetRequest(r: ForgetRequest): void {
+    this.db.prepare('INSERT INTO forget_requests (id, memory_id, principal, created_at_ms, sealed) VALUES (?, ?, ?, ?, ?)')
+      .run(r.id, r.memory_id, r.principal, Date.parse(r.created_at), seal(this.keys.record, `forget_requests:${r.id}`, r));
+  }
+
+  private forgetRequestFromRow(row: { id: string; sealed: Uint8Array }): ForgetRequest {
+    return open<ForgetRequest>(this.keys.record, `forget_requests:${row.id}`, row.sealed);
+  }
+
+  getForgetRequest(id: string): ForgetRequest | undefined {
+    const row = this.db.prepare('SELECT id, sealed FROM forget_requests WHERE id = ?').get(id) as any;
+    return row ? this.forgetRequestFromRow(row) : undefined;
+  }
+
+  findForgetRequest(memoryId: string, principal: string): ForgetRequest | undefined {
+    const row = this.db.prepare('SELECT id, sealed FROM forget_requests WHERE memory_id = ? AND principal = ?').get(memoryId, principal) as any;
+    return row ? this.forgetRequestFromRow(row) : undefined;
+  }
+
+  listForgetRequests(): ForgetRequest[] {
+    return (this.db.prepare('SELECT id, sealed FROM forget_requests ORDER BY id').all() as any[]).map((r) => this.forgetRequestFromRow(r));
+  }
+
+  deleteForgetRequest(id: string): void {
+    this.db.prepare('DELETE FROM forget_requests WHERE id = ?').run(id);
+  }
+
+  deleteForgetRequestsFor(memoryId: string): void {
+    this.db.prepare('DELETE FROM forget_requests WHERE memory_id = ?').run(memoryId);
+  }
+
+  staleForgetRequestIds(cutoffMs: number): string[] {
+    return (this.db.prepare('SELECT id FROM forget_requests WHERE created_at_ms < ?').all(cutoffMs) as { id: string }[]).map((r) => r.id);
+  }
+
+  recordForgetEvent(principal: string, atMs: number): void {
+    this.db.prepare('INSERT INTO forget_events (principal, at_ms) VALUES (?, ?)').run(principal, atMs);
+  }
+
+  countForgetEvents(principal: string, sinceMs: number): number {
+    return (this.db.prepare('SELECT COUNT(*) AS n FROM forget_events WHERE principal = ? AND at_ms > ?').get(principal, sinceMs) as { n: number }).n;
+  }
+
+  // ---- rate limit ---------------------------------------------------------
+
+  /** Counts one call in the principal's current window. Returns 0 if allowed, else the seconds to wait. */
+  hitRate(principal: string, nowMs: number, windowMs: number, limit: number): number {
+    return this.tx(() => {
+      const row = this.db.prepare('SELECT window_start_ms, count FROM rate WHERE principal = ?').get(principal) as { window_start_ms: number; count: number } | undefined;
+      if (!row || nowMs - row.window_start_ms >= windowMs) {
+        this.db.prepare('INSERT INTO rate (principal, window_start_ms, count) VALUES (?, ?, 1) ON CONFLICT (principal) DO UPDATE SET window_start_ms = excluded.window_start_ms, count = 1').run(principal, nowMs);
+        return 0;
+      }
+      if (row.count >= limit) return Math.max(1, Math.ceil((row.window_start_ms + windowMs - nowMs) / 1000));
+      this.db.prepare('UPDATE rate SET count = count + 1 WHERE principal = ?').run(principal);
+      return 0;
+    });
+  }
+
+  // ---- audit log ----------------------------------------------------------
+
+  appendAudit(entry: Omit<AuditEntry, 'seq' | 'at'>, atMs: number): void {
+    const { principal, ...rest } = entry;
+    // AUTOINCREMENT never reuses a seq, so binding the blob to at_ms and principal is enough.
+    this.db.prepare('INSERT INTO audit (at_ms, principal, sealed) VALUES (?, ?, ?)').run(atMs, principal, seal(this.keys.record, `audit:${atMs}:${principal}`, rest));
+  }
+
+  listAudit(opts: { limit?: number; principal?: string; sinceMs?: number } = {}): AuditEntry[] {
+    const where: string[] = [];
+    const params: (string | number)[] = [];
+    if (opts.principal) { where.push('principal = ?'); params.push(opts.principal); }
+    if (opts.sinceMs !== undefined) { where.push('at_ms >= ?'); params.push(opts.sinceMs); }
+    const sql = `SELECT seq, at_ms, principal, sealed FROM audit ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY seq DESC LIMIT ?`;
+    const rows = this.db.prepare(sql).all(...params, opts.limit ?? 100) as { seq: number; at_ms: number; principal: string; sealed: Uint8Array }[];
+    return rows.map((r) => ({ seq: r.seq, at: timestamp(r.at_ms), principal: r.principal, ...open<Omit<AuditEntry, 'seq' | 'at' | 'principal'>>(this.keys.record, `audit:${r.at_ms}:${r.principal}`, r.sealed) }));
+  }
+
+  pruneAudit(beforeMs: number): number {
+    return Number(this.db.prepare('DELETE FROM audit WHERE at_ms < ?').run(beforeMs).changes);
+  }
+}
