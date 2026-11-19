@@ -132,20 +132,22 @@ export interface AuditEntry {
   detail?: Record<string, unknown>;
 }
 
+/** The agent view of a memory (spec 3.7): no source id, status, version, supersedes, derived_from or created_at. */
 export function agentView(m: Memory): AgentView {
-  const v: AgentView = { id: m.id, category: m.category, content: m.content, source: { kind: m.source.kind, name: m.source.name }, sensitivity: m.sensitivity, confirmed: m.confirmed, updated_at: m.updated_at };
-  if (m.key !== undefined) v.key = m.key;
-  if (m.value !== undefined) v.value = m.value;
-  if (m.lang !== undefined) v.lang = m.lang;
-  if (m.valid_until !== undefined) v.valid_until = m.valid_until;
-  if (m.confidence !== undefined) v.confidence = m.confidence;
-  v.observed_at = m.observed_at;
-  // Field order follows spec 3.7.
   return {
-    id: v.id, category: v.category, ...(v.key !== undefined && { key: v.key }), content: v.content,
-    ...(v.value !== undefined && { value: v.value }), ...(v.lang !== undefined && { lang: v.lang }),
-    ...(v.valid_until !== undefined && { valid_until: v.valid_until }), ...(v.confidence !== undefined && { confidence: v.confidence }),
-    observed_at: v.observed_at, source: v.source, sensitivity: v.sensitivity, confirmed: v.confirmed, updated_at: v.updated_at,
+    id: m.id,
+    category: m.category,
+    ...(m.key !== undefined && { key: m.key }),
+    content: m.content,
+    ...(m.value !== undefined && { value: m.value }),
+    ...(m.lang !== undefined && { lang: m.lang }),
+    ...(m.valid_until !== undefined && { valid_until: m.valid_until }),
+    ...(m.confidence !== undefined && { confidence: m.confidence }),
+    observed_at: m.observed_at,
+    source: { kind: m.source.kind, name: m.source.name },
+    sensitivity: m.sensitivity,
+    confirmed: m.confirmed,
+    updated_at: m.updated_at,
   };
 }
 

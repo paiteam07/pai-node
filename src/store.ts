@@ -36,7 +36,8 @@ CREATE TABLE IF NOT EXISTS memories (
 );
 CREATE INDEX IF NOT EXISTS memories_status ON memories (status);
 CREATE INDEX IF NOT EXISTS memories_lineage ON memories (lineage);
-CREATE INDEX IF NOT EXISTS memories_slot ON memories (slot_idx) WHERE slot_idx IS NOT NULL;
+-- At most one accepted memory holds a slot.
+CREATE UNIQUE INDEX IF NOT EXISTS memories_slot ON memories (slot_idx) WHERE slot_idx IS NOT NULL;
 CREATE TABLE IF NOT EXISTS forget_requests (
   id TEXT PRIMARY KEY,
   memory_id TEXT NOT NULL,
@@ -102,9 +103,17 @@ export class Store {
     this.db.close();
   }
 
-  /** Runs fn inside one write transaction. */
+  private txDepth = 0;
+
+  /**
+   * Runs fn inside one write transaction. Nested calls join the outer
+   * transaction. BEGIN IMMEDIATE takes the write lock up front, so two server
+   * processes cannot interleave a read-then-write on the same slot.
+   */
   tx<T>(fn: () => T): T {
+    if (this.txDepth > 0) return fn();
     this.db.exec('BEGIN IMMEDIATE');
+    this.txDepth = 1;
     try {
       const out = fn();
       this.db.exec('COMMIT');
@@ -112,6 +121,8 @@ export class Store {
     } catch (err) {
       this.db.exec('ROLLBACK');
       throw err;
+    } finally {
+      this.txDepth = 0;
     }
   }
 

@@ -6,6 +6,7 @@ import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { initNode, type OpenNode, openNode } from './app.ts';
+import { ToolError } from './errors.ts';
 import { defaultKeyStore, type KeyStoreKind, NodeLockedError, NotInitializedError, readConfig, resolveHome } from './keystore.ts';
 import type { Action, Grant, Memory } from './model.ts';
 import type { ProposalInput } from './node.ts';
@@ -459,7 +460,7 @@ async function main(): Promise<void> {
 }
 
 main().catch((e: unknown) => {
-  if (e instanceof UsageError || e instanceof OwnerError || e instanceof NotInitializedError || e instanceof NodeLockedError) {
+  if (e instanceof UsageError || e instanceof OwnerError || e instanceof ToolError || e instanceof NotInitializedError || e instanceof NodeLockedError) {
     err(e.message);
   } else {
     err(e instanceof Error ? (e.stack ?? e.message) : String(e));

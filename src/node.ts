@@ -407,6 +407,11 @@ export class PaiNode {
    * meets the same rules (spec 2.3, 9.1).
    */
   submit(input: ProposalInput, ctx: { source: Source; trust: Trust }): ProposeResult {
+    // One transaction per proposal: the checks and the write see the same state.
+    return this.store.tx(() => this.runPipeline(input, ctx));
+  }
+
+  private runPipeline(input: ProposalInput, ctx: { source: Source; trust: Trust }): ProposeResult {
     const { trust, source } = ctx;
     const access = trust.kind === 'grant' ? trust.access : undefined;
     const nowMs = this.now();
@@ -629,6 +634,10 @@ export class PaiNode {
   // ---- forgetting (spec 3.5, 5.7) ---------------------------------------------
 
   forget(access: Access, args: { id?: string; slot?: string; reason?: string }): ForgetResult {
+    return this.store.tx(() => this.runForget(access, args));
+  }
+
+  private runForget(access: Access, args: { id?: string; slot?: string; reason?: string }): ForgetResult {
     const rec = this.resolveTarget(args);
     if (!rec) throw ToolError.notFound();
     const m = rec.memory;
