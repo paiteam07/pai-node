@@ -5,12 +5,14 @@ import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { initNode, type OpenNode, openNode } from './app.ts';
+import { initNode, type OpenNode, openNode, restoreNode } from './app.ts';
+import { BackupError } from './backup.ts';
+import { RecoveryKeyError } from './identity.ts';
 import { ToolError } from './errors.ts';
 import { defaultKeyStore, type KeyStoreKind, NodeLockedError, NotInitializedError, readConfig, resolveHome } from './keystore.ts';
 import type { Action, Grant, Memory } from './model.ts';
 import type { ProposalInput } from './node.ts';
-import { BRIDGE_WARNING, EXPORT_WARNING, GRANT_NOTICE, type GrantInput, OwnerError, PRESETS } from './owner.ts';
+import { BRIDGE_WARNING, EXPORT_WARNING, GRANT_NOTICE, type GrantInput, OwnerError, PRESETS, RECOVERY_NOTICE } from './owner.ts';
 import { protocolSource } from './protocol.ts';
 import { NODE_VERSION, serve } from './server.ts';
 import { type AutoAccept, isRestrictedCategory, parseFilter, type Sensitivity } from './taxonomy.ts';
@@ -20,7 +22,9 @@ const HELP = `pai-node ${NODE_VERSION} — a PAI home node (PAI Protocol 0.1, lo
 Usage: pai-node [--home DIR] <command>
 
 Setup
-  init [--key-store keychain|file|passphrase]   Create the node (default home: ~/.pai-node, or $PAI_NODE_HOME)
+  init [--key-store keychain|file|passphrase] [--backup-dir DIR]
+                                                Create the node (default home: ~/.pai-node, or $PAI_NODE_HOME)
+                                                and show your recovery key, once
   status                                        Show the node, its agents and its queues
   serve                                         Run the MCP server over stdio (reads PAI_CLIENT_KEY)
 
@@ -60,6 +64,15 @@ Export and import
   import <file> [--trusted] [--passphrase-env VAR]
   bridge export [--categories FILTER,...] [--out FILE] [--yes]
 
+Recovery key and backups
+  backup set-folder <dir>                       Pick the folder for encrypted backups (one is written every day)
+  backup now [--out DIR]                        Write a backup now
+  backup list                                   Show the backups in your folder
+  recovery verify [--recovery-key-env VAR]      Check that the recovery key you wrote down is right
+  recovery setup                                Create a recovery key for a node that has none
+  restore <backup-file> [--key-store KIND] [--recovery-key-env VAR]
+                                                Restore a backup into a new home (--home), with your recovery key
+
 Housekeeping
   audit [--limit N] [--agent <agent>]
   sweep                                         Delete expired waiting items and long-expired memories
@@ -98,6 +111,8 @@ const { values: flags, positionals } = parseArgs({
     trusted: { type: 'boolean' },
     limit: { type: 'string' },
     agent: { type: 'string' },
+    'backup-dir': { type: 'string' },
+    'recovery-key-env': { type: 'string' },
   },
 });
 
@@ -112,6 +127,37 @@ async function confirm(question: string): Promise<void> {
   const answer = (await rl.question(`${question} [y/N] `)).trim().toLowerCase();
   rl.close();
   if (answer !== 'y' && answer !== 'yes') throw new UsageError('Cancelled.');
+}
+
+/** The recovery key, from the named environment variable or typed at the terminal. Never from an argument. */
+async function askRecoveryKey(): Promise<string> {
+  const envName = flags['recovery-key-env'];
+  if (envName) {
+    const value = process.env[envName];
+    if (!value) throw new UsageError(`The environment variable ${envName} is empty.`);
+    return value;
+  }
+  if (!process.stdin.isTTY) throw new UsageError('Type the recovery key in a terminal, or pass --recovery-key-env VAR.');
+  const rl = createInterface({ input: process.stdin, output: process.stderr });
+  const answer = await rl.question('Recovery key (32 characters): ');
+  rl.close();
+  return answer;
+}
+
+function showRecoveryKey(recoveryKey: string): void {
+  out();
+  out('Your recovery key:');
+  out();
+  out(`    ${recoveryKey}`);
+  out();
+  out(RECOVERY_NOTICE);
+  out();
+}
+
+function keyStoreFlag(): KeyStoreKind {
+  const kind = (flags['key-store'] ?? defaultKeyStore()) as KeyStoreKind;
+  if (!['keychain', 'file', 'passphrase'].includes(kind)) throw new UsageError('--key-store must be keychain, file or passphrase.');
+  return kind;
 }
 
 function need(value: string | undefined, what: string): string {
@@ -174,28 +220,57 @@ async function main(): Promise<void> {
   if (flags.help || !cmd || cmd === 'help') return out(HELP);
 
   if (cmd === 'init') {
-    const kind = (flags['key-store'] ?? defaultKeyStore()) as KeyStoreKind;
-    if (!['keychain', 'file', 'passphrase'].includes(kind)) throw new UsageError('--key-store must be keychain, file or passphrase.');
+    const kind = keyStoreFlag();
     const n = initNode(home, kind);
     n.node.audit('user', 'owner.init', [], 'ok', { key_store: kind });
+    const backupDir = flags['backup-dir'] ? n.owner.setBackupDir(flags['backup-dir']) : undefined;
     n.store.close();
     out(`Created a PAI node in ${home}`);
     out(`Database key: ${kind === 'keychain' ? 'macOS keychain' : kind === 'file' ? join(home, 'node.key') + ' (readable only by you)' : 'wrapped under your passphrase'}`);
-    out('Memory is encrypted at rest. If the key is lost, the memory is lost: this version has no recovery key or backups yet.');
+    showRecoveryKey(n.recoveryKey);
+    out(backupDir ? `Encrypted backups go to ${backupDir}, one a day.` : 'No backup folder is set yet. Pick one, ideally on another disk or in a synced folder: pai-node backup set-folder DIR');
     out('Next: pai-node agent add --name "My assistant" --preset general');
+    return;
+  }
+
+  if (cmd === 'restore') {
+    const file = resolve(need(sub, 'the backup file'));
+    if (!existsSync(file)) throw new UsageError(`No such file: ${file}`);
+    const kind = keyStoreFlag();
+    const r = restoreNode(home, kind, file, await askRecoveryKey());
+    const agents = r.owner.listAgents();
+    r.store.close();
+    out(`Restored the backup of ${r.header.created_at} into ${home}`);
+    out(`${r.summary.memories} memories (all versions and waiting items), ${r.summary.tombstones} tombstones, ${r.summary.grants} grants, ${r.summary.audit} audit entries.`);
+    if (agents.length > 0) {
+      out(`${agents.length} agent(s) came back with their grants but without a client key. Give each a new key:`);
+      for (const a of agents) out(`  pai-node agent rotate-key "${a.name}"`);
+    }
+    if (r.summary.skipped_principals > 0) out(`${r.summary.skipped_principals} device(s) in the backup were left out: this version cannot pair devices.`);
+    out('Your recovery key stays the same. Pick a backup folder for this node: pai-node backup set-folder DIR');
     return;
   }
 
   if (cmd === 'serve') {
     if (!readConfig(home)) throw new NotInitializedError(home);
     let opened: OpenNode | undefined;
+    // Housekeeping and the daily backup: when the server opens the node, and hourly while it runs.
+    const daily = (): void => {
+      if (!opened) return;
+      try {
+        opened.owner.sweepIfDue();
+        opened.owner.backupIfDue();
+      } catch (e) {
+        err(`pai-node: the daily backup or housekeeping failed: ${e instanceof OwnerError || e instanceof BackupError ? e.message : 'unexpected error'}`);
+      }
+    };
+    setInterval(daily, 60 * 60 * 1000).unref();
     serve({
       // Opened lazily and retried while locked, so the owner can unlock a running node.
       getNode: () => {
         if (!opened) {
           opened = openNode(home);
-          // Housekeeping (expired waiting items, long-expired memories), at most once a day.
-          opened.owner.sweepIfDue();
+          daily();
         }
         return opened.node;
       },
@@ -215,6 +290,10 @@ async function main(): Promise<void> {
         const q = owner.queue();
         out(`PAI node ${NODE_VERSION} · PAI Protocol ${protocolSource.spec_version} (protocol commit ${protocolSource.commit.slice(0, 7)})`);
         out(`Home: ${home} · key store: ${config.key_store}`);
+        const identity = owner.identity();
+        out(identity ? `Identity: ${identity.user_id}` : 'Identity: none yet. Run "pai-node recovery setup" to get a recovery key and enable backups.');
+        const dir = owner.backupDir();
+        out(dir ? `Backups: ${dir} · last written ${owner.lastBackupAt() ?? 'never'} · ${owner.backups().length} on disk` : 'Backups: no folder set. If this computer is lost, so is your memory. Run "pai-node backup set-folder DIR".');
         out(`Memories: ${owner.listMemories().length} accepted · ${q.pending.length} pending · ${q.quarantined.length} quarantined · ${q.forgets.length} forget requests · ${owner.tombstones().length} tombstones`);
         const agents = owner.listAgents();
         out(`Agents: ${agents.length}`);
@@ -432,6 +511,44 @@ async function main(): Promise<void> {
         break;
       }
 
+      case 'backup set-folder': {
+        const dir = owner.setBackupDir(need(rest[0], 'the folder'));
+        out(`Backups will go to ${dir}, one a day, encrypted under your backup key.`);
+        if (owner.identity()) {
+          const b = owner.backupNow();
+          out(`Wrote the first one: ${b.path}`);
+        } else {
+          out('This node has no recovery key yet, so no backup was written. Run "pai-node recovery setup".');
+        }
+        break;
+      }
+      case 'backup now': {
+        const b = owner.backupNow(flags.out ? { dir: flags.out } : {});
+        out(`Wrote ${b.path} (${b.memories} memory records, encrypted)`);
+        if (b.deleted.length > 0) out(`Deleted ${b.deleted.length} backup(s) older than 30 days.`);
+        break;
+      }
+      case 'backup list': {
+        const dir = owner.backupDir();
+        if (!dir) throw new UsageError('No backup folder is set. Run "pai-node backup set-folder DIR".');
+        const list = owner.backups();
+        out(`${list.length} backup(s) of this identity in ${dir}`);
+        for (const b of list) out(`${b.header.created_at}  ${String(b.bytes).padStart(9)} bytes  ${b.path}`);
+        break;
+      }
+      case 'recovery setup': {
+        const r = owner.setupRecovery();
+        out(`Created the identity ${r.identity.user_id} for this node.`);
+        showRecoveryKey(r.recoveryKey);
+        break;
+      }
+      case 'recovery verify': {
+        const ok = owner.verifyRecoveryKey(await askRecoveryKey());
+        if (!ok) throw new UsageError('That is NOT this node\'s recovery key. Check what you wrote down.');
+        out('That is this node\'s recovery key.');
+        break;
+      }
+
       case 'audit': {
         const principal = flags.agent ? owner.getAgent(flags.agent).id : undefined;
         const entries = owner.auditLog({ limit: flags.limit ? Number(flags.limit) : 50, principal });
@@ -467,7 +584,7 @@ async function main(): Promise<void> {
 }
 
 main().catch((e: unknown) => {
-  if (e instanceof UsageError || e instanceof OwnerError || e instanceof ToolError || e instanceof NotInitializedError || e instanceof NodeLockedError) {
+  if (e instanceof UsageError || e instanceof OwnerError || e instanceof ToolError || e instanceof BackupError || e instanceof RecoveryKeyError || e instanceof NotInitializedError || e instanceof NodeLockedError) {
     err(e.message);
   } else {
     err(e instanceof Error ? (e.stack ?? e.message) : String(e));

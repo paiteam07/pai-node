@@ -138,6 +138,23 @@ export class Store {
       .run(`setting:${key}`, seal(this.keys.record, `meta:setting:${key}`, value));
   }
 
+  /** Every setting, for backups. Secrets are kept under a different prefix and are never listed here. */
+  listSettings(): Record<string, unknown> {
+    const rows = this.db.prepare("SELECT key, value FROM meta WHERE key LIKE 'setting:%' ORDER BY key").all() as { key: string; value: Uint8Array }[];
+    return Object.fromEntries(rows.map((r) => [r.key.slice('setting:'.length), open(this.keys.record, `meta:${r.key}`, r.value)]));
+  }
+
+  /** Node secrets (the identity seed and the backup key). Sealed like everything else; never part of a backup. */
+  getSecret<T>(name: string): T | undefined {
+    const row = this.db.prepare('SELECT value FROM meta WHERE key = ?').get(`secret:${name}`) as { value: Uint8Array } | undefined;
+    return row ? open<T>(this.keys.record, `meta:secret:${name}`, row.value) : undefined;
+  }
+
+  setSecret(name: string, value: unknown): void {
+    this.db.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value')
+      .run(`secret:${name}`, seal(this.keys.record, `meta:secret:${name}`, value));
+  }
+
   // ---- principals ---------------------------------------------------------
 
   private principalFromRow(row: { id: string; key_hash: Uint8Array | null; sealed: Uint8Array }): Principal {
@@ -228,6 +245,18 @@ export class Store {
       .run('forgotten', Date.parse(t.updated_at), seal(this.keys.record, `memories:${t.id}`, { tombstone: t }), lineage, t.id);
   }
 
+  /** Inserts a tombstone that has no live row here yet. Used when restoring a backup. */
+  insertTombstone(t: Tombstone, lineage: string): void {
+    this.db.prepare('INSERT INTO memories (id, status, lineage, source_id, slot_idx, updated_at_ms, sealed) VALUES (?, ?, ?, NULL, NULL, ?, ?)')
+      .run(t.id, 'forgotten', lineage, Date.parse(t.updated_at), seal(this.keys.record, `memories:${t.id}`, { tombstone: t }));
+  }
+
+  /** Every stored row, live memories and tombstones, in the order they were first written. */
+  listAllStored(): StoredMemory[] {
+    const rows = this.db.prepare('SELECT id, status, lineage, sealed FROM memories ORDER BY rowid').all() as unknown as MemoryRow[];
+    return rows.map((r) => this.fromRow(r));
+  }
+
   getStored(id: string): StoredMemory | undefined {
     const row = this.db.prepare('SELECT id, status, lineage, sealed FROM memories WHERE id = ?').get(id) as MemoryRow | undefined;
     return row ? this.fromRow(row) : undefined;
@@ -309,6 +338,10 @@ export class Store {
     return (this.db.prepare('SELECT id FROM forget_requests WHERE created_at_ms < ?').all(cutoffMs) as { id: string }[]).map((r) => r.id);
   }
 
+  listForgetEvents(): { principal: string; at_ms: number }[] {
+    return this.db.prepare('SELECT principal, at_ms FROM forget_events ORDER BY rowid').all() as { principal: string; at_ms: number }[];
+  }
+
   recordForgetEvent(principal: string, atMs: number): void {
     this.db.prepare('INSERT INTO forget_events (principal, at_ms) VALUES (?, ?)').run(principal, atMs);
   }
@@ -348,6 +381,12 @@ export class Store {
     if (opts.sinceMs !== undefined) { where.push('at_ms >= ?'); params.push(opts.sinceMs); }
     const sql = `SELECT seq, at_ms, principal, sealed FROM audit ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY seq DESC LIMIT ?`;
     const rows = this.db.prepare(sql).all(...params, opts.limit ?? 100) as { seq: number; at_ms: number; principal: string; sealed: Uint8Array }[];
+    return rows.map((r) => ({ seq: r.seq, at: timestamp(r.at_ms), principal: r.principal, ...open<Omit<AuditEntry, 'seq' | 'at' | 'principal'>>(this.keys.record, `audit:${r.at_ms}:${r.principal}`, r.sealed) }));
+  }
+
+  /** The whole audit log, oldest first. For backups. */
+  allAudit(): AuditEntry[] {
+    const rows = this.db.prepare('SELECT seq, at_ms, principal, sealed FROM audit ORDER BY seq').all() as { seq: number; at_ms: number; principal: string; sealed: Uint8Array }[];
     return rows.map((r) => ({ seq: r.seq, at: timestamp(r.at_ms), principal: r.principal, ...open<Omit<AuditEntry, 'seq' | 'at' | 'principal'>>(this.keys.record, `audit:${r.at_ms}:${r.principal}`, r.sealed) }));
   }
 

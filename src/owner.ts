@@ -1,7 +1,10 @@
 // Operations the spec gives only to the owner, in the node's own interface:
 // adding agents and grants (6.2, 7.5), the pending and quarantine queues (9.6),
 // forgetting, history (3.6), export and import (chapter 10), and the audit log (6.7).
-import { b64u, blake2b, fromB64u, passphraseKey, PWHASH_MEMLIMIT, PWHASH_OPSLIMIT, randomBytes, sodium, utf8 } from './crypto.ts';
+import { resolve } from 'node:path';
+import { type BackupFile, type BackupHeader, buildArchive, encodeBackup, listBackupFiles, rotateBackups, writeBackupFile } from './backup.ts';
+import { b64u, blake2b, constantTimeEqual, fromB64u, passphraseKey, PWHASH_MEMLIMIT, PWHASH_OPSLIMIT, randomBytes, sodium, utf8 } from './crypto.ts';
+import { backupKeyOf, deriveIdentity, formatRecoveryKey, type Identity, type IdentitySecrets, parseRecoveryKey, publicIdentity } from './identity.ts';
 import { ToolError } from './errors.ts';
 import { AGENT_ID_RE, MEMORY_ID_RE, newId } from './ids.ts';
 import {
@@ -36,6 +39,12 @@ export const PRESETS: Record<string, GrantInput[]> = {
 export const GRANT_NOTICE = 'Whatever an agent reads from your memory enters that AI provider\'s context and is governed by that provider.';
 /** What the export screen must state (spec 10.1). */
 export const EXPORT_WARNING = 'This export is NOT encrypted. Anyone who can read the file can read your memory.';
+/** What the node must tell the owner when it shows the recovery key (spec 7.2). */
+export const RECOVERY_NOTICE = [
+  'This is your recovery key. It is shown only this once.',
+  'Write it down and keep it somewhere safe, away from this computer. Do not store it in a file here or send it to anyone.',
+  'Anyone who has it can read your backups and take over your PAI identity. Without it, a backup cannot be restored.',
+].join('\n');
 /** What the manual-bridge screen must state (spec 2.7, 10.4). */
 export const BRIDGE_WARNING = 'A copy pasted into another assistant is outside PAI\'s control: grants, revocation and forgetting do not reach it.';
 
@@ -509,6 +518,106 @@ export class Owner {
     }
     this.node.audit(OWNER, 'owner.bridge.export', [], 'ok', { categories: filters, memories: picked.length });
     return { text: lines.join('\n') + '\n', count: picked.length };
+  }
+
+  // ---- identity and the recovery key (spec 7.1, 7.2) ------------------------------
+
+  private secrets(): IdentitySecrets | undefined {
+    return this.store.getSecret<IdentitySecrets>('identity');
+  }
+
+  /** The user's identity on this node, or undefined if the node has no recovery key yet. */
+  identity(): Identity | undefined {
+    const s = this.secrets();
+    return s ? publicIdentity(s) : undefined;
+  }
+
+  /**
+   * Creates the user's identity: a fresh recovery key, and from it the
+   * identity key and the backup key. The node keeps the derived keys sealed
+   * in its store; the recovery key itself is returned once and not kept.
+   */
+  setupRecovery(): { recoveryKey: string; identity: Identity } {
+    if (this.secrets()) throw new OwnerError('This node already has an identity and a recovery key. A recovery key is shown only once.');
+    const bytes = randomBytes(20);
+    const secrets = deriveIdentity(bytes);
+    this.store.setSecret('identity', secrets);
+    const recoveryKey = formatRecoveryKey(bytes);
+    sodium.memzero(bytes);
+    this.node.audit(OWNER, 'owner.recovery.setup', [], 'ok', { user_id: secrets.user_id });
+    return { recoveryKey, identity: publicIdentity(secrets) };
+  }
+
+  /** Adopts an identity derived from a recovery key the owner entered. Used when restoring a backup. */
+  adoptIdentity(secrets: IdentitySecrets): void {
+    if (this.secrets()) throw new OwnerError('This node already has an identity.');
+    this.store.setSecret('identity', secrets);
+  }
+
+  /** Lets the owner check that the recovery key they wrote down is the right one. Nothing is stored. */
+  verifyRecoveryKey(text: string): boolean {
+    const mine = this.secrets();
+    if (!mine) throw new OwnerError('This node has no recovery key yet. Run "pai-node recovery setup".');
+    const theirs = deriveIdentity(parseRecoveryKey(text));
+    return constantTimeEqual(fromB64u(theirs.identity_seed), fromB64u(mine.identity_seed));
+  }
+
+  // ---- backups (spec 7.2, 10.3) -----------------------------------------------------
+
+  backupDir(): string | undefined {
+    return this.store.getSetting<string>('backup_dir');
+  }
+
+  /** The folder the owner picks for backups. It can be inside a synced folder: backups are encrypted. */
+  setBackupDir(dir: string): string {
+    const path = resolve(dir);
+    this.store.setSetting('backup_dir', path);
+    this.node.audit(OWNER, 'owner.backup.set_folder', [], 'ok');
+    return path;
+  }
+
+  lastBackupAt(): string | undefined {
+    const ms = this.store.getSetting<number>('last_backup_ms');
+    return ms === undefined ? undefined : timestamp(ms);
+  }
+
+  backups(): BackupFile[] {
+    const dir = this.backupDir();
+    const fp = this.secrets()?.fingerprint;
+    return dir ? listBackupFiles(dir).filter((f) => f.header.fp === fp) : [];
+  }
+
+  /**
+   * Writes one encrypted backup to the owner's folder, then deletes this
+   * identity's backups older than 30 days, so forgotten content does not
+   * outlive that in any backup (spec 3.5).
+   */
+  backupNow(opts: { dir?: string; keepDays?: number } = {}): { path: string; header: BackupHeader; memories: number; deleted: string[] } {
+    const secrets = this.secrets();
+    if (!secrets) throw new OwnerError('This node has no recovery key yet, so it cannot encrypt a backup. Run "pai-node recovery setup".');
+    const dir = opts.dir ? resolve(opts.dir) : this.backupDir();
+    if (!dir) throw new OwnerError('No backup folder is set. Run "pai-node backup set-folder DIR".');
+    const now = this.node.now();
+    const createdAt = timestamp(now);
+    const header: BackupHeader = { format: 'pai-backup', v: PROTOCOL_VERSION, fp: secrets.fingerprint, created_at: createdAt };
+    const archive = buildArchive(this.store, publicIdentity(secrets), createdAt);
+    const key = backupKeyOf(secrets);
+    const bytes = encodeBackup(header, archive, key);
+    sodium.memzero(key);
+    const path = writeBackupFile(dir, createdAt, bytes);
+    const deleted = rotateBackups(dir, secrets.fingerprint, now, Math.min(30, Math.max(1, opts.keepDays ?? 30)));
+    if (!opts.dir) this.store.setSetting('last_backup_ms', now);
+    this.node.audit(OWNER, 'owner.backup', [], 'ok', { memories: archive.memories.length, bytes: bytes.length, rotated_out: deleted.length });
+    return { path, header, memories: archive.memories.length, deleted };
+  }
+
+  /** Writes a backup if a folder is set and none was written in the past day. The server calls this. */
+  backupIfDue(): boolean {
+    if (!this.secrets() || !this.backupDir()) return false;
+    const last = this.store.getSetting<number>('last_backup_ms') ?? 0;
+    if (this.node.now() - last < DAY) return false;
+    this.backupNow();
+    return true;
   }
 
   // ---- audit log and housekeeping ------------------------------------------------
