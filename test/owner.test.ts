@@ -60,6 +60,17 @@ describe('the pending queue and the quarantine', () => {
     assert.equal(t.owner.listMemories().length, 1);
   });
 
+  it('runs the housekeeping at most once a day when a server starts', () => {
+    const t = makeNode();
+    const a = t.agent('A', [rw('relationship.*')]);
+    t.call(a, 'memory_propose', { category: 'relationship.work', content: "The user's manager is Alice." });
+    assert.equal(t.owner.sweepIfDue(), true);
+    assert.equal(t.owner.sweepIfDue(), false);
+    t.advance(31 * DAY);
+    assert.equal(t.owner.sweepIfDue(), true);
+    assert.equal(t.owner.queue().pending.length, 0);
+  });
+
   it('deletes long-expired memories as forgotten', () => {
     const t = makeNode();
     t.owner.addMemory({ category: 'schedule.today', content: 'The user works from home today.', valid_until: iso(T0 + DAY) });

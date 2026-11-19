@@ -191,7 +191,14 @@ async function main(): Promise<void> {
     let opened: OpenNode | undefined;
     serve({
       // Opened lazily and retried while locked, so the owner can unlock a running node.
-      getNode: () => (opened ??= openNode(home)).node,
+      getNode: () => {
+        if (!opened) {
+          opened = openNode(home);
+          // Housekeeping (expired waiting items, long-expired memories), at most once a day.
+          opened.owner.sweepIfDue();
+        }
+        return opened.node;
+      },
       clientKey: process.env.PAI_CLIENT_KEY,
       log: (line) => err(`pai-node: ${line}`),
     });

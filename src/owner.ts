@@ -539,7 +539,16 @@ export class Owner {
     }
     const audit = this.store.pruneAudit(now - Math.max(90, opts.auditDays ?? 400) * DAY);
     this.node.audit(OWNER, 'owner.sweep', [], 'ok', { proposals: proposals.length, forget_requests: requests.length, expired, audit });
+    this.store.setSetting('last_sweep_ms', now);
     return { proposals: proposals.length, forget_requests: requests.length, expired, audit };
+  }
+
+  /** Runs the housekeeping if it has not run in the past day. The server calls this when it starts. */
+  sweepIfDue(): boolean {
+    const last = this.store.getSetting<number>('last_sweep_ms') ?? 0;
+    if (this.node.now() - last < DAY) return false;
+    this.sweep();
+    return true;
   }
 }
 

@@ -95,7 +95,7 @@ Run `node dist/cli.js --help` for the full list. In short:
 | Export and import | `export --out DIR [--history] [--passphrase-env VAR]`, `import FILE [--trusted]` |
 | Text to paste into another assistant | `bridge export --categories "preference.*,profile.*"` |
 | See who did what | `audit [--agent <agent>]` |
-| Housekeeping | `sweep` |
+| Housekeeping (also runs by itself, at most once a day, when a server starts) | `sweep` |
 
 Things worth knowing:
 
