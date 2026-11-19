@@ -2,7 +2,7 @@
 // (chapter 6) and the write-validation pipeline (chapter 9). Transport-free:
 // server.ts exposes this over MCP, owner.ts drives the owner-only operations.
 import { Access } from './access.ts';
-import { classify } from './classifier.ts';
+import { type Classification, classify } from './classifier.ts';
 import { b64u, blake2b, constantTimeEqual, fromB64u, utf8 } from './crypto.ts';
 import { ToolError } from './errors.ts';
 import { MEMORY_ID_RE, newId } from './ids.ts';
@@ -167,6 +167,23 @@ function proposeMessage(status: ProposeResult['status'], reasons: ProposeReason[
   }
   if (status === 'superseded') return zh ? '仅作为历史保留：用户的记忆里已有更新的内容。' : "Kept as history only: the user's memory already holds something newer.";
   return zh ? '用户没有同意保存。' : 'The user declined to save this.';
+}
+
+/**
+ * A timestamp the schema accepted must also be one the node can compare. A
+ * leap second ("23:59:60") passes the date-time format but cannot be read, and
+ * a memory with such a valid_until would never expire.
+ */
+function readableTime(field: string, value: string | undefined): void {
+  if (value !== undefined && Number.isNaN(Date.parse(value))) throw ToolError.invalid(field, `Argument "${field}" is not a date-time this node can read.`);
+}
+
+/** The outcome of the checks that depend only on the proposal's own text. */
+interface Screened {
+  raw: string;
+  content: string;
+  quarantine: ProposeReason[];
+  classification: Classification | undefined;
 }
 
 function hashArgs(args: Record<string, unknown>): string {
@@ -380,6 +397,8 @@ export class PaiNode {
   private checkResume(state: ConfirmationState, tool: ToolName, principal: Principal | null, args: Record<string, unknown>): void {
     const kind = tool === 'memory_propose' ? 'propose' : tool === 'memory_forget' ? 'forget' : undefined;
     if (!principal || state.kind !== kind || state.principal !== principal.id || state.args !== hashArgs(args)) throw new RequestStateError();
+    // The owner turned the questions off for this agent after one was asked: its answer no longer counts.
+    if (principal.confirm_in_conversation === false) throw new RequestStateError();
   }
 
   /** What the owner is asked: what will happen, the content quoted, and the source by its agent-view name. */
@@ -426,8 +445,24 @@ export class PaiNode {
         throw ToolError.denied('propose', m.category, `This client may not save memories in "${m.category}". The user can allow it for this client in PAI.`);
       }
       if (answer?.action === 'accept' && answer.confirm === true) {
+        // The owner said yes to the question as it was asked. If another memory has taken the place
+        // since then, that yes does not cover replacing it: the proposal goes back to the queue as a
+        // conflict, where the owner sees what it would replace.
+        const holder = m.key !== undefined ? this.store.getSlot(m.category, m.key) : rec.internal.target ? this.store.getMemory(rec.internal.target) : undefined;
+        const current = holder && holder.memory.status === 'accepted' && holder.memory.id !== m.id ? holder : undefined;
+        if (current && current.memory.id !== rec.internal.target) {
+          rec.internal.target = current.memory.id;
+          const reasons = new Set(rec.internal.reasons ?? []);
+          if (current.memory.source.id !== m.source.id) reasons.add('conflict');
+          else if (current.memory.confirmed) reasons.add('confirmed_memory');
+          rec.internal.reasons = [...reasons];
+          m.updated_at = timestamp(this.now());
+          this.store.putMemory(rec);
+          return this.pendingResult(rec, access);
+        }
+        const mayName = current !== undefined && !isExpired(current.memory, this.now()) && access.mayRead(current.memory);
         const superseded = this.acceptRecord(rec, true);
-        return { id, status: 'accepted', reasons: ['owner_confirmed'], message: proposeMessage('accepted', [], zh), sensitivity: m.sensitivity, ...(superseded && { supersedes: superseded }) } as ProposeResult;
+        return { id, status: 'accepted', reasons: ['owner_confirmed'], message: proposeMessage('accepted', [], zh), sensitivity: m.sensitivity, ...(superseded && mayName && { supersedes: superseded }) } as ProposeResult;
       }
       if (answer?.action === 'decline' || answer?.action === 'accept') {
         this.store.deleteMemory(id);
@@ -537,6 +572,7 @@ export class PaiNode {
       // whose content was classified `restricted` in another category (see SPEC-QUESTIONS.md).
       inScope = (m) => !isRestrictedCategory(m.category) && m.sensitivity !== 'restricted';
     }
+    readableTime('since', args.since);
     const sinceMs = args.since !== undefined ? Date.parse(args.since) : undefined;
     const queryTokens = tokens(args.query);
     const hits = this.readable(access)
@@ -603,17 +639,15 @@ export class PaiNode {
    * meets the same rules (spec 2.3, 9.1).
    */
   submit(input: ProposalInput, ctx: { source: Source; trust: Trust }): ProposeResult {
-    // One transaction per proposal: the checks and the write see the same state.
-    return this.store.tx(() => this.runPipeline(input, ctx));
+    // The text checks run first, outside the transaction: they need no stored state, and a slow
+    // input must never hold the write lock that every other client is waiting for.
+    const screened = this.screen(input);
+    // Then one transaction per proposal: the remaining checks and the write see the same state.
+    return this.store.tx(() => this.runPipeline(input, ctx, screened));
   }
 
-  private runPipeline(input: ProposalInput, ctx: { source: Source; trust: Trust }): ProposeResult {
-    const { trust, source } = ctx;
-    const access = trust.kind === 'grant' ? trust.access : undefined;
-    const nowMs = this.now();
-    const now = timestamp(nowMs);
-
-    // -- Check 1: schema and permission --------------------------------------
+  /** The part of checks 1 and 2 that depends only on the proposal itself. */
+  private screen(input: ProposalInput): Screened {
     if (!isValidCategory(input.category)) throw ToolError.invalid('category', 'Argument "category" is not a valid category path.');
     if (input.key !== undefined && !KEY_RE.test(input.key)) throw ToolError.invalid('key', 'Argument "key" has the wrong format.');
     const raw = input.content.normalize('NFC');
@@ -621,10 +655,23 @@ export class PaiNode {
     const content = raw.trim();
     const length = codePoints(content);
     if (length < 1 || length > LIMITS.contentChars) throw ToolError.invalid('content', `Argument "content" must be 1 to ${LIMITS.contentChars} characters.`);
-    const value = input.value;
-    if (value !== undefined && utf8.encode(JSON.stringify(value)).length > LIMITS.valueBytes) {
+    if (input.value !== undefined && utf8.encode(JSON.stringify(input.value)).length > LIMITS.valueBytes) {
       throw ToolError.invalid('value', `Argument "value" is too large (at most ${LIMITS.valueBytes} bytes of JSON).`);
     }
+    readableTime('valid_until', input.valid_until);
+    readableTime('observed_at', input.observed_at);
+    return { raw, content, quarantine: riskReasons(raw, input.value), classification: classify(content, input.value) };
+  }
+
+  private runPipeline(input: ProposalInput, ctx: { source: Source; trust: Trust }, screened: Screened): ProposeResult {
+    const { trust, source } = ctx;
+    const access = trust.kind === 'grant' ? trust.access : undefined;
+    const nowMs = this.now();
+    const now = timestamp(nowMs);
+
+    // -- Check 1: schema and permission (the text itself was checked in screen()) --
+    const { content } = screened;
+    const value = input.value;
     const registered = input.key !== undefined ? registeredSlots.get(slotName(input.category, input.key)) : undefined;
     if (registered) {
       if (value === undefined) throw ToolError.invalid('value', `The slot ${registered.slot} needs a "value". See memory_categories for its format.`);
@@ -654,7 +701,7 @@ export class PaiNode {
     let suggested: string | undefined;
     const recorded = trust.kind === 'import' && trust.trusted ? trust.recorded : undefined;
     if (recorded) sensitivity = maxSensitivity(sensitivity, recorded.sensitivity);
-    const cls = classify(content, value);
+    const cls = screened.classification;
     if (cls && rank(categoryFloor(cls.suggested_category)) > rank(sensitivity)) {
       // Content that belongs to a more sensitive category: raise it and let the owner decide (spec 4.3).
       sensitivity = categoryFloor(cls.suggested_category);
@@ -673,7 +720,7 @@ export class PaiNode {
     }
 
     // -- Check 2: risk rules ---------------------------------------------------
-    const quarantine: ProposeReason[] = riskReasons(raw, value);
+    const quarantine: ProposeReason[] = screened.quarantine;
 
     // -- Check 3: conflicts (spec 3.4, 9.4) ------------------------------------
     let target = replaced;
@@ -700,9 +747,11 @@ export class PaiNode {
         else flow = 'updated_own';
       } else if (trust.kind !== 'owner') {
         pending.push('conflict');
-        if (t.confirmed) pending.push('confirmed_memory');
-        // Name the other memory only if the caller could read it anyway.
-        if (canRead(t)) conflictsWith = t.id;
+        // Name the other memory, and say that the owner confirmed it, only if the caller could read it anyway.
+        if (canRead(t)) {
+          conflictsWith = t.id;
+          if (t.confirmed) pending.push('confirmed_memory');
+        }
       }
     } else if (quarantine.length === 0) {
       // No slot: an exact repeat of something this caller can already read is a duplicate.
@@ -783,9 +832,11 @@ export class PaiNode {
       return result('superseded', ['stale']);
     }
     const confirmed = trust.kind === 'owner' ? true : recorded ? recorded.confirmed : false;
+    // The id of what was replaced is returned only if the caller could read that memory.
+    const mayName = target !== undefined && canRead(target.memory);
     const superseded = this.acceptRecord(rec, confirmed);
     const reasons: ProposeReason[] = flow === 'updated_own' ? ['updated_own', acceptReason] : [acceptReason];
-    return result('accepted', reasons, { ...(superseded && { supersedes: superseded }) });
+    return result('accepted', reasons, { ...(superseded && mayName && superseded === target!.memory.id && { supersedes: superseded }) });
   }
 
   private duplicate(existing: Memory, lang: string | undefined, content: string): ProposeResult {
