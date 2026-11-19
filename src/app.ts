@@ -1,9 +1,10 @@
 // Opening and creating a node on disk.
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
 import { BackupError, type BackupHeader, decodeBackup, readBackupHeader, restoreArchive, type RestoreSummary } from './backup.ts';
 import { deriveKeys, sodium } from './crypto.ts';
 import { backupKeyOf, deriveIdentity, parseRecoveryKey } from './identity.ts';
-import { createKey, dbPath, type KeyStoreKind, loadKey, readConfig } from './keystore.ts';
+import { createKey, dbPath, keychainDelete, type KeyStoreKind, loadKey, readConfig } from './keystore.ts';
 import { timestamp } from './model.ts';
 import { PaiNode } from './node.ts';
 import { Owner } from './owner.ts';
@@ -54,11 +55,25 @@ export function restoreNode(home: string, keyStore: KeyStoreKind, backupPath: st
   const key = backupKeyOf(secrets);
   const { archive } = decodeBackup(bytes, key);
   sodium.memzero(key);
-  const opened = open(home, createKey(home, keyStore, timestamp(Date.now()), env));
-  opened.owner.adoptIdentity(secrets);
-  const summary = restoreArchive(opened.store, archive);
-  opened.node.audit('user', 'owner.restore', [], 'ok', { backup_created_at: header.created_at, ...summary });
-  return { ...opened, header, summary };
+  if (archive.user_id !== secrets.user_id) throw new BackupError('The backup holds another identity than its header says.');
+  // From here on files are created. If anything fails, remove exactly what was created, so the
+  // restore can be tried again. That is only safe if none of these files was there before.
+  const created = ['node.db', 'node.db-wal', 'node.db-shm', 'node.key', 'node.key.sealed', 'config.json'];
+  const stray = created.find((name) => existsSync(join(home, name)));
+  if (stray) throw new BackupError(`${join(home, stray)} already exists. Restore into a new, empty home.`);
+  let opened: OpenNode | undefined;
+  try {
+    opened = open(home, createKey(home, keyStore, timestamp(Date.now()), env));
+    opened.owner.adoptIdentity(secrets);
+    const summary = restoreArchive(opened.store, archive);
+    opened.node.audit('user', 'owner.restore', [], 'ok', { backup_created_at: header.created_at, ...summary });
+    return { ...opened, header, summary };
+  } catch (err) {
+    try { opened?.store.close(); } catch { /* already closed */ }
+    for (const name of created) rmSync(join(home, name), { force: true });
+    if (keyStore === 'keychain') keychainDelete(home);
+    throw err;
+  }
 }
 
 /** Opens an existing node. Throws NotInitializedError, or NodeLockedError if the key is not available. */

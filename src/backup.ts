@@ -11,6 +11,8 @@
 //   repeated: <4-byte big-endian length> <ciphertext chunk>     (the last chunk carries TAG_FINAL)
 //
 // The plaintext is the UTF-8 JSON of a BackupArchive, cut into 64 KiB chunks.
+// Every chunk is authenticated together with the header line (without its
+// newline) as additional data, so the header cannot be altered or swapped.
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { sodium, utf8 } from './crypto.ts';
@@ -103,11 +105,12 @@ function u32(n: number): Uint8Array {
 export function encodeBackup(header: BackupHeader, archive: BackupArchive, backupKey: Uint8Array): Uint8Array {
   const plain = utf8.encode(JSON.stringify(archive));
   const { state, header: streamHeader } = sodium.crypto_secretstream_xchacha20poly1305_init_push(backupKey);
-  const parts: Uint8Array[] = [utf8.encode(JSON.stringify(header) + '\n'), streamHeader];
+  const headerLine = utf8.encode(JSON.stringify(header));
+  const parts: Uint8Array[] = [headerLine, utf8.encode('\n'), streamHeader];
   for (let offset = 0; ; offset += CHUNK_BYTES) {
     const last = offset + CHUNK_BYTES >= plain.length;
     const tag = last ? sodium.crypto_secretstream_xchacha20poly1305_TAG_FINAL : sodium.crypto_secretstream_xchacha20poly1305_TAG_MESSAGE;
-    const ct = sodium.crypto_secretstream_xchacha20poly1305_push(state, plain.subarray(offset, offset + CHUNK_BYTES), null, tag);
+    const ct = sodium.crypto_secretstream_xchacha20poly1305_push(state, plain.subarray(offset, offset + CHUNK_BYTES), headerLine, tag);
     parts.push(u32(ct.length), ct);
     if (last) break;
   }
@@ -134,6 +137,7 @@ export function readBackupHeader(bytes: Uint8Array): { header: BackupHeader; bod
 
 export function decodeBackup(bytes: Uint8Array, backupKey: Uint8Array): { header: BackupHeader; archive: BackupArchive } {
   const { header, bodyOffset } = readBackupHeader(bytes);
+  const headerLine = bytes.subarray(0, bodyOffset - 1);
   const damaged = new BackupError('The backup cannot be decrypted: it is damaged, incomplete, or was written under another key.');
   if (bytes.length < bodyOffset + STREAM_HEADER_BYTES) throw damaged;
   const state = sodium.crypto_secretstream_xchacha20poly1305_init_pull(bytes.subarray(bodyOffset, bodyOffset + STREAM_HEADER_BYTES), backupKey);
@@ -147,7 +151,7 @@ export function decodeBackup(bytes: Uint8Array, backupKey: Uint8Array): { header
     if (length > MAX_CHUNK_CIPHERTEXT || at + length > bytes.length) throw damaged;
     let pulled: { message: Uint8Array; tag: number } | false;
     try {
-      pulled = sodium.crypto_secretstream_xchacha20poly1305_pull(state, bytes.subarray(at, at + length), null) as { message: Uint8Array; tag: number } | false;
+      pulled = sodium.crypto_secretstream_xchacha20poly1305_pull(state, bytes.subarray(at, at + length), headerLine) as { message: Uint8Array; tag: number } | false;
     } catch {
       throw damaged;
     }
@@ -168,6 +172,7 @@ export function decodeBackup(bytes: Uint8Array, backupKey: Uint8Array): { header
     throw new BackupError('The backup decrypts, but its archive is not JSON.');
   }
   checkArchive(archive);
+  if (archive.created_at !== header.created_at) throw new BackupError('The backup header does not belong to its contents.');
   return { header, archive };
 }
 

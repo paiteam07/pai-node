@@ -6,7 +6,7 @@
 // XChaCha20-Poly1305 sealed blobs, each bound to its table and row id.
 import { chmodSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import { blake2b, type DerivedKeys, open, seal } from './crypto.ts';
+import { b64u, blake2b, type DerivedKeys, open, seal } from './crypto.ts';
 import type { AuditEntry, ForgetRequest, Grant, MemoryInternal, MemoryRecord, Principal, Status, Tombstone, Memory } from './model.ts';
 import { slotName, timestamp } from './model.ts';
 
@@ -64,13 +64,26 @@ interface MemoryRow {
   sealed: Uint8Array;
 }
 
-type SealedMemory = { memory: Memory; internal: MemoryInternal } | { tombstone: Tombstone };
+// The lineage is sealed with the record, and the status is part of the memory, so the plaintext
+// index columns can be checked against what was sealed.
+type SealedMemory = { memory: Memory; internal: MemoryInternal; lineage?: string } | { tombstone: Tombstone; lineage?: string };
 
 export type StoredMemory = ({ kind: 'memory' } & MemoryRecord) | { kind: 'tombstone'; tombstone: Tombstone; lineage: string };
 
 export class WrongKeyError extends Error {
   constructor() {
     super('The database key does not open this store');
+  }
+}
+
+/**
+ * A plaintext index column disagrees with the sealed record it belongs to.
+ * Someone edited the database file without the key (for example to move a
+ * grant to another agent or to mark a quarantined item accepted).
+ */
+export class TamperedError extends Error {
+  constructor(what: string) {
+    super(`The store was modified outside the node: ${what}`);
   }
 }
 
@@ -163,13 +176,19 @@ export class Store {
   // ---- principals ---------------------------------------------------------
 
   private principalFromRow(row: { id: string; key_hash: Uint8Array | null; sealed: Uint8Array }): Principal {
-    const p = open<Omit<Principal, 'id' | 'has_key'>>(this.keys.record, `principals:${row.id}`, row.sealed);
+    const { key_hash: sealedHash, ...p } = open<Omit<Principal, 'id' | 'has_key'> & { key_hash?: string | null }>(this.keys.record, `principals:${row.id}`, row.sealed);
+    // The client key hash is sealed with the principal, so a hash cannot be planted on another agent's row.
+    if (sealedHash !== undefined && (sealedHash === null ? row.key_hash !== null : row.key_hash === null || b64u(row.key_hash) !== sealedHash)) {
+      throw new TamperedError('a client key hash does not belong to its agent');
+    }
     return { ...p, id: row.id, has_key: row.key_hash !== null };
   }
 
+  /** Writes a principal. `keyHash` sets or (with null) removes the client key hash; leave it out to keep the current one. */
   putPrincipal(p: Principal, keyHash?: Uint8Array | null): void {
     const { id, has_key: _hasKey, ...rest } = p;
-    const sealed = seal(this.keys.record, `principals:${id}`, rest);
+    const hash = keyHash !== undefined ? keyHash : ((this.db.prepare('SELECT key_hash FROM principals WHERE id = ?').get(id) as { key_hash: Uint8Array | null } | undefined)?.key_hash ?? null);
+    const sealed = seal(this.keys.record, `principals:${id}`, { ...rest, key_hash: hash === null ? null : b64u(hash) });
     if (keyHash === undefined) {
       this.db.prepare('UPDATE principals SET sealed = ? WHERE id = ?').run(sealed, id);
     } else {
@@ -205,16 +224,23 @@ export class Store {
       .run(g.id, g.principal, seal(this.keys.record, `grants:${g.id}`, g));
   }
 
+  private grantFromRow(row: { id: string; principal: string; sealed: Uint8Array }): Grant {
+    const grant = open<Grant>(this.keys.record, `grants:${row.id}`, row.sealed);
+    // The principal is sealed inside the grant, so a grant cannot be moved to another agent.
+    if (grant.id !== row.id || grant.principal !== row.principal) throw new TamperedError('a grant does not belong to its row');
+    return grant;
+  }
+
   getGrant(id: string): Grant | undefined {
-    const row = this.db.prepare('SELECT id, sealed FROM grants WHERE id = ?').get(id) as { id: string; sealed: Uint8Array } | undefined;
-    return row ? open<Grant>(this.keys.record, `grants:${row.id}`, row.sealed) : undefined;
+    const row = this.db.prepare('SELECT id, principal, sealed FROM grants WHERE id = ?').get(id) as { id: string; principal: string; sealed: Uint8Array } | undefined;
+    return row ? this.grantFromRow(row) : undefined;
   }
 
   listGrants(principal?: string): Grant[] {
     const rows = (principal
-      ? this.db.prepare('SELECT id, sealed FROM grants WHERE principal = ? ORDER BY rowid').all(principal)
-      : this.db.prepare('SELECT id, sealed FROM grants ORDER BY rowid').all()) as { id: string; sealed: Uint8Array }[];
-    return rows.map((r) => open<Grant>(this.keys.record, `grants:${r.id}`, r.sealed));
+      ? this.db.prepare('SELECT id, principal, sealed FROM grants WHERE principal = ? ORDER BY rowid').all(principal)
+      : this.db.prepare('SELECT id, principal, sealed FROM grants ORDER BY rowid').all()) as { id: string; principal: string; sealed: Uint8Array }[];
+    return rows.map((r) => this.grantFromRow(r));
   }
 
   deleteGrant(id: string): boolean {
@@ -229,6 +255,9 @@ export class Store {
 
   private fromRow(row: MemoryRow): StoredMemory {
     const sealed = open<SealedMemory>(this.keys.record, `memories:${row.id}`, row.sealed);
+    const status = 'tombstone' in sealed ? 'forgotten' : sealed.memory.status;
+    // The status and lineage columns only index what is sealed; a row whose columns say otherwise was edited.
+    if (status !== row.status || (sealed.lineage !== undefined && sealed.lineage !== row.lineage)) throw new TamperedError('a memory row does not match its sealed record');
     if ('tombstone' in sealed) return { kind: 'tombstone', tombstone: sealed.tombstone, lineage: row.lineage };
     return { kind: 'memory', memory: sealed.memory, internal: sealed.internal, lineage: row.lineage };
   }
@@ -241,19 +270,19 @@ export class Store {
       `INSERT INTO memories (id, status, lineage, source_id, slot_idx, updated_at_ms, sealed) VALUES (?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (id) DO UPDATE SET status = excluded.status, lineage = excluded.lineage, source_id = excluded.source_id,
          slot_idx = excluded.slot_idx, updated_at_ms = excluded.updated_at_ms, sealed = excluded.sealed`,
-    ).run(m.id, m.status, rec.lineage, m.source.id, slotIdx, Date.parse(m.updated_at), seal(this.keys.record, `memories:${m.id}`, { memory: m, internal: rec.internal }));
+    ).run(m.id, m.status, rec.lineage, m.source.id, slotIdx, Date.parse(m.updated_at), seal(this.keys.record, `memories:${m.id}`, { memory: m, internal: rec.internal, lineage: rec.lineage }));
   }
 
   /** Replaces a memory with its tombstone: every caller-supplied field is erased (spec 3.5). */
   putTombstone(t: Tombstone, lineage: string): void {
     this.db.prepare('UPDATE memories SET status = ?, source_id = NULL, slot_idx = NULL, updated_at_ms = ?, sealed = ?, lineage = ? WHERE id = ?')
-      .run('forgotten', Date.parse(t.updated_at), seal(this.keys.record, `memories:${t.id}`, { tombstone: t }), lineage, t.id);
+      .run('forgotten', Date.parse(t.updated_at), seal(this.keys.record, `memories:${t.id}`, { tombstone: t, lineage }), lineage, t.id);
   }
 
   /** Inserts a tombstone that has no live row here yet. Used when restoring a backup. */
   insertTombstone(t: Tombstone, lineage: string): void {
     this.db.prepare('INSERT INTO memories (id, status, lineage, source_id, slot_idx, updated_at_ms, sealed) VALUES (?, ?, ?, NULL, NULL, ?, ?)')
-      .run(t.id, 'forgotten', lineage, Date.parse(t.updated_at), seal(this.keys.record, `memories:${t.id}`, { tombstone: t }));
+      .run(t.id, 'forgotten', lineage, Date.parse(t.updated_at), seal(this.keys.record, `memories:${t.id}`, { tombstone: t, lineage }));
   }
 
   /** Every stored row, live memories and tombstones, in the order they were first written. */
@@ -313,22 +342,24 @@ export class Store {
       .run(r.id, r.memory_id, r.principal, Date.parse(r.created_at), seal(this.keys.record, `forget_requests:${r.id}`, r));
   }
 
-  private forgetRequestFromRow(row: { id: string; sealed: Uint8Array }): ForgetRequest {
-    return open<ForgetRequest>(this.keys.record, `forget_requests:${row.id}`, row.sealed);
+  private forgetRequestFromRow(row: { id: string; memory_id: string; principal: string; sealed: Uint8Array }): ForgetRequest {
+    const request = open<ForgetRequest>(this.keys.record, `forget_requests:${row.id}`, row.sealed);
+    if (request.memory_id !== row.memory_id || request.principal !== row.principal) throw new TamperedError('a forget request does not match its row');
+    return request;
   }
 
   getForgetRequest(id: string): ForgetRequest | undefined {
-    const row = this.db.prepare('SELECT id, sealed FROM forget_requests WHERE id = ?').get(id) as any;
+    const row = this.db.prepare('SELECT id, memory_id, principal, sealed FROM forget_requests WHERE id = ?').get(id) as any;
     return row ? this.forgetRequestFromRow(row) : undefined;
   }
 
   findForgetRequest(memoryId: string, principal: string): ForgetRequest | undefined {
-    const row = this.db.prepare('SELECT id, sealed FROM forget_requests WHERE memory_id = ? AND principal = ?').get(memoryId, principal) as any;
+    const row = this.db.prepare('SELECT id, memory_id, principal, sealed FROM forget_requests WHERE memory_id = ? AND principal = ?').get(memoryId, principal) as any;
     return row ? this.forgetRequestFromRow(row) : undefined;
   }
 
   listForgetRequests(): ForgetRequest[] {
-    return (this.db.prepare('SELECT id, sealed FROM forget_requests ORDER BY rowid').all() as any[]).map((r) => this.forgetRequestFromRow(r));
+    return (this.db.prepare('SELECT id, memory_id, principal, sealed FROM forget_requests ORDER BY rowid').all() as any[]).map((r) => this.forgetRequestFromRow(r));
   }
 
   deleteForgetRequest(id: string): void {

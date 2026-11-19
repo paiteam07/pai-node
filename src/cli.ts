@@ -397,7 +397,12 @@ async function main(): Promise<void> {
       case 'queue list': {
         const q = owner.queue();
         out(`Waiting for you: ${q.pending.length}`);
-        for (const r of q.pending) out(describeMemory(r.memory, [`reasons: ${(r.internal.reasons ?? []).join(', ')}`, r.internal.suggested_category ? `suggested category: ${r.internal.suggested_category}` : undefined].filter(Boolean) as string[]));
+        for (const r of q.pending) {
+          out(describeMemory(r.memory, [`reasons: ${(r.internal.reasons ?? []).join(', ')}`, r.internal.suggested_category ? `suggested category: ${r.internal.suggested_category}` : undefined].filter(Boolean) as string[]));
+          // Looked up now, not when the proposal arrived: this is what approving it would replace.
+          const old = owner.wouldReplace(r);
+          if (old) out(`    approving it replaces ${old.id}${old.confirmed ? ' (confirmed by you)' : ''}: "${old.content}" · from ${old.source.name}`);
+        }
         out(`\nQuarantined: ${q.quarantined.length}`);
         for (const r of q.quarantined) out(describeMemory(r.memory, [`reasons: ${(r.internal.reasons ?? []).join(', ')}`]));
         out(`\nForget requests: ${q.forgets.length}`);
@@ -409,9 +414,12 @@ async function main(): Promise<void> {
         }
         break;
       }
-      case 'queue approve':
-        out(`Accepted:\n${describeMemory(owner.approve(need(rest[0], 'the memory id'), { category: flags.category }))}`);
+      case 'queue approve': {
+        const approved = owner.approve(need(rest[0], 'the memory id'), { category: flags.category });
+        out(`Accepted:\n${describeMemory(approved)}`);
+        if (approved.supersedes) out(`    It replaced ${approved.supersedes}, which is now in the history.`);
         break;
+      }
       case 'queue reject':
         owner.reject(need(rest[0], 'the memory id'));
         out('Rejected and deleted.');

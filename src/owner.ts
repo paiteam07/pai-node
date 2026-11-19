@@ -2,7 +2,7 @@
 // adding agents and grants (6.2, 7.5), the pending and quarantine queues (9.6),
 // forgetting, history (3.6), export and import (chapter 10), and the audit log (6.7).
 import { resolve } from 'node:path';
-import { type BackupFile, type BackupHeader, buildArchive, encodeBackup, listBackupFiles, rotateBackups, writeBackupFile } from './backup.ts';
+import { type BackupFile, type BackupHeader, buildArchive, checkArchive, encodeBackup, listBackupFiles, rotateBackups, writeBackupFile } from './backup.ts';
 import { b64u, blake2b, constantTimeEqual, fromB64u, passphraseKey, PWHASH_MEMLIMIT, PWHASH_OPSLIMIT, randomBytes, sodium, utf8 } from './crypto.ts';
 import { backupKeyOf, deriveIdentity, formatRecoveryKey, type Identity, type IdentitySecrets, parseRecoveryKey, publicIdentity } from './identity.ts';
 import { ToolError } from './errors.ts';
@@ -17,7 +17,7 @@ import {
   type AutoAccept, categoryFloor, filterMatches, isKnownFilter, isRestrictedCategory, isValidCategory, maxSensitivity, parseFilter, rank,
   SENSITIVITIES, type Sensitivity, topSegment,
 } from './taxonomy.ts';
-import { registeredSlots, validateWith } from './validate.ts';
+import { checkArguments, registeredSlots, validateWith } from './validate.ts';
 
 export class OwnerError extends Error {}
 
@@ -254,11 +254,26 @@ export class Owner {
 
   /** Approves a pending proposal. The owner may file it under another category, such as the suggested one. */
   approve(id: string, opts: { category?: string } = {}): Memory {
-    const rec = this.requireWaiting(id, 'pending');
-    if (opts.category !== undefined && opts.category !== rec.memory.category) this.refile(rec, opts.category);
-    this.node.acceptRecord(rec, true);
+    // Read and write in one transaction: an agent's conversation may be answering the same item right now.
+    const memory = this.store.tx(() => {
+      const rec = this.requireWaiting(id, 'pending');
+      if (opts.category !== undefined && opts.category !== rec.memory.category) this.refile(rec, opts.category);
+      this.node.acceptRecord(rec, true);
+      return rec.memory;
+    });
     this.node.audit(OWNER, 'owner.approve', [id], 'accepted');
-    return rec.memory;
+    return memory;
+  }
+
+  /**
+   * The memory a waiting proposal would replace if it were accepted now: the
+   * current holder of its slot, or the memory it names with `replaces`.
+   * Looked up live, since the slot may have changed since the proposal came in.
+   */
+  wouldReplace(rec: MemoryRecord): Memory | undefined {
+    const m = rec.memory;
+    const holder = m.key !== undefined ? this.store.getSlot(m.category, m.key) : rec.internal.target ? this.store.getMemory(rec.internal.target) : undefined;
+    return holder && holder.memory.status === 'accepted' && holder.memory.id !== m.id ? holder.memory : undefined;
   }
 
   private refile(rec: MemoryRecord, category: string): void {
@@ -276,22 +291,29 @@ export class Owner {
 
   /** Rejects a pending proposal. It is deleted, with no tombstone (spec 3.3). */
   reject(id: string): void {
-    this.requireWaiting(id, 'pending');
-    this.store.deleteMemory(id);
+    this.store.tx(() => {
+      this.requireWaiting(id, 'pending');
+      this.store.deleteMemory(id);
+    });
     this.node.audit(OWNER, 'owner.reject', [id], 'deleted');
   }
 
   /** Releases a quarantined item: it is accepted, with confirmed set (spec 9.6). */
   release(id: string): Memory {
-    const rec = this.requireWaiting(id, 'quarantined');
-    this.node.acceptRecord(rec, true);
+    const memory = this.store.tx(() => {
+      const rec = this.requireWaiting(id, 'quarantined');
+      this.node.acceptRecord(rec, true);
+      return rec.memory;
+    });
     this.node.audit(OWNER, 'owner.release', [id], 'accepted');
-    return rec.memory;
+    return memory;
   }
 
   discard(id: string): void {
-    this.requireWaiting(id, 'quarantined');
-    this.store.deleteMemory(id);
+    this.store.tx(() => {
+      this.requireWaiting(id, 'quarantined');
+      this.store.deleteMemory(id);
+    });
     this.node.audit(OWNER, 'owner.discard', [id], 'deleted');
   }
 
@@ -302,18 +324,22 @@ export class Owner {
   }
 
   approveForget(requestId: string): string[] {
-    const req = this.requireForgetRequest(requestId);
-    const rec = this.store.getMemory(req.memory_id);
-    this.store.deleteForgetRequest(requestId);
-    if (!rec) return [];
-    const ids = this.node.forgetRecord(rec, OWNER, 'owner_confirmed', false);
-    this.node.audit(OWNER, 'owner.forget.approve', ids, 'forgotten', { requested_by: req.principal });
+    const { req, ids } = this.store.tx(() => {
+      const req = this.requireForgetRequest(requestId);
+      const rec = this.store.getMemory(req.memory_id);
+      this.store.deleteForgetRequest(requestId);
+      return { req, ids: rec ? this.node.forgetRecord(rec, OWNER, 'owner_confirmed', false) : [] };
+    });
+    if (ids.length > 0) this.node.audit(OWNER, 'owner.forget.approve', ids, 'forgotten', { requested_by: req.principal });
     return ids;
   }
 
   rejectForget(requestId: string): void {
-    const req = this.requireForgetRequest(requestId);
-    this.store.deleteForgetRequest(requestId);
+    const req = this.store.tx(() => {
+      const req = this.requireForgetRequest(requestId);
+      this.store.deleteForgetRequest(requestId);
+      return req;
+    });
     this.node.audit(OWNER, 'owner.forget.reject', [req.memory_id], 'kept', { requested_by: req.principal });
   }
 
@@ -356,6 +382,9 @@ export class Owner {
    * statement is quarantined unless the owner passes `force`.
    */
   addMemory(input: ProposalInput, opts: { force?: boolean } = {}): ProposeResult {
+    // The same argument schema as memory_propose: a memory the schema would refuse must not get in
+    // through the owner's door either (it could not be exported, backed up or sent to a device).
+    checkArguments('memory_propose', input);
     let result = this.node.submit(input, { source: { kind: 'user', id: OWNER, name: 'User' }, trust: { kind: 'owner' } });
     if (result.status === 'quarantined' && opts.force) {
       this.release(result.id);
@@ -367,26 +396,31 @@ export class Owner {
 
   /** Marks an accepted memory as confirmed by the owner (spec 3.2). */
   confirm(id: string): Memory {
-    const rec = this.getMemory(id);
-    if (rec.memory.status !== 'accepted') throw new OwnerError('Only an accepted memory can be confirmed.');
-    rec.memory.confirmed = true;
-    rec.memory.updated_at = this.nowIso();
-    this.store.putMemory(rec);
-    this.node.audit(OWNER, 'owner.memory.confirm', [rec.memory.id], 'ok');
-    return rec.memory;
+    const memory = this.store.tx(() => {
+      const rec = this.getMemory(id);
+      if (rec.memory.status !== 'accepted') throw new OwnerError('Only an accepted memory can be confirmed.');
+      rec.memory.confirmed = true;
+      rec.memory.updated_at = this.nowIso();
+      this.store.putMemory(rec);
+      return rec.memory;
+    });
+    this.node.audit(OWNER, 'owner.memory.confirm', [memory.id], 'ok');
+    return memory;
   }
 
   /** Forgets a memory and its whole history. A waiting proposal is simply deleted. */
   forget(idOrSlot: string): { forgotten: string[]; deleted: boolean } {
-    const rec = this.getMemory(idOrSlot);
-    if (rec.memory.status === 'pending' || rec.memory.status === 'quarantined') {
-      this.store.deleteMemory(rec.memory.id);
-      this.node.audit(OWNER, 'owner.memory.forget', [rec.memory.id], 'deleted');
-      return { forgotten: [], deleted: true };
-    }
-    const ids = this.node.forgetRecord(rec, OWNER, 'owner', false);
-    this.node.audit(OWNER, 'owner.memory.forget', ids, 'forgotten');
-    return { forgotten: ids, deleted: false };
+    const done = this.store.tx(() => {
+      const rec = this.getMemory(idOrSlot);
+      if (rec.memory.status === 'pending' || rec.memory.status === 'quarantined') {
+        this.store.deleteMemory(rec.memory.id);
+        return { forgotten: [] as string[], deleted: true, ids: [rec.memory.id] };
+      }
+      const ids = this.node.forgetRecord(rec, OWNER, 'owner', false);
+      return { forgotten: ids, deleted: false, ids };
+    });
+    this.node.audit(OWNER, 'owner.memory.forget', done.ids, done.deleted ? 'deleted' : 'forgotten');
+    return { forgotten: done.forgotten, deleted: done.deleted };
   }
 
   // ---- export (spec 10.1) ------------------------------------------------------
@@ -612,7 +646,10 @@ export class Owner {
     const now = this.node.now();
     const createdAt = timestamp(now);
     const header: BackupHeader = { format: 'pai-backup', v: PROTOCOL_VERSION, fp: secrets.fingerprint, created_at: createdAt };
-    const archive = buildArchive(this.store, publicIdentity(secrets), createdAt);
+    // One consistent snapshot, checked against the protocol's schemas before it is written:
+    // a backup that could not be restored must fail now, not on the day it is needed.
+    const archive = this.store.tx(() => buildArchive(this.store, publicIdentity(secrets), createdAt));
+    checkArchive(archive);
     const key = backupKeyOf(secrets);
     const bytes = encodeBackup(header, archive, key);
     sodium.memzero(key);
@@ -647,21 +684,25 @@ export class Owner {
   sweep(opts: { expiredAfterDays?: number; auditDays?: number } = {}): { proposals: number; forget_requests: number; expired: number; audit: number } {
     const now = this.node.now();
     const cutoff = now - LIMITS.queueRetentionMs;
-    const proposals = this.store.staleProposalIds(cutoff);
-    for (const id of proposals) this.store.deleteMemory(id);
-    const requests = this.store.staleForgetRequestIds(cutoff);
-    for (const id of requests) this.store.deleteForgetRequest(id);
     const expiredCutoff = now - (opts.expiredAfterDays ?? 30) * DAY;
-    let expired = 0;
-    for (const rec of this.store.listByStatus('accepted')) {
-      if (rec.memory.valid_until !== undefined && Date.parse(rec.memory.valid_until) <= expiredCutoff) {
-        expired += this.node.forgetRecord(rec, 'node', 'expired').length;
+    // In one transaction, so an item an agent or the owner is acting on is seen either before or after, never halfway.
+    const done = this.store.tx(() => {
+      const proposals = this.store.staleProposalIds(cutoff);
+      for (const id of proposals) this.store.deleteMemory(id);
+      const requests = this.store.staleForgetRequestIds(cutoff);
+      for (const id of requests) this.store.deleteForgetRequest(id);
+      let expired = 0;
+      for (const rec of this.store.listByStatus('accepted')) {
+        if (rec.memory.valid_until !== undefined && Date.parse(rec.memory.valid_until) <= expiredCutoff) {
+          expired += this.node.forgetRecord(rec, 'node', 'expired').length;
+        }
       }
-    }
-    const audit = this.store.pruneAudit(now - Math.max(90, opts.auditDays ?? 400) * DAY);
-    this.node.audit(OWNER, 'owner.sweep', [], 'ok', { proposals: proposals.length, forget_requests: requests.length, expired, audit });
-    this.store.setSetting('last_sweep_ms', now);
-    return { proposals: proposals.length, forget_requests: requests.length, expired, audit };
+      const audit = this.store.pruneAudit(now - Math.max(90, opts.auditDays ?? 400) * DAY);
+      this.store.setSetting('last_sweep_ms', now);
+      return { proposals: proposals.length, forget_requests: requests.length, expired, audit };
+    });
+    this.node.audit(OWNER, 'owner.sweep', [], 'ok', done);
+    return done;
   }
 
   /** Runs the housekeeping if it has not run in the past day. The server calls this when it starts. */
