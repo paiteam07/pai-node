@@ -222,6 +222,10 @@ function serverCommand() {
   return { command: process.execPath, args: [fileURLToPath(new URL('dist/cli.js', nodeRoot)), 'serve'], env: { ELECTRON_RUN_AS_NODE: '1' } };
 }
 
+// A test run keeps its own profile folder. Otherwise it would share the single-instance lock with the
+// owner's running app, and a second instance that cannot take the lock never becomes ready.
+if (selfTest) app.setPath('userData', join(selfTest, 'user-data'));
+
 if (!app.requestSingleInstanceLock() && !selfTest) {
   app.quit();
 } else {
