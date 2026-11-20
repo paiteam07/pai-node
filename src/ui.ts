@@ -244,7 +244,7 @@ export async function startUi(opts: UiOptions): Promise<RunningUi> {
       mode: invite.mode,
       state: invite.state,
       exp: invite.exp,
-      ...(shown.qr && { qr: qrMatrix(shown.qr), qr_text: shown.qr }),
+      ...(shown.qr && { qr: qrMatrix(shown.qr) }),
       ...(shown.code && { code: shown.code }),
       ...(r && {
         request: {

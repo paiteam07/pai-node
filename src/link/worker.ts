@@ -135,6 +135,7 @@ export class LinkWorker {
         this.lastSyncMs = now;
         this.link.skipStaleGaps();
         report.queued = this.link.sync();
+        if (this.link.syncFailures > 0) this.opts.log?.(`link: ${this.link.syncFailures} device(s) could not be brought up to date`);
       }
       if (now - this.lastPruneMs >= 3_600_000) {
         this.lastPruneMs = now;

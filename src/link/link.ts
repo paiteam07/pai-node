@@ -55,6 +55,8 @@ export const LINK_LIMITS = {
   /** Room left in an envelope for the message wrapper and signature when filling it with memories. */
   messageOverheadBytes: 2048,
   tombstoneIdsPerMessage: 1000,
+  /** The largest memory, in its agent view, that is sent to a device. */
+  memoryBytes: 32 * 1024,
 } as const;
 
 export class LinkError extends Error {}
@@ -634,14 +636,25 @@ export class Link {
    */
   sync(): number {
     if (!this.config()) return 0;
-    return this.store.tx(() => {
-      const now = this.node.now();
-      const accepted = this.store.listByStatus('accepted').map((r) => r.memory).filter((m) => !isExpired(m, now));
-      let queued = 0;
-      for (const p of this.owner.listDevices()) queued += this.syncDevice(p, accepted);
-      return queued;
-    });
+    const now = this.node.now();
+    const accepted = this.store.listByStatus('accepted').map((r) => r.memory).filter((m) => !isExpired(m, now));
+    let queued = 0;
+    this.syncFailures = 0;
+    for (const p of this.owner.listDevices()) {
+      // One transaction per device: either everything queued for it is recorded as sent, or nothing is.
+      // A device whose state cannot be brought up to date must not hold back the others.
+      try {
+        queued += this.store.tx(() => this.syncDevice(this.requireDevice(p.id), accepted));
+      } catch (err) {
+        if (!(err instanceof LinkError)) throw err;
+        this.syncFailures++;
+      }
+    }
+    return queued;
   }
+
+  /** How many devices the last sync() could not bring up to date. */
+  syncFailures = 0;
 
   private syncDevice(p: Principal, accepted: Memory[]): number {
     const st = this.stream(p.id);
@@ -658,7 +671,11 @@ export class Link {
       const view = this.node.view(m);
       let stamp: string;
       try {
-        stamp = b64u(sodium.crypto_generichash(16, canonicalize(view), null));
+        const canonical = canonicalize(view);
+        // The write checks keep a memory far below this. A record that came in another way, for
+        // example from another implementation's backup, is not sent if it could not fit an envelope.
+        if (Buffer.byteLength(canonical) > LINK_LIMITS.memoryBytes) continue;
+        stamp = b64u(sodium.crypto_generichash(16, canonical, null));
       } catch {
         // A memory that cannot be put in canonical form cannot be signed, so it cannot be sent. The
         // write checks refuse such text; this guards records written before they did.

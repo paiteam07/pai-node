@@ -302,15 +302,9 @@ export class PaiDevice {
       if (!matches('pairRequest', request)) throw new DeviceError('The device profile or the requested access is not valid.');
 
       const client = this.relay(relayUrl);
-      await client.createInbox(inbox, sign);
-      try {
-        await client.deliver(invite.inbox, sealEnvelope(JSON.stringify(request), fromB64u(invite.node_enc_pk)));
-      } catch (err) {
-        // An invitation is good for one request; its inbox is deleted once the node has one (spec 7.4).
-        if (err instanceof RelayError && err.status === 404) throw new DeviceError('This invitation was already used or has run out. Ask for a new one.');
-        throw err;
-      }
-      this.inboxReady = true;
+      const before = this.state;
+      // The keys are stored before the request goes out. If they were lost between the two, the owner
+      // could approve a device that can never read the answer.
       this.state = {
         ...fresh(),
         keys: { sign_pk: b64u(sign.publicKey), sign_sk: b64u(sign.privateKey), enc_pk: b64u(enc.publicKey), enc_sk: b64u(enc.privateKey) },
@@ -318,6 +312,22 @@ export class PaiDevice {
         pairing: { invite, requested: structuredClone(opts.request), started_ms: now, request_hash: requestHash(request) },
       };
       await this.opts.storage.save(this.state);
+      try {
+        await client.createInbox(inbox, sign);
+        await client.deliver(invite.inbox, sealEnvelope(JSON.stringify(request), fromB64u(invite.node_enc_pk)));
+      } catch (err) {
+        // The relay refused: nothing was accepted, so go back to how things were. If it merely could
+        // not be reached, the request may still have arrived; the device then stays in the waiting
+        // state, and a later sync() finds the answer or gives up after a day.
+        if (err instanceof RelayError && err.status >= 400 && err.status < 500) {
+          this.state = before;
+          await this.opts.storage.save(this.state);
+          // An invitation is good for one request; its inbox is deleted once the node has one (spec 7.4).
+          if (err.status === 404) throw new DeviceError('This invitation was already used or has run out. Ask for a new one.');
+        }
+        throw err;
+      }
+      this.inboxReady = true;
     });
   }
 
