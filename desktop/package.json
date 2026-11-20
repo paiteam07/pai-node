@@ -1,0 +1,19 @@
+{
+  "name": "pai-desktop",
+  "productName": "PAI",
+  "version": "0.1.0",
+  "description": "The PAI home node as a desktop app: its interface in a window, a menu bar item and notifications.",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "main": "main.mjs",
+  "devDependencies": {
+    "@electron/packager": "^20.3.0",
+    "electron": "^45.4.1"
+  },
+  "scripts": {
+    "start": "electron .",
+    "package": "node scripts/package.mjs",
+    "test": "node --test \"test/*.test.mjs\""
+  }
+}

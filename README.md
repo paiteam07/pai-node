@@ -11,6 +11,7 @@ It implements the local-MCP part of the **Core node** profile of [PAI Protocol 0
 - Memory is encrypted at rest. Forgetting erases every version and leaves a tombstone.
 - A recovery key and daily encrypted backups, so the memory survives losing the machine.
 - An interface in the browser, served to this computer only, for the owner's everyday tasks, in English and Chinese.
+- A desktop app that wraps all of it, so the owner installs one thing: the interface in a window, a menu bar item, notifications, and the runtime that assistants start the node with.
 - An owner command line for everything the protocol gives only to the owner.
 
 **Status:** pre-release, private. License: Apache-2.0.
@@ -125,6 +126,32 @@ How it is kept to you:
 
 The default port is 4724, or any free port if that one is taken; `--port N` picks one, `--no-open` only prints the address.
 
+## The desktop app
+
+`desktop/` is the same node as an app (Electron). It adds no logic: it starts the interface above on a free loopback port and shows it in a window.
+
+- **One install.** The app's own binary is the Node runtime. The launch configuration it gives an assistant points at the app (with `ELECTRON_RUN_AS_NODE=1`), so nobody has to install Node or open a terminal. For that reason keep the app in one place: on a Mac it offers to move itself to Applications on first start.
+- **Menu bar item.** Shows how many items wait for you and opens the Review page. Closing the window keeps the app there, so daily backups go on; quit from the menu.
+- **Notifications** when something new starts to wait for you. They never hold memory content.
+- **The page has no Node access** (sandboxed, context-isolated), cannot open windows or navigate away, and may use one permission: copying to the clipboard.
+- It uses the same home folder as the command line (`~/.pai-node`, or `PAI_NODE_HOME`), so both work on the same node.
+
+Build and run it (after `npm run build` in this folder):
+
+```bash
+cd desktop && npm install
+```
+
+```bash
+npm start
+```
+
+```bash
+npm run package
+```
+
+`npm run package` writes `desktop/build/out/PAI-<platform>-<arch>/` and, on a Mac, a zip next to it. The Mac build is signed ad hoc, which lets it run on the machine that built it; to give it to someone else it must be signed with a Developer ID and notarized, which is not set up. `npm test` in `desktop/` starts the real app with its window hidden; `PAI_DESKTOP_APP=/path/to/binary npm test` runs the same tests against a packaged app. Only macOS on Apple silicon has been built and run.
+
 ## What the owner can do
 
 Run `node dist/cli.js --help` for the full list. In short:
@@ -191,7 +218,8 @@ Stated plainly, so nobody assumes otherwise. This node does **not** yet pass Cor
 - **Change notifications.** No `notifications/tools/list_changed` and no resource subscriptions. Grant changes still apply on the next request. (§5.2.1, §5.9)
 - **Manual bridge, import side.** Importing another assistant's memory export (splitting text into statements and suggesting categories) is not built. (§10.4)
 - **Near-duplicate detection** across wording or languages. Only exact repeats are recognised. (§3.4)
-- **In the interface:** exports, imports, the bridge text and housekeeping are in the command line only. There is no packaged desktop app and there are no notifications: the interface is up only while the `pai-node ui` command runs.
+- **In the interface:** exports, imports, the bridge text and housekeeping are in the command line only. Outside the desktop app there are no notifications, and the interface is up only while the `pai-node ui` command runs.
+- **Desktop app distribution.** No Developer ID signature, notarization, installer or automatic updates; no Windows or Linux build has been made or tried.
 - **Windows** is untested. The keychain key store is macOS only.
 
 ## How it works
@@ -239,6 +267,7 @@ The tests need no build: Node runs the TypeScript sources directly.
 | `test/vectors.test.ts` | The protocol's test vectors: the recovery key derivation, a sealed export, a backup file; the archive against the protocol's schema |
 | `test/mcp.test.ts` | End to end over stdio with the official MCP client, on 2026-07-28 and through the 2025 handshake, including elicitation on both |
 | `test/cli.test.ts` | The owner command line |
+| `desktop/test/app.test.mjs` (run in `desktop/`) | The desktop app, started for real: the setup screen in a page without Node access, the launch configuration as a working MCP server, the count and the notification when something starts to wait |
 | `test/ui.test.ts` | The interface: the token, the `Host` and origin checks, no CORS and no cookies, the page's content security policy; then every owner task through its API, next to an agent process on the same home |
 
 Every tool result and error in the tests is validated against that tool's own output schema.

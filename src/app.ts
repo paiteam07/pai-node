@@ -86,11 +86,13 @@ export function openNode(home: string, env: NodeJS.ProcessEnv = process.env): Op
 export interface ServerCommand {
   command: string;
   args: string[];
+  /** Variables the command needs besides the client key and the home, for example to make a desktop app's own runtime act as Node. */
+  env?: Record<string, string>;
 }
 
 /** The MCP launch configuration the owner pastes into a client, with that agent's client key. */
 export function launchConfig(home: string, clientKey: string, server: ServerCommand): { mcpServers: { pai: { command: string; args: string[]; env: Record<string, string> } } } {
-  return { mcpServers: { pai: { command: server.command, args: server.args, env: { PAI_CLIENT_KEY: clientKey, PAI_NODE_HOME: home } } } };
+  return { mcpServers: { pai: { command: server.command, args: server.args, env: { ...server.env, PAI_CLIENT_KEY: clientKey, PAI_NODE_HOME: home } } } };
 }
 
 export { readConfig };

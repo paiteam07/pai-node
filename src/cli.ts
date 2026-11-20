@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { initNode, launchConfig, type OpenNode, openNode, restoreNode } from './app.ts';
+import { initNode, launchConfig, type OpenNode, openNode, restoreNode, type ServerCommand } from './app.ts';
 import { BackupError } from './backup.ts';
 import { RecoveryKeyError } from './identity.ts';
 import { ToolError } from './errors.ts';
@@ -205,9 +205,10 @@ function describeMemory(m: Memory, extra: string[] = []): string {
   return `${m.id}  ${m.category}${slot}\n    ${m.content}\n    ${facts.join(' · ')}`;
 }
 
-function serverCommand(): { command: string; args: string[] } {
+function serverCommand(): ServerCommand {
   const self = fileURLToPath(import.meta.url);
-  return { command: process.execPath, args: [self, 'serve'] };
+  // Inside the desktop app the runtime is the app's own binary, which acts as Node only when told to.
+  return { command: process.execPath, args: [self, 'serve'], ...(process.versions.electron && { env: { ELECTRON_RUN_AS_NODE: '1' } }) };
 }
 
 function printKey(n: OpenNode, name: string, clientKey: string): void {

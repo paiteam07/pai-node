@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { openNode } from '../src/app.ts';
+import { launchConfig, openNode } from '../src/app.ts';
 import { type RunningUi, startUi } from '../src/ui.ts';
 
 const CLI = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
@@ -213,6 +213,8 @@ describe('the interface: the owner\'s tasks', () => {
     assert.equal(added.agent.name, 'Desk assistant');
     assert.match(added.client_key, /^paik_[A-Za-z0-9_-]{43}$/);
     assert.deepEqual(added.launch.mcpServers.pai, { command: 'node', args: ['cli.js', 'serve'], env: { PAI_CLIENT_KEY: added.client_key, PAI_NODE_HOME: ui.home } });
+    // A desktop runtime's own variables come along; the key and the home cannot be overridden by them.
+    assert.deepEqual(launchConfig('/h', 'paik_k', { command: 'app', args: ['cli.js', 'serve'], env: { ELECTRON_RUN_AS_NODE: '1', PAI_NODE_HOME: '/elsewhere' } }).mcpServers.pai.env, { ELECTRON_RUN_AS_NODE: '1', PAI_CLIENT_KEY: 'paik_k', PAI_NODE_HOME: '/h' });
     let agents = (await get('/api/agents')).agents;
     assert.equal(agents.length, 1);
     assert.deepEqual(agents[0].grants.map((g: any) => g.category), ['profile.*', 'preference.*', 'schedule.*', 'goal.*', 'interest.*']);
