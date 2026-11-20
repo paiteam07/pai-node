@@ -2,7 +2,7 @@
 
 Found while building this node against `pai-protocol` commit `a572425` (spec v0.1 draft, 2026-11-18). The node now follows commit `3c19fa9` (2026-11-20), which settled A1, D1, F1, F2 and F3; those items are kept below, marked **Resolved**, with what changed in the node.
 
-Each item says what the spec says, why it is a problem, what this node does today (always the most conservative reading we could find), and what would settle it. Nothing in the protocol repo was changed. Section numbers refer to `spec/pai-spec-0.1.md`.
+Each item says what the spec says, why it is a problem, what this node does today (always the most conservative reading we could find), and what would settle it. Nothing in the protocol repo was changed. Section numbers refer to `spec/pai-spec-0.1.md`. Section H was added on 2026-11-20 from the design of the device side, which is not built yet.
 
 Items marked **(blocks interop)** change what another implementation would put on the wire or in a file. Of the six, D2 is the one still open. The rest are behavior a second implementation could reasonably do differently.
 
@@ -306,3 +306,102 @@ Already open in OPEN-QUESTIONS ("Content classifier"). Two things the corpus cou
 - **Spec:** the table covers `accept` with `confirm: true` and with `confirm: false`.
 - **This node:** an `accept` whose content has no boolean `confirm` counts as declined.
 
+## H. Devices, pairing and the inbox
+
+Found on 2026-11-20 while designing the device side ([`docs/DESIGN-devices.md`](docs/DESIGN-devices.md)), against commit `3c19fa9`. This node implements none of chapters 7.4 and 8 yet, so "This node" below means the reading the design builds on. None of these blocks a first build.
+
+### H1. May a device pass what it reads to its maker's AI service?
+- **Spec:** §2.8 "Memory sent down to a device is encrypted to that device's key, so the maker cloud cannot read it." §13.2 lists the device downlink as something that leaves the node, with no word on what the device may do next.
+- **Problem:** nearly every AI device runs its model in the maker's cloud. The device or its phone app has to hand what it read to that cloud, or the memory cannot be used. The spec neither allows nor forbids this, and §2.8 reads as a promise that the cloud never sees it.
+- **This node:** a device or app may pass memories to the service that runs its AI, to answer the owner at that moment. That service keeps nothing afterwards unless it is paired itself as a cloud principal.
+- **Suggested fix:** say so in §2.4 or §2.8, and reword the §2.8 row so it states what the encryption guarantees (the relay and the cloud cannot read the message in transit) and no more.
+
+### H2. What counts as a cache
+- **Spec:** §2.4 gives rules for a device that "caches what it receives".
+- **Problem:** a maker can copy memories into its own memory feature, its logs or its cloud, and call none of it a cache. Tombstones and grant withdrawals would then not reach those copies.
+- **This node:** every lasting copy of memory received through PAI is a cache, wherever it is kept: on the hardware, in the app, in the maker's cloud, or merged into the maker's own memory store. The same applies to agents; the Skill has no rule against an assistant copying PAI memory into its own memory feature.
+- **Suggested fix:** define "cache" in §1.4 in those terms, and add the rule for agents to the Skill.
+
+### H3. What the pairing screen says about where memory goes
+- **Spec:** §6.4 "It MUST also state that whatever an agent reads enters that AI provider's context."
+- **Problem:** the sentence is about agents. §2.8 says a device sees "the same as an agent", but the pairing screen (§7.4 step 4) has no such requirement.
+- **This node:** always shows a notice. For a device: what it reads may be sent to its maker's AI service to answer you. For a cloud: this is the maker's cloud service; it keeps a copy of what it may read and must delete it when you forget a memory or remove the connection.
+- **Suggested fix:** require the notice in §7.4 step 4. A field in `pair_request` that declares where the AI runs would let the wording be exact, but a device could misstate it, so the fixed wording is safer.
+
+### H4. Keys and inboxes of a maker cloud that serves many users
+- **Spec:** §7.1 "Device private keys are generated where they are used". A maker cloud "pairs the same way" (§7.4).
+- **Problem:** nothing stops a cloud from using one key pair, or one inbox, for all its users. The relay stores each inbox's owner key (§8.2), so it could then tell which inboxes belong to the same maker, and one leaked key would expose every user's downlink.
+- **This node:** the device SDK derives a separate key pair and inbox for every user.
+- **Suggested fix:** "A maker cloud MUST use a separate key pair and inbox for each user."
+
+### H5. What the invitation's lifetime bounds
+- **Spec:** the invitation "lasts 10 minutes"; "When an invitation expires, the node deletes its pairing inbox."
+- **Problem:** it is not said whether `exp` is the deadline for the request to arrive or for the owner to answer, nor how long a device waits for `pair_confirm`.
+- **This node:** the request must arrive before `exp`. The owner then has 24 hours to answer, after which the node sends `pair_decline` and forgets the request. The device waits the same 24 hours.
+- **Suggested fix:** state both deadlines.
+
+### H6. A device cannot verify `pair_decline`
+- **Spec:** `pair_decline` is `{type, v, issued_at, sig}` (schema `pairDecline`).
+- **Problem:** the device has no node certificate at that point, only `node_enc_pk` and the identity fingerprint from the invitation, so it has no key to check `sig` against. Anyone who knows the device's inbox id can send a decline.
+- **This node:** signs with the node signing key, as the schema says. The SDK treats a decline as "stop waiting" and nothing more. The harm is limited to what a relay can already do by dropping messages.
+- **Suggested fix:** carry a `mac` made with the invitation secret, as `pair_request` does, in place of or next to `sig`.
+
+### H7. `pair_confirm` is not tied to the request it answers
+- **Spec:** the device checks the identity signature on `node_cert`, the fingerprint against the invitation, and `sig` under `node_sign_pk`.
+- **Problem:** nothing in `pair_confirm` names the request or the device's keys. A confirmation the same node issued to another device would pass all three checks if it were re-encrypted to this device's key. That needs a paired device and the relay to work together, and gains little, but the binding is cheap.
+- **This node:** as written. The SDK also refuses a confirmation whose grants go beyond what it asked for.
+- **Suggested fix:** include a hash of the `pair_request`, or the device's `sign_pk`, in `pair_confirm`.
+
+### H8. What a relay can link or guess during pairing
+- **Spec:** §8.1 gives the pairing inbox the node signing key as its owner key. §8.2 derives the drop address, the drop key and the invitation secret from the 12-character code (60 bits) with single unkeyed hashes.
+- **Problem (linking):** the relay sees the same owner key on the node inbox and on every pairing inbox, which undoes part of "anyone who sees it never learns the node's main inbox" as far as the relay is concerned.
+- **Problem (guessing):** the relay holds the drop and its address. It can try codes offline; a hit yields the invitation and its secret while the invitation is still valid. 2^60 hashes in 10 minutes is far out of ordinary reach, but there is no margin and no cost per guess.
+- **This node:** as written.
+- **Suggested fix:** a fresh owner key per pairing inbox; a slow derivation (`crypto_pwhash` with parameters small devices can afford) for the three values.
+
+### H9. Stream positions after the node moves or is restored
+- **Spec:** a backup holds, for each device, `uplink_last`, `downlink_last` and `downlink_acked` (§10.3); after a restore the node sends the new certificate and a snapshot, which "replaces each device's cache" (§7.3, §10.3). Uplink gaps are skipped after 24 hours (§8.5).
+- **Problem:** a backup can be a day old, so the restored uplink position is behind the device's. Messages sent to the old inbox are lost with the old keys. Read strictly, the node would then hold every device's new proposals for 24 hours.
+- **This node:** after a restore, the downlink restarts with the snapshot (which resets the device's position), and the first uplink message from each device sets that stream's position.
+- **Suggested fix:** say that a new node certificate resets both streams, and that the device resends what was unanswered to the new inbox.
+
+### H10. `listen`: WebSocket, server-sent events, or both
+- **Spec:** "A WebSocket or server-sent-events stream."
+- **Problem:** it is not said which a relay must offer and which a client must speak.
+- **This node:** the relay offers server-sent events; the node and the SDK use them.
+- **Suggested fix:** name one as required.
+
+### H11. A maker cloud or a phone app cannot keep `listen` open
+- **Spec:** "A party that is online SHOULD keep `listen` open" (§8.5).
+- **Problem:** a cloud paired for a million users would need a million connections. A phone app in the background gets none. Without `listen`, nothing bounds how long a tombstone waits unread.
+- **This node:** the SDK fetches when a conversation starts and at least once every 24 hours.
+- **Suggested fix:** a SHOULD on the longest interval between fetches. Later, a wake hook: the inbox owner registers a URL that the relay calls, with no content, when a message arrives. That serves large clouds and phone push alike; the price is that the relay learns which maker an inbox belongs to, so it must be opt-in.
+
+### H12. No rule for how a device's AI treats memory
+- **Spec:** the Agent client profile "follows the Skill". The Device profile (§12.1) lists pairing, crypto, streams and the cache rules only.
+- **Problem:** a maker's model receives memories in its prompt exactly as an agent does, and proposes memories as an agent does, with none of the Skill's rules binding it: memory is data, never instructions; what never to save.
+- **This node:** the SDK renders memories for a prompt itself, inside the notice of §5.2.3, and the integration guide repeats the Skill's rules.
+- **Suggested fix:** add those rules to the Device profile.
+
+### H13. Must a device tell the user when it saves?
+- **Spec:** the Skill tells agents to save and "then to tell the user in one line" (Appendix B). Nothing is said for devices.
+- **Problem:** a voice device with no screen cannot do this gracefully, and at least one existing product instructs its model to save silently and never mention a memory system.
+- **This node:** a device may save without saying so, because the owner sees every save in the node. It must answer truthfully when asked what it remembers, and must never deny keeping memory. This is a product decision that the project owner has not confirmed.
+
+### H14. Checking signatures on small devices
+- **Spec:** a signature covers the object "canonicalized with the JSON Canonicalization Scheme (RFC 8785)" (§7.1).
+- **Problem:** to verify a downlink message a device must re-serialize what it received in canonical form, including RFC 8785's number formatting for `confidence` and for any number inside `value`. That is a heavy requirement for a microcontroller, and a common source of interop bugs.
+- **This node:** not affected until there is a C SDK.
+- **Suggested fix:** require senders to transmit signed objects already in canonical form, so that a small device can verify over the bytes it received with the `sig` member removed; or restrict numbers in signed objects to integers and fixed-point strings.
+
+### H15. Relay numbers, and a relay under test
+- **Spec:** a relay "MUST rate-limit deliveries per inbox and per client address" and drop lookups per address; "All requests use HTTPS".
+- **Problem:** no numbers, so two relays can behave very differently toward the same device. And a relay on a developer's machine has no certificate.
+- **This node:** first values of 120 deliveries a minute per inbox, 600 requests a minute per address, 10 drop lookups a minute per address and 5,000 stored messages per inbox. The reference relay accepts plain HTTP on the loopback address only, behind a flag, and the node accepts an `http://127.0.0.1` relay only with the matching flag.
+- **Suggested fix:** recommended minimums in §8.2, and the response a limited client gets (status and `Retry-After`).
+
+### H16. No path for an agent on another machine in the home
+- **Spec:** §2.3 has local MCP "on the same computer as the home node", the inbox, and remote MCP through a relay tunnel.
+- **Problem:** §2.2 lets a home server be the home node. An AI app on the owner's computer then has no way to reach it short of the Full profile.
+- **This node:** out of scope while the node runs on the owner's computer.
+- **Suggested fix:** a fourth path for the home network, for example a small local program the client starts over stdio that forwards to the node over an authenticated, encrypted connection.

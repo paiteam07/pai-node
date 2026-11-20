@@ -213,7 +213,7 @@ Things worth knowing:
 
 Stated plainly, so nobody assumes otherwise. This node does **not** yet pass Core node conformance, and it announces no conformance profile.
 
-- **Devices: none of it.** No relay, no encrypted inbox, no pairing, no device or maker-cloud principals, no downlink (upserts, tombstone delivery, grant updates), no acknowledgement tracking. `devices_notified` is always 0. (§7.4, §8)
+- **Devices: none of it.** No relay, no encrypted inbox, no pairing, no device or maker-cloud principals, no downlink (upserts, tombstone delivery, grant updates), no acknowledgement tracking. `devices_notified` is always 0. (§7.4, §8) The design for this part is in [docs/DESIGN-devices.md](docs/DESIGN-devices.md).
 - **Node certificate and node keys.** The identity key exists but signs nothing yet: there are no node signing or encryption keys, no node certificate, and a restore does not send any device the new certificate and a snapshot. Backups therefore carry `node_cert: null` and no stream state. (§7.1, §7.3 steps 3 to 5)
 - **Identity key rotation.** A leaked recovery key cannot be replaced; the spec has no way to do it either. (§7.6)
 - **Remote MCP** (the Full profile): no Streamable HTTP, tunnel or OAuth. (§6.8)
