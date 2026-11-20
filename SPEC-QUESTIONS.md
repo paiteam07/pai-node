@@ -400,8 +400,14 @@ Found on 2026-11-20 while designing the device side ([`docs/DESIGN-devices.md`](
 - **This node:** first values of 120 deliveries a minute per inbox, 600 requests a minute per address, 10 drop lookups a minute per address and 5,000 stored messages per inbox. The reference relay accepts plain HTTP on the loopback address only, behind a flag, and the node accepts an `http://127.0.0.1` relay only with the matching flag.
 - **Suggested fix:** recommended minimums in §8.2, and the response a limited client gets (status and `Retry-After`).
 
-### H16. No path for an agent on another machine in the home
-- **Spec:** §2.3 has local MCP "on the same computer as the home node", the inbox, and remote MCP through a relay tunnel.
-- **Problem:** §2.2 lets a home server be the home node. An AI app on the owner's computer then has no way to reach it short of the Full profile.
-- **This node:** out of scope while the node runs on the owner's computer.
-- **Suggested fix:** a fourth path for the home network, for example a small local program the client starts over stdio that forwards to the node over an authenticated, encrypted connection.
+### H16. No path for an agent on a computer other than the node's
+- **Spec:** §2.3 has local MCP "on the same computer as the home node", the inbox, and remote MCP through a relay tunnel. §2.2 allows one active home node.
+- **Problem:** a person with the same AI app on two computers, or with the node on a home server, has no way to connect the other machine's apps short of the Full profile.
+- **This node:** a local bridge on the other computer. The AI app starts it over stdio and sees the six tools; underneath it is a paired device of category `computer`, with one pairing per AI app, that serves reads from its cache and sends saves through the inbox. Nothing new goes on the wire.
+- **Suggested fix:** describe this as a fourth row in §2.3, built from the Device profile, so that every implementation behaves the same.
+
+### H17. What the tools answer when a bridge serves them
+- **Spec:** the tool results (§5) assume the node answers at once. A device's `propose` is answered later by a `result` (§8.4), and devices "have no elicitation".
+- **Problem:** a bridge has to give `memory_propose` and `memory_forget` an answer even when the node cannot be reached, and the result shapes have no status for "queued, not yet checked". It is also not said whether search over a cache must rank as the node would, or whether the results must tell the agent how fresh the cache is.
+- **This node:** reads come from the cache. A save waits up to 10 seconds for the node's `result`; after that the tool answers `pending` with a reason saying the proposal is queued for the node, and the real outcome reaches the node's review queue or the cache. Nothing is asked inside the conversation.
+- **Suggested fix:** a reason code for "queued for the node", and a field giving the time of the last sync.

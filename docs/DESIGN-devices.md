@@ -10,7 +10,8 @@
 - Class A uses local MCP. That part is built. What is left is testing with real clients.
 - Classes D and E use the **encrypted inbox** (§8): the node and each device have a mailbox on a relay, and both sides only make outgoing HTTPS requests. No local network path is needed, and nothing has to be opened on the home router.
 - The spec already defines pairing, the mailbox format and the relay API in enough detail to build. It does **not** say where, inside a maker's product, the PAI end point should live. Since almost all AI hardware runs its AI in the maker's cloud, that is the main design choice. This document names three placements (§3) and recommends the maker's cloud as the default for products whose AI is in the cloud.
-- Sixteen spec questions came out of the design (§6). None blocks a first build. Each has a conservative reading we can build on.
+- Seventeen spec questions came out of the design (§6). None blocks a first build. Each has a conservative reading we can build on.
+- An AI app on a **second computer** connects through the same inbox, by way of a small local bridge (§8). No home-network path is needed.
 - Build order (§7): relay → node pairing and inbox → device SDK with a simulated device → a demo with all three classes → the first real integration (the ZIEA gateway) → a public relay → mobile and embedded SDKs.
 
 ## 2. Scope
@@ -221,7 +222,8 @@ Full wording is in [`SPEC-QUESTIONS.md`](../SPEC-QUESTIONS.md), section H. The c
 | H13 | Must a device tell the user when it saves? | May save silently; must never deny keeping memory |
 | H14 | Checking signatures on small devices needs full JSON canonicalization | Not needed until the C SDK |
 | H15 | No numbers for relay rate limits; plain HTTP for a relay under test | The values in §5.1; loopback only, behind a flag |
-| H16 | No path for an agent on another machine in the home | Out of scope now |
+| H16 | No path for an agent on a computer other than the node's | A local bridge that pairs through the inbox (§8) |
+| H17 | What the tools answer when they are served by a bridge and the node cannot be reached | Reads come from the cache; a save answers `pending` with a reason saying it is queued |
 
 Two of these would also make the protocol better for makers at scale and are worth a proposal of their own later: a **wake hook** (the inbox owner registers a URL that the relay calls, with no content, when a message arrives; this serves large clouds and phone push in one mechanism, at the price of the relay learning which maker an inbox belongs to), and a **hardened pairing code** (H8: a relay holds what it needs to try guessing a 60-bit code offline while the invitation is valid).
 
@@ -236,20 +238,53 @@ Each step ends with something that runs and is tested.
 | 3. Node streams | Proposals from the device land or wait; accepted memories reach the device; forgetting reaches it and is acknowledged; backups carry devices | §8, §2.4, §7.3 |
 | 4. SDK and simulated device | The TypeScript SDK is usable outside the tests; `pai-device-sim` plays a ring app or a maker cloud | The Device profile |
 | 5. Demo | One memory written by Codex or Claude on the computer shows up in a simulated ring and a simulated maker cloud; a forget reaches all of them | Classes A, D and E together |
+| 5b. Bridge | A second computer's AI app reads and saves through a node on the first | Class A on more than one computer |
 | 6. First real product | The ZIEA gateway pairs as a cloud (Python SDK). Every ZIEA device gains PAI memory with no firmware change | Class E on real hardware |
 | 7. Public relay | The default relay is online under a PAI domain | Devices outside the lab |
 | 8. Phone SDKs | Dart and Kotlin | The app placement for class D |
 | 9. Embedded SDK | C for ESP-IDF | The hardware placement |
 
-Steps 1 to 5 need nothing but this computer. Step 6 changes the ZIEA gateway, which is a different project and needs its owner's go-ahead. Step 7 needs the decisions in §9.
+Steps 1 to 5 need nothing but this computer; step 5b needs a second one to be tried for real. Step 6 changes the ZIEA gateway, which is a different project and needs its owner's go-ahead. Step 7 needs the decisions in §9.
 
 **Class A** is separate from all of this and can go on in parallel: connect the Codex CLI and the Claude desktop app on this computer to the node and run the test cases in the internal test guide; then Windows.
 
-## 8. Later: a home node that is not the owner's computer
+## 8. A second computer, and other hosts for the node
 
-A NAS, or a router that runs containers, can host the node. The inbox path is unchanged: the node only needs outgoing internet access. Three things are new, and none is designed here:
+### 8.1 AI apps on a second computer
 
-- **Class A needs a path across the home network** (H16). The likely shape is a small program on the computer that the AI client starts over stdio as today, and that forwards to the node over an authenticated, encrypted connection. It needs its own section in the spec.
+A person with the Claude desktop app on a Mac and on a Windows PC has one home node (§2.2), on one of them. Local MCP reaches only the apps on that machine. The spec gives the other machine no path short of remote MCP (H16).
+
+The inbox already solves this, with nothing new on the wire. The second computer runs a **bridge**:
+
+- Toward the AI app it looks exactly like the node: the app starts it over stdio and sees the same six tools.
+- Toward the node it is an ordinary paired device (`device_category: "computer"`, §7.4). It holds a cache and talks to the node through the relay.
+
+```
+ Windows PC                                   Mac (home node)
+ Claude desktop ─ stdio ─ bridge ─▶ relay ◀─ link worker ─ store ─ stdio ─ Claude desktop
+                         (cache)
+```
+
+How it behaves:
+
+| | On the node's computer | On a second computer, through the bridge |
+|---|---|---|
+| Reading | Live from the store | From the bridge's cache, which the node keeps current. With both machines on, a change arrives within seconds. |
+| Saving | Checked and answered at once | Sent to the node and answered when the `result` comes back. If the node cannot be reached, the save is queued and the tool says so (H17). |
+| Asking the owner inside the conversation | Yes | No. Anything that needs the owner waits in the node's review queue. |
+| The node's computer is off | Nothing works | Reading still works from the cache; saves wait on the relay |
+| Where the full memory is | On this computer | Still only on the node's computer. The bridge holds what its apps were granted, encrypted at rest. |
+
+- **One pairing per AI app.** Each app on the second computer is its own principal with its own grants, added once from the node's interface with a pairing code, the same way an app is added on the first computer. Grants are still created only in the node's interface (§6.2).
+- **It works away from home.** The path goes through the relay, so a laptop on another network is no different.
+- **It is mostly existing code.** The bridge is the device SDK underneath and the node's tool layer on top. It ships in the same desktop app, as a second mode chosen at first start: "this computer holds my memory" or "connect to my memory on another computer".
+
+### 8.2 A home node on a NAS or a router
+
+A NAS, or a router that runs containers, can host the node. Devices are unaffected: the node only needs outgoing internet access. Computers in the home connect with the bridge of §8.1, so no path across the home network has to be defined. A direct connection inside the home could be added later to save the round trip through the relay; it is an optimization, not a requirement.
+
+Two things are new for such a host, and neither is designed here:
+
 - **The interface must be reachable from another machine**, with a real sign-in and an encrypted connection instead of today's per-start token on the loopback address.
 - **Keys** live in a file or behind a passphrase, since there is no desktop key store.
 
