@@ -139,8 +139,9 @@ describe('relay: inboxes and messages', () => {
     const post = (bytes: number) => fetch(`${b.base}/v1/inboxes/${id}/messages`, { method: 'POST', body: new Uint8Array(bytes) });
     for (const size of ENVELOPE_SIZES) assert.equal((await post(size)).status, 201, String(size));
     for (const size of [0, 1, 1071, 1073, 4143, 65583]) assert.equal((await post(size)).status, 400, String(size));
-    assert.equal((await post(65585)).status, 413);
-    assert.equal((await post(1_000_000)).status, 413);
+    // Too long is a wrong length like any other (spec 8.2).
+    assert.equal((await post(65585)).status, 400);
+    assert.equal((await post(1_000_000)).status, 400);
     assert.equal((await b.client.fetchMessages(id, key.privateKey)).messages.length, 4);
   });
 

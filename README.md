@@ -259,6 +259,10 @@ Stated plainly, so nobody assumes otherwise. This node does **not** yet pass Cor
 - **Not a conformance claim.** The behaviour tests here cover the Access, Forgetting, Inbox, Pairing and Portability areas of §12.2, but the protocol's own suite does not exist yet, so nothing has been checked against a second implementation. The node announces no conformance profile.
 - **Key and relay changes.** A device's `key_update` is not accepted, the node cannot rotate its own keys, and the relay cannot be changed while devices are paired. (§7.6, §8.7)
 - **Device Passport.** The field is carried and ignored: no device is shown as verified. (§7.4)
+- **Limits of what the node can know about a device.** A copy counts as outstanding until the device acknowledges the message that withdrew it, and an unacknowledged state is sent again after 6 hours, a day, then every 3 days. A relay that withholds everything from a device, or a device that ignores the protocol, cannot be detected this way; and `unpaired` is sent once. (`SPEC-QUESTIONS.md` H24)
+- **A removed device still knows the node's inbox.** What it sends is dropped and logged in aggregate; the node does not change its inbox. (H26)
+- **Pairing protects against a relay, not against someone who sees the code.** Whoever scans the QR code first can send the request; the owner sees only what the device says about itself. The protocol has this as an open question.
+- **The SDK's relay check is by name.** A maker's cloud that accepts invitations from users should pass its own rule (`allowRelay`) or resolve and check addresses itself.
 - **The device bridge** for AI apps on a second computer. (§5.11)
 - **A public relay.** None is operated yet. See the section on devices for what that means for pairing by code.
 - **SDKs for phones and microcontrollers.** The device SDK is TypeScript only.
@@ -318,6 +322,7 @@ The tests need no build: Node runs the TypeScript sources directly.
 | `test/relay.test.ts` | The relay over real HTTP: who may do what, envelope lengths, `listen`, drops, retention, limits |
 | `test/link.test.ts` | Pairing end to end with a node, a relay and SDK devices: both paths, one request per invitation, late requests, approval within what was asked, unanswered requests, one worker at a time |
 | `test/streams.test.ts` | Downlink, superseded versions, restricted categories, generic source names, multi-part snapshots; forgetting with confirmations; uplink ordering, gaps and bad input; lost messages in both directions; grants and unpairing; replayed and forged messages from a relay |
+| `test/review-link.test.ts` | Regression tests for the defects an independent review of this part found: a pairing key that cannot be sealed to, one inbox holding back all others, lost revocations, deletions reported to the product at most once, content traces and edits in the record of what was sent, unbounded tables and logs, unanswered requests, device-supplied text |
 | `test/restore-link.test.ts` | Restoring on a new machine: devices follow the new certificate without pairing again; certificates for another identity are not taken over |
 | `test/mcp.test.ts` | End to end over stdio with the official MCP client, on 2026-07-28 and through the 2025 handshake, including elicitation on both |
 | `test/cli.test.ts` | The owner command line |

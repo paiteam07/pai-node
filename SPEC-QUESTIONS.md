@@ -462,3 +462,22 @@ The items H1 to H17 are kept as they were written, for the record.
 - **Spec:** a relay MAY delete an inbox nobody fetched from for 90 days.
 - **Problem:** the node then gets `404` for every delivery to that device, with no rule for how long to keep trying.
 - **This node:** keeps the envelopes for 30 days, as a relay would have, then drops them and marks the device for a snapshot. Other devices are not held back.
+
+### H24. Nothing tells a device that it has missed its last message
+- **Spec:** a device notices a lost downlink message by the gap in `seq` (§8.5). `unpaired` and `grant_update` need no answer.
+- **Problem:** when the lost message is the last one, there is no gap. A withdrawn grant or an `unpaired` that a relay loses, or holds back on purpose, leaves the device using its cache indefinitely, and a node that marks the copy as gone when it sends the message reports "deleted" for something that was not. A node that is silent because nothing changed looks the same to the device as one whose messages are withheld.
+- **This node:** counts a copy as outstanding until the device acknowledges the message that withdrew it. When a device has not acknowledged what it was sent after 6 hours, then a day, then every 3 days, the node sends a snapshot, which replaces the cache. That covers lost messages. It does not cover a relay that withholds everything, nor `unpaired`, after which the node keeps no key to send anything.
+- **Suggested fix:** let a device confirm `unpaired`; and give caches a lifetime without contact, for example a signed "nothing changed, state as of seq n" from the node at least every few days, after which a device stops using a cache it could not refresh.
+
+### H25. The certificate after a restore from an old backup
+- **Spec:** after a restore the node issues a certificate "with `seq` one higher" than the one in the backup (§7.3). A device accepts only a higher `seq` than it holds.
+- **Problem:** if the old node issued further certificates after the backup was written, or the same backup is restored twice, the new certificate's `seq` is not higher than what devices hold, and they ignore the new node for good.
+- **This node:** follows the spec (`seq` of the backup plus one), so a restore from the newest backup works and an older one may not.
+- **Suggested fix:** let a restored node choose any `seq` above the backup's, and recommend one that cannot have been used, for example derived from the time.
+
+### H26. The node inbox outlives a device that was removed
+- **Spec:** the node inbox id is in the certificate every device holds. Delivery to an inbox needs no authentication.
+- **Problem:** a device that was unpaired still knows the node inbox and can keep sending envelopes to it. They are dropped, but they cost the relay and the node work, and the relay limits deliveries per inbox, so a flood can crowd out real devices.
+- **This node:** drops such envelopes, logs them as one line per ten minutes, and bounds what one device may send. It does not move to a new inbox when a device is removed.
+- **Suggested fix:** recommend a new node inbox (a certificate with the same keys and a new `inbox`) after an unpairing, with the old one fetched for a while as in §8.7.
+

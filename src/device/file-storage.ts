@@ -1,6 +1,6 @@
 // Device state in one file, for the simulated device and for trying things out.
 // The file holds private keys. A product keeps them in its own key store.
-import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, writeSync } from 'node:fs';
 import type { DeviceState, DeviceStorage } from './device.ts';
 
 export class FileStorage implements DeviceStorage {
@@ -18,7 +18,14 @@ export class FileStorage implements DeviceStorage {
   async save(state: DeviceState): Promise<void> {
     // Written beside the file and moved into place, so a crash never leaves half a state.
     const temp = `${this.path}.tmp`;
-    writeFileSync(temp, JSON.stringify(state), { mode: 0o600 });
+    const fd = openSync(temp, 'w', 0o600);
+    try {
+      writeSync(fd, JSON.stringify(state));
+      // On disk before it takes the old file's place: relay messages are acknowledged right after this returns.
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
     chmodSync(temp, 0o600);
     renameSync(temp, this.path);
   }

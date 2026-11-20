@@ -21,7 +21,7 @@ export const CLOUD: DeviceProfile = { kind: 'cloud', device_category: 'ai_desk_d
 export interface TestDevice {
   device: PaiDevice;
   storage: MemoryStorage;
-  /** Syncs and returns the events. Fails the test if the relay could not be reached. */
+  /** Syncs, confirms the events as handled, and returns them. Fails the test if the relay could not be reached. */
   sync(): Promise<DeviceEvent[]>;
 }
 
@@ -72,6 +72,8 @@ export async function linkBench(opts: { enable?: boolean; limits?: Partial<Relay
       async sync() {
         const result = await device.sync();
         assert.equal(result.problem, undefined, `device sync problem: ${result.problem}`);
+        // The product in these tests acts on events at once.
+        await device.handled();
         return result.events;
       },
     };

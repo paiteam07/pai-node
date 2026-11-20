@@ -31,6 +31,10 @@ export interface RelayLimits {
   inboxesPerHour: number;
   /** Messages one inbox may hold. Deliveries beyond it are refused until the owner fetches and acknowledges. */
   messagesPerInbox: number;
+  /** Bytes of envelopes one inbox may hold. */
+  bytesPerInbox: number;
+  /** Bytes of envelopes one client address may deliver per hour. */
+  bytesPerAddressPerHour: number;
   /** Bytes of envelopes the whole relay may hold. */
   totalBytes: number;
   /** Open `listen` streams per inbox, and in total. */
@@ -45,6 +49,8 @@ export const DEFAULT_LIMITS: RelayLimits = {
   dropsPerHour: 30,
   inboxesPerHour: 60,
   messagesPerInbox: 5000,
+  bytesPerInbox: 32 * 1024 * 1024,
+  bytesPerAddressPerHour: 64 * 1024 * 1024,
   totalBytes: 8 * 1024 * 1024 * 1024,
   listenersPerInbox: 4,
   listenersTotal: 20_000,
@@ -86,30 +92,45 @@ class HttpError extends Error {
 
 /** Fixed-window counters, kept in memory only. Nothing here is written to disk. */
 class Counters {
-  private readonly windows = new Map<string, { start: number; count: number }>();
+  private readonly windows = new Map<string, { start: number; count: number; windowMs: number }>();
   private static readonly MAX_KEYS = 200_000;
 
-  /** Counts one event. Returns 0 if it is allowed, else the seconds until the window ends. */
-  hit(key: string, limit: number, windowMs: number, nowMs: number): number {
+  /** Counts `amount` (one event by default). Returns 0 if it is allowed, else the seconds until the window ends. */
+  hit(key: string, limit: number, windowMs: number, nowMs: number, amount = 1): number {
     const w = this.windows.get(key);
-    if (!w || nowMs - w.start >= windowMs) {
+    if (!w || nowMs - w.start >= w.windowMs) {
       if (!w && this.windows.size >= Counters.MAX_KEYS) {
         this.prune(nowMs);
-        // Still full: refuse rather than let the table grow without bound.
+        // Still full of live windows: refuse rather than let the table grow without bound.
         if (this.windows.size >= Counters.MAX_KEYS) return 60;
       }
-      this.windows.set(key, { start: nowMs, count: 1 });
-      return 0;
+      this.windows.set(key, { start: nowMs, count: amount, windowMs });
+      return amount > limit ? Math.max(1, Math.ceil(windowMs / 1000)) : 0;
     }
-    if (w.count >= limit) return Math.max(1, Math.ceil((w.start + windowMs - nowMs) / 1000));
-    w.count++;
+    if (w.count + amount > limit) return Math.max(1, Math.ceil((w.start + w.windowMs - nowMs) / 1000));
+    w.count += amount;
     return 0;
   }
 
+  /** Removes every window that has ended. Each key is judged by its own window, so a minute's worth of keys is gone after a minute. */
   prune(nowMs: number): void {
-    // The longest window in use is one hour.
-    for (const [key, w] of this.windows) if (nowMs - w.start >= HOUR) this.windows.delete(key);
+    for (const [key, w] of this.windows) if (nowMs - w.start >= w.windowMs) this.windows.delete(key);
   }
+}
+
+/**
+ * The key a client is rate-limited under. An IPv6 client usually controls a
+ * whole /64, so those addresses count as one; otherwise a single machine
+ * could present itself as millions of clients.
+ */
+export function addressKey(address: string): string {
+  const plain = address.startsWith('::ffff:') && address.includes('.') ? address.slice(7) : address;
+  if (!plain.includes(':')) return plain;
+  const [head, tail = ''] = plain.split('::');
+  const groups = head.split(':').filter(Boolean);
+  const after = tail.split(':').filter(Boolean);
+  while (groups.length + after.length < 8) groups.push('0');
+  return `${[...groups, ...after].slice(0, 4).map((g) => g.toLowerCase().replace(/^0+(?=.)/, '')).join(':')}::/64`;
 }
 
 export class Relay {
@@ -225,7 +246,7 @@ export class Relay {
         const [, id, sub] = inbox;
         if (sub === undefined && method === 'PUT') return await this.createInbox(req, res, id, target, address);
         if (sub === undefined && method === 'DELETE') return await this.deleteInbox(req, res, id, target);
-        if (sub === 'messages' && method === 'POST') return await this.deliver(req, res, id);
+        if (sub === 'messages' && method === 'POST') return await this.deliver(req, res, id, address);
         if (sub === 'messages' && method === 'GET') return await this.fetch(req, res, id, target, query);
         if (sub === 'acks' && method === 'POST') return await this.ack(req, res, id, target);
         if (sub === 'listen' && method === 'GET') return await this.listenStream(req, res, id, target);
@@ -257,13 +278,13 @@ export class Relay {
     if (this.trustProxy) {
       const forwarded = req.headers['x-forwarded-for'];
       const last = (Array.isArray(forwarded) ? forwarded[forwarded.length - 1] : forwarded)?.split(',').pop()?.trim();
-      if (last) return last;
+      if (last) return addressKey(last);
     }
-    return req.socket.remoteAddress ?? 'unknown';
+    return addressKey(req.socket.remoteAddress ?? 'unknown');
   }
 
-  private limit(key: string, limit: number, windowMs: number): void {
-    const wait = this.counters.hit(key, limit, windowMs, this.clock());
+  private limit(key: string, limit: number, windowMs: number, amount = 1): void {
+    const wait = this.counters.hit(key, limit, windowMs, this.clock(), amount);
     if (wait > 0) throw new HttpError(429, 'rate_limited', 'Too many requests. Try again later.', wait);
   }
 
@@ -279,10 +300,10 @@ export class Relay {
   }
 
   /** Reads the request body, refusing anything longer than `max` bytes without buffering it. */
-  private async body(req: IncomingMessage, max: number): Promise<Uint8Array> {
+  private async body(req: IncomingMessage, max: number, tooLarge: 400 | 413 = 413): Promise<Uint8Array> {
     const declared = req.headers['content-length'];
     if (declared !== undefined && (!/^[0-9]+$/.test(declared) || Number(declared) > max)) {
-      throw new HttpError(413, 'too_large', 'The request body is too large.');
+      throw new HttpError(tooLarge, tooLarge === 413 ? 'too_large' : 'bad_request', 'The request body is too large.');
     }
     const chunks: Buffer[] = [];
     let size = 0;
@@ -290,7 +311,7 @@ export class Relay {
       size += chunk.length;
       if (size > max) {
         req.destroy();
-        throw new HttpError(413, 'too_large', 'The request body is too large.');
+        throw new HttpError(tooLarge, tooLarge === 413 ? 'too_large' : 'bad_request', 'The request body is too large.');
       }
       chunks.push(chunk);
     }
@@ -365,9 +386,10 @@ export class Relay {
     this.empty(res, 204);
   }
 
-  private async deliver(req: IncomingMessage, res: ServerResponse, id: string): Promise<void> {
+  private async deliver(req: IncomingMessage, res: ServerResponse, id: string, address: string): Promise<void> {
     // Unauthenticated by design: the sender is hidden from the relay (spec 8.3).
-    const envelope = await this.body(req, ENVELOPE_SIZES[ENVELOPE_SIZES.length - 1]);
+    // An envelope of any length but the four is a bad request (spec 8.2), too long included.
+    const envelope = await this.body(req, ENVELOPE_SIZES[ENVELOPE_SIZES.length - 1], 400);
     if (!isEnvelopeSize(envelope.length)) throw new HttpError(400, 'bad_request', 'An envelope must have one of the four allowed lengths.');
     const now = this.clock();
     const msgId = `rm_${base32Encode(randomBytes(16))}`;
@@ -376,8 +398,10 @@ export class Relay {
       if (!inbox) throw new HttpError(404, 'not_found', 'No such inbox.');
       // Counted only for inboxes that exist, so made-up ids cannot fill the counter table.
       this.limit(`deliver:${id}`, this.limits.deliveriesPerInboxPerMinute, MINUTE);
-      const held = (this.db.prepare('SELECT COUNT(*) AS n FROM messages WHERE inbox = ?').get(id) as { n: number }).n;
-      if (held >= this.limits.messagesPerInbox) throw new HttpError(507, 'inbox_full', 'This inbox is full.');
+      const held = this.db.prepare('SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(envelope)), 0) AS bytes FROM messages WHERE inbox = ?').get(id) as { n: number; bytes: number };
+      if (held.n >= this.limits.messagesPerInbox || held.bytes + envelope.length > this.limits.bytesPerInbox) throw new HttpError(507, 'inbox_full', 'This inbox is full.');
+      // One client cannot fill the relay: what it may deliver in an hour is bounded in bytes as well as in requests.
+      this.limit(`bytes:${address}`, this.limits.bytesPerAddressPerHour, HOUR, envelope.length);
       if (this.storedBytes + envelope.length > this.limits.totalBytes) throw new HttpError(507, 'relay_full', 'The relay is full.');
       this.db.prepare('INSERT INTO messages (inbox, msg_id, received_ms, envelope) VALUES (?, ?, ?, ?)').run(id, msgId, now, envelope);
       this.storedBytes += envelope.length;

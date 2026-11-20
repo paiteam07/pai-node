@@ -17,7 +17,7 @@ import type { ProposalInput } from './node.ts';
 import { BRIDGE_WARNING, EXPORT_WARNING, GRANT_NOTICE, type GrantInput, OwnerError, PRESETS, RECOVERY_NOTICE } from './owner.ts';
 import { protocolSource } from './protocol.ts';
 import { NODE_VERSION, serve } from './server.ts';
-import { cleanLabel, type Invite, Link, LinkError, pairingNotice } from './link/link.ts';
+import { cleanLabel, cleanText, type Invite, Link, LinkError, pairingNotice } from './link/link.ts';
 import { LinkWorker } from './link/worker.ts';
 import { startUi } from './ui.ts';
 import { genericName } from './wire/types.ts';
@@ -626,7 +626,8 @@ async function main(): Promise<void> {
           const who = owner.listAgents().find((a) => a.id === f.request.principal)?.name ?? f.request.principal;
           out(`${f.request.id}  ${who} asks to forget ${f.request.memory_id} (${f.request.reasons.join(', ')})`);
           if (f.memory) out(`    "${f.memory.content}"  · from ${f.memory.source.name}`);
-          if (f.request.reason) out(`    In the agent's words: ${f.request.reason}`);
+          // The requester's own words: shown as plain text, without characters that could redraw the terminal.
+          if (f.request.reason) out(`    In the agent's words: ${cleanText(f.request.reason, 200)}`);
         }
         break;
       }

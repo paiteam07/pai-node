@@ -55,6 +55,20 @@ export const LINK_LIMITS = {
   /** Room left in an envelope for the message wrapper and signature when filling it with memories. */
   messageOverheadBytes: 2048,
   tombstoneIdsPerMessage: 1000,
+  /** Envelopes that may wait for one device. Beyond this nothing more is queued for it; it gets a snapshot once the backlog is gone. */
+  queuedPerDevice: 400,
+  /** Uplink messages one device may send per minute. More are dropped; it sends them again later (spec 8.5). */
+  uplinkPerMinute: 60,
+  /** Proposals one device may make per minute, across all its messages. */
+  proposalsPerMinute: 100,
+  /**
+   * How long the node waits for a device to acknowledge what it was sent before sending the whole
+   * state again. A message the relay lost would otherwise go unnoticed whenever nothing follows it,
+   * and a withdrawn grant is exactly such a message. Each further wait is as long as the last entry.
+   */
+  resendAfterMs: [6 * HOUR, DAY, 3 * DAY],
+  /** Pairing inboxes whose deletion on the relay failed are tried again for this long. */
+  cleanupRetryMs: DAY,
   /** The largest memory, in its agent view, that is sent to a device. */
   memoryBytes: 32 * 1024,
 } as const;
@@ -66,9 +80,10 @@ export class LinkError extends Error {}
  * A device's AI usually runs in its maker's cloud, so what it reads may go there.
  */
 export function pairingNotice(kind: 'device' | 'cloud', maker: string): string {
+  // The maker's name is the device's own claim. It is quoted, so it cannot pass for part of the notice.
   return kind === 'cloud'
-    ? `This is ${maker}'s cloud service. It keeps a copy of what it may read, and must delete it when you forget a memory or remove this connection.`
-    : `What this device reads may be sent to ${maker}'s AI service to answer you.`;
+    ? `This is the cloud service of "${maker}". It keeps a copy of what it may read, and must delete it when you forget a memory or remove this connection.`
+    : `What this device reads may be sent to the AI service of "${maker}" to answer you.`;
 }
 
 interface StoredKeys {
@@ -108,6 +123,11 @@ interface StreamState {
   up_last: number;
   up_gap_since_ms?: number;
   needs_snapshot: boolean;
+  /** Rows in link_sent for this device. A different count in the table means it was edited outside the node. */
+  sent_count: number;
+  /** Since when something sent to the device has gone unacknowledged, and how often the state was sent again since. */
+  unacked_since_ms?: number;
+  resends: number;
   /** Canonical JSON of the grants the device was last told about. */
   grants_sent: string;
   read_filters: string[];
@@ -135,13 +155,24 @@ export interface DeviceStatus {
   deletions_pending: number;
 }
 
-// C0 and C1 controls, zero-width and direction marks, line and paragraph separators, direction overrides and isolates, the byte order mark.
-const UNSAFE_LABEL_CHARS = new RegExp('[\\u0000-\\u001f\\u007f-\\u009f\\u200b-\\u200f\\u2028-\\u202e\\u2060-\\u206f\\ufeff]', 'g');
+// C0 and C1 controls, the Arabic letter mark, zero-width and direction marks, line and paragraph separators,
+// direction overrides and isolates, the byte order mark, and the invisible tag characters.
+const UNSAFE_LABEL_CHARS = new RegExp('[\\u0000-\\u001f\\u007f-\\u009f\\u061c\\u200b-\\u200f\\u2028-\\u202e\\u2060-\\u206f\\ufeff\\u{e0000}-\\u{e007f}]', 'gu');
 
-/** Display text from a device is untrusted: control and direction-changing characters are removed. */
+/**
+ * Text that came from a device or an agent and is shown to the owner: control,
+ * invisible and direction-changing characters are removed, and it is cut by
+ * whole characters. It is still only ever shown as text.
+ */
+export function cleanText(text: string, maxChars: number): string {
+  const wellFormed = (text as unknown as { toWellFormed(): string }).toWellFormed().replace(/�/g, '');
+  return [...wellFormed.normalize('NFC').replace(UNSAFE_LABEL_CHARS, '').trim()].slice(0, maxChars).join('');
+}
+
+/** A name a device gave for itself, its maker or its model. */
 export function cleanLabel(text: string): string {
-  const cleaned = text.normalize('NFC').replace(UNSAFE_LABEL_CHARS, '').trim();
-  return cleaned.length > 0 ? cleaned.slice(0, 64) : 'Device';
+  const cleaned = cleanText(text, 64);
+  return cleaned.length > 0 ? cleaned : 'Device';
 }
 
 function grantedAccess(grants: Grant[]): GrantedAccess[] {
@@ -299,7 +330,8 @@ export class Link {
   acquireLease(holder: string, nowMs: number, ttlMs = 30_000): boolean {
     return this.store.tx(() => {
       const lease = this.store.getSecret<{ holder: string; until_ms: number }>('link_lease');
-      if (lease && lease.holder !== holder && lease.until_ms > nowMs) return false;
+      // A lease further ahead than its own lifetime was written before the clock moved back: it is not honoured.
+      if (lease && lease.holder !== holder && lease.until_ms > nowMs && lease.until_ms <= nowMs + ttlMs) return false;
       this.store.setSecret('link_lease', { holder, until_ms: nowMs + ttlMs });
       return true;
     });
@@ -319,9 +351,19 @@ export class Link {
     this.db.prepare('INSERT INTO link_outbox (inbox, device, created_ms, envelope) VALUES (?, ?, ?, ?)').run(inbox, device, this.node.now(), envelope);
   }
 
-  /** Envelopes waiting to be handed to the relay, oldest first. Order within an inbox must be kept. */
-  outbox(limit = 200): OutboxRow[] {
-    return this.db.prepare('SELECT id, inbox, device, created_ms, envelope FROM link_outbox ORDER BY id LIMIT ?').all(limit) as unknown as OutboxRow[];
+  /**
+   * Envelopes waiting to be handed to the relay, oldest first. Order within
+   * an inbox must be kept. Inboxes in `skip` are left out, so that one inbox
+   * that cannot be delivered to never hides the envelopes of the others.
+   */
+  outbox(limit = 200, skip: string[] = []): OutboxRow[] {
+    const marks = skip.map(() => '?').join(',');
+    const where = skip.length > 0 ? `WHERE inbox NOT IN (${marks})` : '';
+    return this.db.prepare(`SELECT id, inbox, device, created_ms, envelope FROM link_outbox ${where} ORDER BY id LIMIT ?`).all(...skip, limit) as unknown as OutboxRow[];
+  }
+
+  private backlog(device: string): number {
+    return (this.db.prepare('SELECT COUNT(*) AS n FROM link_outbox WHERE device = ?').get(device) as { n: number }).n;
   }
 
   /** The relay took this envelope. */
@@ -461,6 +503,8 @@ export class Link {
         if (p.device!.sign_pk === request.sign_pk || p.device!.enc_pk === request.enc_pk || p.device!.inbox === request.inbox) return false;
       }
       this.writeInvite({ ...invite, state: 'requested', request, requested_at: timestamp(now) });
+      // The invitation is good for one request (spec 7.4): its pairing inbox is deleted, and that is retried if it fails.
+      this.cleanUpLater(invite);
       this.node.audit('anonymous', 'inbox.pair_request', [], 'received', { invite: invite.id, kind: request.kind, device_category: request.device_category });
       return true;
     });
@@ -507,8 +551,12 @@ export class Link {
       const invite = this.getInvite(inviteId);
       if (!invite) return;
       if (invite.state === 'requested' && invite.request) {
-        const declined = buildPairDecline({ request: requestHash(invite.request), issued_at: timestamp(this.node.now()) }, fromB64u(invite.secret));
-        this.push(invite.request.inbox, null, JSON.stringify(declined), invite.request.enc_pk);
+        try {
+          const declined = buildPairDecline({ request: requestHash(invite.request), issued_at: timestamp(this.node.now()) }, fromB64u(invite.secret));
+          this.push(invite.request.inbox, null, JSON.stringify(declined), invite.request.enc_pk);
+        } catch {
+          // Whatever stops the device from being told must not keep the request around.
+        }
         this.node.audit('user', 'owner.device.decline', [], 'ok', { invite: invite.id });
       }
       this.removeInvite(invite.id);
@@ -517,21 +565,48 @@ export class Link {
 
   /**
    * Removes invitations nobody answered in time, and declines requests the
-   * owner left unanswered for a day. Returns the pairing inboxes that can be
-   * deleted on the relay, each with the key that owns it.
+   * owner left unanswered for a day. The pairing inboxes of removed
+   * invitations are put on the list of inboxes to delete on the relay.
    */
-  expireInvites(): { inbox: string; key: KeyPair }[] {
+  expireInvites(): void {
     const now = this.node.now();
-    const inboxes: { inbox: string; key: KeyPair }[] = [];
     for (const invite of this.listInvites()) {
       if (invite.state === 'requested') {
         if (now > Date.parse(invite.requested_at ?? invite.exp) + LINK_LIMITS.requestAnswerMs) this.decline(invite.id);
       } else if (now > Date.parse(invite.exp) + LINK_LIMITS.inviteGraceMs) {
-        inboxes.push({ inbox: invite.inbox, key: this.inviteKey(invite) });
-        this.removeInvite(invite.id);
+        this.store.tx(() => {
+          this.cleanUpLater(invite);
+          this.removeInvite(invite.id);
+        });
       }
     }
-    return inboxes;
+  }
+
+  // ---- pairing inboxes still to be deleted on the relay -------------------------------------------------
+
+  private cleanups(): { inbox: string; pk: string; sk: string; until_ms: number }[] {
+    return this.store.getSecret<{ inbox: string; pk: string; sk: string; until_ms: number }[]>('link_cleanup') ?? [];
+  }
+
+  /** Remembers that an invitation's pairing inbox has to be deleted, so a failed attempt is tried again. */
+  private cleanUpLater(invite: Invite): void {
+    const list = this.cleanups().filter((c) => c.inbox !== invite.inbox);
+    list.push({ inbox: invite.inbox, pk: invite.inbox_pk, sk: invite.inbox_sk, until_ms: this.node.now() + LINK_LIMITS.cleanupRetryMs });
+    this.store.setSecret('link_cleanup', list.slice(-50));
+  }
+
+  /** Pairing inboxes the worker should delete on the relay now. */
+  pendingCleanups(): { inbox: string; key: KeyPair }[] {
+    const now = this.node.now();
+    const list = this.cleanups();
+    const live = list.filter((c) => c.until_ms > now);
+    if (live.length !== list.length) this.store.setSecret('link_cleanup', live);
+    return live.map((c) => ({ inbox: c.inbox, key: { publicKey: fromB64u(c.pk), privateKey: fromB64u(c.sk) } }));
+  }
+
+  /** The relay deleted this pairing inbox, or never had it. */
+  cleanedUp(inbox: string): void {
+    this.store.tx(() => this.store.setSecret('link_cleanup', this.cleanups().filter((c) => c.inbox !== inbox)));
   }
 
   // ---- devices -------------------------------------------------------------------------------
@@ -545,15 +620,13 @@ export class Link {
   devices(): DeviceStatus[] {
     return this.owner.listDevices().map((p) => {
       const st = this.stream(p.id);
-      const waiting = (this.db.prepare('SELECT COUNT(*) AS n FROM link_outbox WHERE device = ?').get(p.id) as { n: number }).n;
-      const pending = (this.db.prepare('SELECT COUNT(*) AS n FROM link_tombstones WHERE device = ? AND acked = 0').get(p.id) as { n: number }).n;
       return {
         principal: p,
         grants: this.store.listGrants(p.id),
         generic_name: genericName(p.kind as 'device' | 'cloud', p.device!.category),
         last_seen_at: st.last_seen_ms !== undefined ? timestamp(st.last_seen_ms) : null,
-        waiting_to_send: waiting,
-        deletions_pending: pending,
+        waiting_to_send: this.backlog(p.id),
+        deletions_pending: this.deletionRows('device = ?', [p.id]).filter((r) => !r.confirmed).length,
       };
     });
   }
@@ -580,22 +653,54 @@ export class Link {
     });
   }
 
-  /** For forgotten memories: on how many devices the deletion is confirmed, out of how many were told (spec 8.5). */
+  // ---- deletions a device was told about, and whether it confirmed them (spec 8.5) ----------------------
+
+  private deletionTag(device: string, memoryId: string, seq: number, acked: number): Uint8Array {
+    return this.store.mac(`link_tombstones:${device}:${memoryId}:${seq}:${acked}`);
+  }
+
+  /** Records that a device was told, in the message with this seq, to delete a memory it had been sent. */
+  private recordDeletion(device: string, memoryId: string, seq: number): void {
+    this.db.prepare('INSERT INTO link_tombstones (device, memory_id, seq, acked, at_ms, tag) VALUES (?, ?, ?, 0, ?, ?) ON CONFLICT (device, memory_id) DO UPDATE SET seq = excluded.seq, acked = 0, at_ms = excluded.at_ms, tag = excluded.tag')
+      .run(device, memoryId, seq, this.node.now(), this.deletionTag(device, memoryId, seq, 0));
+  }
+
+  /** The rows that match, each with whether it is a confirmed deletion. A row edited outside the node counts as unconfirmed. */
+  private deletionRows(where: string, params: (string | number)[]): { device: string; memory_id: string; seq: number; confirmed: boolean }[] {
+    const rows = this.db.prepare(`SELECT device, memory_id, seq, acked, tag FROM link_tombstones WHERE ${where}`).all(...params) as { device: string; memory_id: string; seq: number; acked: number; tag: Uint8Array }[];
+    return rows.map((r) => ({
+      device: r.device,
+      memory_id: r.memory_id,
+      seq: r.seq,
+      confirmed: r.acked === 1 && Buffer.compare(Buffer.from(r.tag), Buffer.from(this.deletionTag(r.device, r.memory_id, r.seq, 1))) === 0,
+    }));
+  }
+
+  /** The device acknowledged everything up to this seq: the deletions it was told about by then are confirmed. */
+  private confirmDeletions(device: string, upTo: number): void {
+    const update = this.db.prepare('UPDATE link_tombstones SET acked = 1, tag = ? WHERE device = ? AND memory_id = ?');
+    for (const r of this.deletionRows('device = ? AND acked = 0 AND seq <= ?', [device, upTo])) update.run(this.deletionTag(device, r.memory_id, r.seq, 1), device, r.memory_id);
+  }
+
+  /**
+   * For memories that were forgotten or withdrawn: how many devices were told
+   * to delete them, and how many confirmed (spec 8.5). A device that still
+   * holds a copy and has not been sent the message yet counts as told, not confirmed.
+   */
   deletionProgress(memoryIds: string[]): { told: number; confirmed: number } {
     if (memoryIds.length === 0) return { told: 0, confirmed: 0 };
     const marks = memoryIds.map(() => '?').join(',');
-    const rows = this.db.prepare(`SELECT device, MIN(acked) AS done FROM link_tombstones WHERE memory_id IN (${marks}) GROUP BY device`).all(...memoryIds) as { device: string; done: number }[];
-    // Devices still holding a copy that has not been turned into a tombstone message yet count as told, not confirmed.
-    const holding = this.db.prepare(`SELECT DISTINCT device FROM link_sent WHERE memory_id IN (${marks})`).all(...memoryIds) as { device: string }[];
-    const told = new Set([...rows.map((r) => r.device), ...holding.map((r) => r.device)]);
-    const unconfirmed = new Set([...rows.filter((r) => r.done === 0).map((r) => r.device), ...holding.map((r) => r.device)]);
+    const rows = this.deletionRows(`memory_id IN (${marks})`, memoryIds);
+    const holding = (this.db.prepare(`SELECT DISTINCT device FROM link_sent WHERE memory_id IN (${marks})`).all(...memoryIds) as { device: string }[]).map((r) => r.device);
+    const told = new Set([...rows.map((r) => r.device), ...holding]);
+    const unconfirmed = new Set([...rows.filter((r) => !r.confirmed).map((r) => r.device), ...holding]);
     return { told: told.size, confirmed: told.size - unconfirmed.size };
   }
 
   // ---- streams (spec 8.5) -------------------------------------------------------------------------
 
   private freshStream(): StreamState {
-    return { down_seq: 0, down_acked: 0, up_last: 0, needs_snapshot: true, grants_sent: '', read_filters: [] };
+    return { down_seq: 0, down_acked: 0, up_last: 0, needs_snapshot: true, sent_count: 0, resends: 0, grants_sent: '', read_filters: [] };
   }
 
   private stream(device: string): StreamState {
@@ -658,7 +763,47 @@ export class Link {
 
   private syncDevice(p: Principal, accepted: Memory[]): number {
     const st = this.stream(p.id);
+    const unchanged = JSON.stringify(st);
     const before = st.down_seq;
+    const now = this.node.now();
+    const sentCount = (): number => (this.db.prepare('SELECT COUNT(*) AS n FROM link_sent WHERE device = ?').get(p.id) as { n: number }).n;
+    const finish = (): number => {
+      st.sent_count = sentCount();
+      // The wait for an acknowledgement starts when something is sent, not when the next pass happens to look.
+      if (st.down_seq > st.down_acked) st.unacked_since_ms ??= now;
+      if (JSON.stringify(st) !== unchanged) this.saveStream(p.id, st);
+      return st.down_seq - before;
+    };
+    const backlog = this.backlog(p.id);
+
+    // A device that has not acknowledged what it was sent may never have received it: the relay can lose
+    // or withhold a message, and when nothing follows it the device sees no gap. After a while the whole
+    // state is sent again. Not while envelopes are still waiting here: then the relay has not even had them.
+    if (st.down_acked < st.down_seq) {
+      st.unacked_since_ms ??= now;
+      const wait = LINK_LIMITS.resendAfterMs[Math.min(st.resends ?? 0, LINK_LIMITS.resendAfterMs.length - 1)];
+      if (backlog === 0 && now - st.unacked_since_ms >= wait) {
+        st.needs_snapshot = true;
+        st.resends = (st.resends ?? 0) + 1;
+        st.unacked_since_ms = now;
+      }
+    } else {
+      st.unacked_since_ms = undefined;
+      st.resends = 0;
+    }
+    // The record of what was sent is kept in plain rows. If their number is not what the sealed stream
+    // state says, the file was edited outside the node; a snapshot puts the device right whatever was changed.
+    if (st.sent_count !== sentCount()) {
+      if (st.sent_count !== undefined) this.node.audit('node', 'link.sent_mismatch', [], 'snapshot', { principal: p.id });
+      st.needs_snapshot = true;
+    }
+    // Too much is already waiting for this device (its inbox is gone or full). Nothing more is queued;
+    // when the backlog has gone, it gets the whole state at once.
+    if (backlog >= LINK_LIMITS.queuedPerDevice) {
+      st.needs_snapshot = true;
+      return finish();
+    }
+
     const access: Access = this.node.accessFor(p);
     const granted = grantedAccess(access.grants);
     const grantsKey = canonicalize(granted);
@@ -675,7 +820,9 @@ export class Link {
         // The write checks keep a memory far below this. A record that came in another way, for
         // example from another implementation's backup, is not sent if it could not fit an envelope.
         if (Buffer.byteLength(canonical) > LINK_LIMITS.memoryBytes) continue;
-        stamp = b64u(sodium.crypto_generichash(16, canonical, null));
+        // Keyed, and bound to the device and the memory: the column says nothing about the content to
+        // someone who can read the file, and a row cannot be copied from elsewhere.
+        stamp = b64u(this.store.mac(`link_sent:${p.id}:${m.id}:${canonical}`).subarray(0, 16));
       } catch {
         // A memory that cannot be put in canonical form cannot be signed, so it cannot be sent. The
         // write checks refuse such text; this guards records written before they did.
@@ -686,6 +833,12 @@ export class Link {
     const sent = new Map((this.db.prepare('SELECT memory_id, stamp FROM link_sent WHERE device = ?').all(p.id) as { memory_id: string; stamp: string }[]).map((r) => [r.memory_id, r.stamp]));
     const setSent = this.db.prepare('INSERT INTO link_sent (device, memory_id, stamp) VALUES (?, ?, ?) ON CONFLICT (device, memory_id) DO UPDATE SET stamp = excluded.stamp');
     const unsetSent = this.db.prepare('DELETE FROM link_sent WHERE device = ? AND memory_id = ?');
+    const noLongerDeleted = this.db.prepare('DELETE FROM link_tombstones WHERE device = ? AND memory_id = ?');
+    const markSent = (id: string, stamp: string): void => {
+      setSent.run(p.id, id, stamp);
+      // It holds this memory again, rightly: an earlier instruction to delete it is no longer outstanding.
+      noLongerDeleted.run(p.id, id);
+    };
 
     if (st.needs_snapshot) {
       const grantsBytes = Buffer.byteLength(JSON.stringify(granted));
@@ -695,29 +848,32 @@ export class Link {
       parts.forEach((memories, i) => {
         last = this.enqueue(p, st, 'snapshot', { part: i + 1, parts: parts.length, grants: granted, memories });
       });
+      // A snapshot replaces the cache (spec 10.3). Whatever the device held and should no longer hold,
+      // and every deletion it had not confirmed, is done once it acknowledges the snapshot.
+      for (const id of sent.keys()) if (!should.has(id)) this.recordDeletion(p.id, id, last);
+      for (const r of this.deletionRows('device = ? AND acked = 0', [p.id])) this.recordDeletion(p.id, r.memory_id, last);
       this.db.prepare('DELETE FROM link_sent WHERE device = ?').run(p.id);
-      for (const [id, s] of should) setSent.run(p.id, id, s.stamp);
-      // A snapshot replaces the cache, so deletions the device had not confirmed are done once it confirms the snapshot (spec 10.3).
-      this.db.prepare('UPDATE link_tombstones SET seq = ? WHERE device = ? AND acked = 0').run(last, p.id);
+      for (const [id, s] of should) markSent(id, s.stamp);
       st.needs_snapshot = false;
       st.grants_sent = grantsKey;
       st.read_filters = filters;
-      this.saveStream(p.id, st);
-      return st.down_seq - before;
+      return finish();
     }
 
     if (grantsKey !== st.grants_sent) {
       // The filters the device may no longer read under. It deletes what it cached in them (spec 2.4, rule 4).
       const purge = st.read_filters.filter((f) => !filters.includes(f));
-      this.enqueue(p, st, 'grant_update', { grants: granted, purge });
+      const seq = this.enqueue(p, st, 'grant_update', { grants: granted, purge });
       if (purge.length > 0) {
-        // Mirror the deletion here. Anything still readable under another grant is then sent again below.
+        // Mirror the deletion here, as one the device still has to confirm. Anything still readable
+        // under another grant is then sent again below.
         for (const id of [...sent.keys()]) {
           const stored = this.store.getStored(id);
           const category = stored?.kind === 'memory' ? stored.memory.category : stored?.tombstone.category;
           if (category !== undefined && purge.some((f) => filterMatches(f, category))) {
             unsetSent.run(p.id, id);
             sent.delete(id);
+            this.recordDeletion(p.id, id, seq);
           }
         }
       }
@@ -727,7 +883,7 @@ export class Link {
 
     const changed = [...should].filter(([id, s]) => sent.get(id) !== s.stamp);
     for (const group of chunksThatFit(changed.map(([, s]) => s.view), 0)) this.enqueue(p, st, 'upsert', { memories: group });
-    for (const [id, s] of changed) setSent.run(p.id, id, s.stamp);
+    for (const [id, s] of changed) markSent(id, s.stamp);
 
     // Everything the device was sent and should no longer hold: forgotten, expired, replaced by a newer version, or out of reach.
     const gone = [...sent.keys()].filter((id) => !should.has(id));
@@ -736,15 +892,10 @@ export class Link {
       const seq = this.enqueue(p, st, 'tombstone', { ids });
       for (const id of ids) {
         unsetSent.run(p.id, id);
-        // Only real forgetting is tracked for the owner's "deleted on n of m devices".
-        if (this.store.getStored(id)?.kind === 'tombstone') {
-          this.db.prepare('INSERT INTO link_tombstones (device, memory_id, seq, acked, at_ms) VALUES (?, ?, ?, 0, ?) ON CONFLICT (device, memory_id) DO UPDATE SET seq = excluded.seq, acked = 0')
-            .run(p.id, id, seq, this.node.now());
-        }
+        this.recordDeletion(p.id, id, seq);
       }
     }
-    if (st.down_seq !== before) this.saveStream(p.id, st);
-    return st.down_seq - before;
+    return finish();
   }
 
   // ---- uplink: what arrives in the node inbox (spec 8.4, 8.5) -------------------------------------------
@@ -772,8 +923,11 @@ export class Link {
       const p = this.store.getPrincipal(message.from);
       if (!p || !p.device) return 'unknown_sender';
       if (!verifyMessage(message, fromB64u(p.device.sign_pk))) return 'bad_signature';
-      const st = this.stream(p.id);
       const now = this.node.now();
+      // A device that sends more than this hurts only itself: the extra messages are dropped, and it
+      // sends proposals and forget requests again when no answer comes (spec 8.5).
+      if (this.store.hitRate(`link:${p.id}`, now, MINUTE, LINK_LIMITS.uplinkPerMinute) > 0) return 'over_budget';
+      const st = this.stream(p.id);
       st.last_seen_ms = now;
       let outcome: string;
       const place = placeInStream(message.seq, st.up_last);
@@ -856,7 +1010,12 @@ export class Link {
     switch (message.type) {
       case 'propose': {
         // Each proposal goes through the same pipeline as memory_propose, with the device as its source (spec 2.3).
-        const results = (body.proposals as unknown[]).map((proposal) => this.callAs(p, 'memory_propose', proposal));
+        // Beyond the node's own rate, proposals are refused here, without a log entry for each one.
+        const results = (body.proposals as unknown[]).map((proposal) => (
+          this.store.hitRate(`link-proposals:${p.id}`, now, MINUTE, LINK_LIMITS.proposalsPerMinute) > 0
+            ? { error: { code: 'rate_limited', message: 'Too many proposals. Try again later.', retry_after: 60 } }
+            : this.callAs(p, 'memory_propose', proposal)
+        ));
         this.answer(p, st, message.id, results, now);
         // The proposals themselves are in the log as tool calls; this entry records the message (spec 6.7).
         this.node.audit(p.id, 'inbox.propose', [], 'ok', { proposals: results.length });
@@ -871,7 +1030,7 @@ export class Link {
         const upTo = Math.min(body.up_to as number, st.down_seq);
         if (upTo > st.down_acked) {
           st.down_acked = upTo;
-          this.db.prepare('UPDATE link_tombstones SET acked = 1 WHERE device = ? AND seq <= ?').run(p.id, upTo);
+          this.confirmDeletions(p.id, upTo);
         }
         this.node.audit(p.id, 'inbox.ack', [], 'ok', { up_to: upTo });
         break;
@@ -894,17 +1053,30 @@ export class Link {
   private answer(p: Principal, st: StreamState, ref: string, results: Record<string, unknown>[], now: number): void {
     this.db.prepare('INSERT INTO link_results (device, ref, at_ms, sealed) VALUES (?, ?, ?, ?) ON CONFLICT (device, ref) DO UPDATE SET at_ms = excluded.at_ms, sealed = excluded.sealed')
       .run(p.id, ref, now, this.store.sealValue(`link_results:${p.id}:${ref}`, results));
-    this.enqueue(p, st, 'result', { ref, results });
+    // With too much already waiting for this device, the answer is only kept. It gets it when it asks again.
+    if (this.backlog(p.id) < LINK_LIMITS.queuedPerDevice) this.enqueue(p, st, 'result', { ref, results });
   }
 
-  /** A device that got no result sends its message again with the same id and seq (spec 8.5). It gets the same answer. */
+  /**
+   * A device that got no result sends its message again with the same id and
+   * seq (spec 8.5). It gets the same answer. If the node never processed that
+   * message, because it skipped past a gap or had to drop it, the answer says
+   * so, and the device can send the request as a new message instead of
+   * repeating this one for ever.
+   */
   private resendResult(p: Principal, st: StreamState, message: StreamMessage, now: number): void {
     if (message.type !== 'propose' && message.type !== 'forget') return;
     const row = this.db.prepare('SELECT at_ms, sealed FROM link_results WHERE device = ? AND ref = ?').get(p.id, message.id) as { at_ms: number; sealed: Uint8Array } | undefined;
-    if (!row || now - row.at_ms < LINK_LIMITS.resendResultEveryMs) return;
+    if (!row) {
+      const count = message.type === 'propose' ? ((message.body as { proposals: unknown[] }).proposals).length : 1;
+      const notProcessed = { error: { code: 'internal', message: 'This message was not processed. Send the request again as a new message.' } };
+      this.answer(p, st, message.id, Array.from({ length: count }, () => notProcessed), now);
+      return;
+    }
+    if (now - row.at_ms < LINK_LIMITS.resendResultEveryMs) return;
     const results = this.store.openValue<Record<string, unknown>[]>(`link_results:${p.id}:${message.id}`, row.sealed);
     this.db.prepare('UPDATE link_results SET at_ms = ? WHERE device = ? AND ref = ?').run(now, p.id, message.id);
-    this.enqueue(p, st, 'result', { ref: message.id, results });
+    if (this.backlog(p.id) < LINK_LIMITS.queuedPerDevice) this.enqueue(p, st, 'result', { ref: message.id, results });
   }
 
   // ---- housekeeping -----------------------------------------------------------------------------------------

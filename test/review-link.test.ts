@@ -1,0 +1,399 @@
+// Regression tests for what an independent review of the link, the relay and the device SDK found (2026-11-20).
+// Each test names the defect it guards against.
+import assert from 'node:assert/strict';
+import { after, before, describe, it } from 'node:test';
+import { b64u, blake2b, fromB64u, randomBytes } from '../src/crypto.ts';
+import { type DeviceState, type DeviceStorage, MemoryStorage, PaiDevice } from '../src/device/device.ts';
+import { cleanLabel, cleanText, LINK_LIMITS, pairingNotice } from '../src/link/link.ts';
+import { addressKey } from '../src/relay/server.ts';
+import { newInboxId } from '../src/wire/base32.ts';
+import { sealEnvelope } from '../src/wire/envelope.ts';
+import { canonicalize } from '../src/wire/jcs.ts';
+import { buildMessage } from '../src/wire/message.ts';
+import { buildPairRequest, decodeInvitation, verifyPairRequest } from '../src/wire/pairing.ts';
+import { RelayError } from '../src/wire/relay-client.ts';
+import { newEncryptionKeyPair, newSigningKeyPair, signObject, usableEncryptionKey, verifyObject } from '../src/wire/signed.ts';
+import { DAY, HOUR, MINUTE, rw } from './helpers.ts';
+import { eventsOf, GLASSES, linkBench, type LinkBench, type TestDevice } from './link-helpers.ts';
+
+async function stateOf(d: TestDevice): Promise<DeviceState> {
+  return (await d.storage.load()) as DeviceState;
+}
+
+/** Removes whatever is waiting in a device's inbox, as a relay that loses messages would. */
+async function loseDownlink(b: LinkBench, d: TestDevice): Promise<number> {
+  const st = await stateOf(d);
+  const { messages } = await b.client.fetchMessages(st.inbox!, fromB64u(st.keys!.sign_sk));
+  await b.client.ack(st.inbox!, fromB64u(st.keys!.sign_sk), messages.map((m) => m.msg_id));
+  return messages.length;
+}
+
+describe('review: pairing', () => {
+  let b: LinkBench;
+  before(async () => { b = await linkBench(); });
+  after(() => b.close());
+
+  it('refuses a request whose encryption key cannot be sealed to, instead of accepting one that can never be answered', async () => {
+    assert.equal(usableEncryptionKey(new Uint8Array(32)), false);
+    assert.equal(usableEncryptionKey(newEncryptionKeyPair().publicKey), true);
+    const invite = b.link.createInvite('qr');
+    await b.tick();
+    const sent = decodeInvitation(b.link.presentation(invite).qr!, b.t.now());
+    const sign = newSigningKeyPair();
+    const request = buildPairRequest({
+      kind: 'device', device_category: 'other', maker: 'M', model: 'X', name: 'N', sign_pk: b64u(sign.publicKey), enc_pk: b64u(new Uint8Array(32)),
+      inbox: newInboxId(), requested: [], passport: null,
+    }, sign.privateKey, fromB64u(sent.secret));
+    assert.equal(verifyPairRequest(request, fromB64u(sent.secret)), false);
+    await b.client.deliver(sent.inbox, sealEnvelope(JSON.stringify(request), fromB64u(sent.node_enc_pk)));
+    await b.tick();
+    assert.equal(b.link.getInvite(invite.id)!.state, 'open', 'the invitation is still free for a real device');
+    // A day later nothing is stuck: the worker still runs, and a real device still syncs.
+    const d = await b.pair([{ category: 'goal.*', actions: ['read'] }]);
+    b.t.advance(DAY + HOUR);
+    await b.tick();
+    b.t.owner.addMemory({ category: 'goal.fitness', content: 'Wants to run a half marathon.' });
+    await b.tick();
+    assert.equal(eventsOf(await d.sync(), 'upsert').length, 1);
+  });
+
+  it('removes a pairing inbox from the relay even when the first attempt to delete it fails', async () => {
+    const before = b.relay.stats().inboxes;
+    const invite = b.link.createInvite('qr');
+    await b.tick();
+    assert.equal(b.relay.stats().inboxes, before + 1);
+    b.link.cancelInvite(invite.id);
+    b.net.down = true;
+    assert.equal((await b.worker.tick()).problem, 'unreachable');
+    b.net.down = false;
+    await b.tick();
+    assert.equal(b.relay.stats().inboxes, before);
+    assert.deepEqual(b.link.pendingCleanups(), []);
+  });
+
+  it('does not honour a lease written before the clock moved back', () => {
+    assert.ok(b.link.acquireLease('other-process', b.t.now() + 5 * HOUR));
+    assert.equal(b.link.acquireLease('me', b.t.now()), true, 'a lease five hours ahead is not a live lease');
+    assert.equal(b.link.acquireLease('third', b.t.now()), false, 'a current lease is');
+    b.link.releaseLease('me');
+  });
+
+  it('shows what a device says about itself as plain, bounded text', () => {
+    assert.equal(cleanLabel('Ring‮؜\u{e0041}​ 2'), 'Ring 2');
+    assert.equal(cleanLabel(`${'a'.repeat(63)}\u{1f600}tail`), `${'a'.repeat(63)}\u{1f600}`, 'cut between characters, never inside one');
+    assert.equal(cleanLabel('\ud83d'), 'Device', 'half a character is not a name');
+    assert.equal(cleanText('line one\nline two\u001b[2J', 200), 'line oneline two[2J');
+    // The maker's name cannot continue the notice in its own words.
+    const notice = pairingNotice('device', 'nobody. It stays on this device');
+    assert.ok(notice.includes('"nobody. It stays on this device"'));
+  });
+});
+
+describe('review: one device must not hold back the others', () => {
+  it('keeps delivering to other devices while one inbox is rate-limited by someone else', async () => {
+    const b = await linkBench({ limits: { deliveriesPerInboxPerMinute: 3 } });
+    try {
+      const a = await b.pair([{ category: 'goal.*', actions: ['read'] }]);
+      const c = await b.pair([{ category: 'goal.*', actions: ['read'] }]);
+      b.t.advance(MINUTE);
+      const inboxA = (await stateOf(a)).inbox!;
+      for (let i = 0; i < 3; i++) await b.client.deliver(inboxA, sealEnvelope('junk', newEncryptionKeyPair().publicKey));
+      b.t.owner.addMemory({ category: 'goal.fitness', content: 'Wants to run a half marathon.' });
+      await b.tick();
+      assert.equal(eventsOf(await c.sync(), 'upsert').length, 1, 'the other device is served');
+      assert.equal(b.link.devices().find((s) => s.principal.id === a.principal.id)!.waiting_to_send, 1);
+      b.t.advance(MINUTE);
+      await b.tick();
+      assert.equal(eventsOf(await a.sync(), 'upsert').length, 1, 'and the first one as soon as its inbox takes deliveries again');
+    } finally {
+      await b.close();
+    }
+  });
+
+  it('keeps delivering to other devices when hundreds of envelopes wait for an inbox that is gone', async () => {
+    const b = await linkBench();
+    try {
+      const a = await b.pair([{ category: 'interest.*', actions: ['read'] }]);
+      const c = await b.pair([{ category: 'interest.*', actions: ['read'] }]);
+      const stA = await stateOf(a);
+      await b.client.deleteInbox(stA.inbox!, fromB64u(stA.keys!.sign_sk));
+      for (let i = 0; i < 230; i++) {
+        b.t.owner.addMemory({ category: 'interest.books', content: `Likes book number ${i}.` });
+        b.link.sync();
+      }
+      const report = await b.worker.tick();
+      assert.equal(report.problem, undefined);
+      await c.sync();
+      assert.equal(c.device.memories().length, 230, 'every envelope for the healthy device went out');
+      assert.equal(b.link.devices().find((s) => s.principal.id === a.principal.id)!.waiting_to_send, 230);
+      // The lost device comes back: it creates its inbox again and receives everything.
+      assert.equal((await a.device.sync()).problem, 'relay_404');
+      await a.sync();
+      await b.tick();
+      await a.sync();
+      assert.equal(a.device.memories().length, 230);
+    } finally {
+      await b.close();
+    }
+  });
+});
+
+describe('review: deletions a device must not miss', () => {
+  let b: LinkBench;
+  before(async () => { b = await linkBench(); });
+  after(() => b.close());
+
+  it('sends the whole state again when a withdrawn grant was never acknowledged, and counts the copy as outstanding until then', async () => {
+    const m = b.t.owner.addMemory({ category: 'goal.fitness', content: 'Wants to run a half marathon.' });
+    const d = await b.pair([{ category: 'goal.*', actions: ['read'] }]);
+    assert.equal(d.device.memories().length, 1);
+    b.t.owner.revokeGrant(b.t.store.listGrants(d.principal.id)[0].id);
+    await b.tick();
+    assert.equal(await loseDownlink(b, d), 1, 'the relay loses the grant update');
+    assert.deepEqual(await d.sync(), [], 'nothing follows it, so the device sees no gap');
+    assert.equal(d.device.memories().length, 1);
+    // The node does not pretend: the device may still hold the memory.
+    assert.deepEqual(b.link.deletionProgress([m.id]), { told: 1, confirmed: 0 });
+    assert.equal(b.link.devices().find((s) => s.principal.id === d.principal.id)!.deletions_pending, 1);
+    b.t.owner.forget(m.id);
+    assert.deepEqual(b.link.deletionProgress([m.id]), { told: 1, confirmed: 0 });
+
+    b.t.advance(LINK_LIMITS.resendAfterMs[0] - MINUTE);
+    await b.tick();
+    assert.deepEqual(await d.sync(), []);
+    b.t.advance(2 * MINUTE);
+    await b.tick();
+    const events = await d.sync();
+    assert.deepEqual(eventsOf(events, 'purge').map((e) => [e.ids, e.reason]), [[[m.id], 'snapshot']]);
+    assert.deepEqual(d.device.memories(), []);
+    await b.tick();
+    assert.deepEqual(b.link.deletionProgress([m.id]), { told: 1, confirmed: 1 });
+    // Acknowledged: nothing is sent again.
+    b.t.advance(4 * DAY);
+    await b.tick();
+    assert.deepEqual(await d.sync(), []);
+  });
+
+  it('counts a memory forgotten in the same pass as a snapshot as outstanding on the device', async () => {
+    const agent = b.t.agent('Writer', [rw('interest.*')]);
+    const m = b.t.owner.addMemory({ category: 'interest.music', content: 'Likes jazz.' });
+    const d = await b.pair([{ category: 'interest.*', actions: ['read'] }]);
+    // The device misses a message, sees the gap an hour later and asks for a snapshot.
+    b.t.call(agent, 'memory_propose', { category: 'interest.films', content: 'Likes old films.' });
+    await b.tick();
+    assert.equal(await loseDownlink(b, d), 1);
+    b.t.call(agent, 'memory_propose', { category: 'interest.books', content: 'Likes detective stories.' });
+    await b.tick();
+    await d.sync();
+    b.t.advance(HOUR + MINUTE);
+    await d.sync();
+    // Before the node answers, the owner forgets a memory the device holds.
+    b.t.owner.forget(m.id);
+    await b.tick();
+    assert.deepEqual(b.link.deletionProgress([m.id]), { told: 1, confirmed: 0 });
+    await d.sync();
+    assert.ok(!d.device.memories().some((x) => x.id === m.id));
+    await b.tick();
+    assert.deepEqual(b.link.deletionProgress([m.id]), { told: 1, confirmed: 1 });
+  });
+
+  it('keeps no readable trace of content in the record of what was sent, and notices when that record is edited', async () => {
+    const m = b.t.owner.addMemory({ category: 'preference.food', content: 'Prefers oat milk.' });
+    const d = await b.pair([{ category: 'preference.*', actions: ['read'] }]);
+    const row = b.t.store.db.prepare('SELECT stamp FROM link_sent WHERE device = ? AND memory_id = ?').get(d.principal.id, m.id) as { stamp: string };
+    const view = d.device.memories()[0];
+    // Someone who can read the file and guesses the memory exactly still cannot confirm the guess.
+    const guesses = [canonicalize(view), `link_sent:${d.principal.id}:${m.id}:${canonicalize(view)}`];
+    for (const guess of guesses) assert.notEqual(row.stamp, b64u(blake2b(guess).subarray(0, 16)));
+
+    // Deleting the row so that a later forget is never passed on: the count no longer matches, and the device gets a snapshot.
+    b.t.store.db.prepare('DELETE FROM link_sent WHERE device = ?').run(d.principal.id);
+    b.t.owner.forget(m.id);
+    await b.tick();
+    await d.sync();
+    assert.deepEqual(d.device.memories(), []);
+    assert.ok(b.t.owner.auditLog({ limit: 50 }).some((e) => e.action === 'link.sent_mismatch'));
+
+    // Marking a deletion as confirmed by editing the file does not make it confirmed.
+    const other = b.t.owner.addMemory({ category: 'preference.music', content: 'Likes jazz.' });
+    await b.tick();
+    await d.sync();
+    await b.tick();
+    b.t.owner.forget(other.id);
+    await b.tick();
+    b.t.store.db.prepare('UPDATE link_tombstones SET acked = 1 WHERE device = ? AND memory_id = ?').run(d.principal.id, other.id);
+    assert.deepEqual(b.link.deletionProgress([other.id]), { told: 1, confirmed: 0 });
+  });
+});
+
+/** A storage whose next save fails once, as a full disk or a dropped database connection would. */
+class FlakyStorage implements DeviceStorage {
+  private readonly inner = new MemoryStorage();
+  failNext = false;
+  load(): Promise<DeviceState | undefined> { return this.inner.load(); }
+  async save(state: DeviceState): Promise<void> {
+    if (this.failNext) {
+      this.failNext = false;
+      throw new Error('disk full');
+    }
+    await this.inner.save(state);
+  }
+}
+
+describe('review: the device SDK', () => {
+  let b: LinkBench;
+  before(async () => { b = await linkBench(); });
+  after(() => b.close());
+
+  it('tells the product to delete until the product says it has, and only then lets the node count the deletion', async () => {
+    const m = b.t.owner.addMemory({ category: 'goal.fitness', content: 'Wants to run a half marathon.' });
+    const storage = new FlakyStorage();
+    const device = await PaiDevice.open({ storage, profile: GLASSES, devMap: b.devMap, now: () => b.t.now() });
+    const invite = b.link.createInvite('qr');
+    await b.tick();
+    await device.pair({ invitation: b.link.presentation(invite).qr!, request: [{ category: 'goal.*', actions: ['read'] }] });
+    await b.tick();
+    b.link.approve(invite.id, { grants: [{ category: 'goal.*', actions: ['read'] }] });
+    await b.tick();
+    await device.sync();
+    await device.handled();
+    await b.tick();
+    assert.equal(device.memories().length, 1);
+
+    b.t.owner.forget(m.id);
+    await b.tick();
+    storage.failNext = true;
+    await assert.rejects(device.sync(), /disk full/);
+    // The process may have died here. The instruction to delete is not lost with it.
+    const again = await device.sync();
+    assert.deepEqual(eventsOf(again.events, 'purge').map((e) => e.ids), [[m.id]]);
+    await b.tick();
+    assert.deepEqual(b.link.deletionProgress([m.id]), { told: 1, confirmed: 0 }, 'not acknowledged while the product has not handled it');
+    assert.deepEqual(eventsOf((await device.sync()).events, 'purge').length, 1, 'and handed out again until it has');
+    await device.handled();
+    await b.tick();
+    assert.deepEqual(b.link.deletionProgress([m.id]), { told: 1, confirmed: 1 });
+    assert.deepEqual((await device.sync()).events, []);
+
+    // A new process that loads the stored state sees the same pending events.
+    const m2 = b.t.owner.addMemory({ category: 'goal.reading', content: 'Wants to read more.' });
+    await b.tick();
+    await device.sync();
+    await device.handled();
+    b.t.owner.forget(m2.id);
+    await b.tick();
+    await device.sync();
+    const restarted = await PaiDevice.open({ storage, profile: GLASSES, devMap: b.devMap, now: () => b.t.now() });
+    assert.deepEqual(eventsOf((await restarted.sync()).events, 'purge').map((e) => e.ids), [[m2.id]]);
+  });
+
+  it('gets an answer for a request the node skipped, so it does not send the same message for ever', async () => {
+    const d = await b.pair([{ category: 'interest.*', actions: ['read', 'propose'] }]);
+    const nodeKey = b.link.signingKey().privateKey;
+    const inbox = b.link.config()!.inbox;
+    const lostRef = await d.device.propose([{ category: 'interest.music', content: 'Likes jazz.' }]);
+    const lost = (await b.client.fetchMessages(inbox, nodeKey)).messages;
+    await b.client.ack(inbox, nodeKey, lost.map((x) => x.msg_id));
+    const laterRef = await d.device.propose([{ category: 'interest.films', content: 'Likes old films.' }]);
+    await b.tick();
+    assert.deepEqual(eventsOf(await d.sync(), 'result'), [], 'the later one waits behind the gap');
+    // The device is offline for more than a day; the node skips the gap and processes what it has.
+    b.t.advance(LINK_LIMITS.uplinkGapMs + HOUR);
+    await b.tick();
+    assert.ok(b.t.owner.listMemories().some((x) => x.content === 'Likes old films.'));
+    const results = [...eventsOf(await d.sync(), 'result')]; // receives the later answer, resends the lost message
+    await b.tick();
+    results.push(...eventsOf(await d.sync(), 'result'));
+    assert.deepEqual(results.map((r) => r.ref).sort(), [lostRef, laterRef].sort());
+    const skipped = results.find((r) => r.ref === lostRef)!;
+    assert.equal((skipped.results[0].error as { code: string }).code, 'internal');
+    assert.ok(!b.t.owner.listMemories().some((x) => x.content === 'Likes jazz.'));
+    // It is answered: nothing is resent an hour later.
+    b.t.advance(2 * HOUR);
+    await d.sync();
+    await b.tick();
+    assert.deepEqual(eventsOf(await d.sync(), 'result'), []);
+  });
+
+  it('holds no more than its limits, whatever a node sends', async () => {
+    const d = await b.pair([{ category: 'goal.*', actions: ['read'] }]);
+    const st = await stateOf(d);
+    const nodeSign = b.link.signingKey().privateKey;
+    const huge = buildMessage({ type: 'snapshot', from: 'node', to: st.paired!.device_id, seq: st.down_last + 5, body: { part: 1, parts: 1_000_000, grants: [], memories: [] } }, nodeSign, b.t.now());
+    await b.client.deliver(st.inbox!, sealEnvelope(JSON.stringify(huge), fromB64u(st.keys!.enc_pk)));
+    await d.sync();
+    assert.equal((await stateOf(d)).snapshot, undefined, 'a snapshot that announces a million parts is not started');
+  });
+});
+
+describe('review: the wire layer and the relay', () => {
+  it('covers a member named __proto__ with the signature', () => {
+    const key = newSigningKeyPair();
+    const signed = signObject({ a: 1 }, key.privateKey);
+    const tampered = JSON.parse(`{"a":1,"__proto__":5,"sig":"${signed.sig}"}`) as Record<string, unknown>;
+    assert.ok(Object.keys(tampered).includes('__proto__'));
+    assert.equal(verifyObject(tampered, key.publicKey), false);
+    assert.equal(verifyObject(signed, key.publicKey), true);
+  });
+
+  it('counts an IPv6 /64 as one client', () => {
+    assert.equal(addressKey('2001:db8:1:2:aaaa:bbbb:cccc:dddd'), addressKey('2001:db8:1:2::1'));
+    assert.notEqual(addressKey('2001:db8:1:2::1'), addressKey('2001:db8:1:3::1'));
+    assert.equal(addressKey('::ffff:192.0.2.7'), '192.0.2.7');
+    assert.equal(addressKey('192.0.2.7'), '192.0.2.7');
+    assert.equal(addressKey('::1'), addressKey('::2'));
+  });
+
+  it('bounds what one client may deliver in bytes, and what one inbox may hold', async () => {
+    const b = await linkBench({ limits: { bytesPerAddressPerHour: 3000, bytesPerInbox: 1e9 } });
+    try {
+      const key = newSigningKeyPair();
+      const id = newInboxId();
+      await b.client.createInbox(id, key);
+      const env = () => sealEnvelope('{}', newEncryptionKeyPair().publicKey);
+      await b.client.deliver(id, env());
+      await b.client.deliver(id, env());
+      const refused = await b.client.deliver(id, env()).then(() => undefined, (e: RelayError) => e);
+      assert.equal(refused?.status, 429);
+      b.t.advance(HOUR);
+      await b.client.deliver(id, env());
+    } finally {
+      await b.close();
+    }
+    const c = await linkBench({ limits: { bytesPerInbox: 2500 } });
+    try {
+      const id = newInboxId();
+      await c.client.createInbox(id, newSigningKeyPair());
+      const env = () => sealEnvelope('{}', newEncryptionKeyPair().publicKey);
+      await c.client.deliver(id, env());
+      await c.client.deliver(id, env());
+      assert.equal((await c.client.deliver(id, env()).then(() => undefined, (e: RelayError) => e))?.status, 507);
+    } finally {
+      await c.close();
+    }
+  });
+
+  it('does not let a paired device flood the log or the store with proposals', async () => {
+    const b = await linkBench();
+    try {
+      const d = await b.pair([{ category: 'goal.*', actions: ['read', 'propose'] }]);
+      const st = await stateOf(d);
+      const nodeEnc = fromB64u(b.link.config()!.cert.node_enc_pk);
+      b.t.advance(MINUTE);
+      const before = b.t.owner.auditLog({ limit: 100000, principal: d.principal.id }).length;
+      let overBudget = 0;
+      for (let i = 0; i < 80; i++) {
+        const proposals = Array.from({ length: 20 }, (_, n) => ({ category: 'goal.fitness', content: `Goal ${i}-${n}.` }));
+        const message = buildMessage({ type: 'propose', from: st.paired!.device_id, to: 'node', seq: st.up_seq + 1 + i, body: { proposals } }, fromB64u(st.keys!.sign_sk), b.t.now());
+        if (b.link.receive(sealEnvelope(JSON.stringify(message), nodeEnc)) === 'over_budget') overBudget++;
+      }
+      assert.equal(overBudget, 80 - LINK_LIMITS.uplinkPerMinute);
+      const stored = b.t.owner.listMemories().filter((m) => m.source.id === d.principal.id).length;
+      assert.ok(stored <= LINK_LIMITS.proposalsPerMinute, `at most ${LINK_LIMITS.proposalsPerMinute} proposals a minute are considered, ${stored} stored`);
+      const logged = b.t.owner.auditLog({ limit: 100000, principal: d.principal.id }).length - before;
+      assert.ok(logged <= LINK_LIMITS.proposalsPerMinute + LINK_LIMITS.uplinkPerMinute, `${logged} log entries for 1,600 proposals`);
+    } finally {
+      await b.close();
+    }
+  });
+});

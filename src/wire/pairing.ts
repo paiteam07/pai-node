@@ -4,7 +4,7 @@ import { b64u, blake2b, fromB64u, randomBytes, sodium, utf8 } from '../crypto.ts
 import { fingerprintOf } from '../identity.ts';
 import { base32Encode, normalizeTyped, randomBase32 } from './base32.ts';
 import { matches, parseAs, WireFormatError } from './schema.ts';
-import { coveredBytes, publicKeyFrom, signBytes, signObject, verifyBytes, verifyObject } from './signed.ts';
+import { coveredBytes, publicKeyFrom, signBytes, signObject, usableEncryptionKey, verifyBytes, verifyObject } from './signed.ts';
 import { filterCovers } from '../taxonomy.ts';
 import { type GrantedAccess, type NodeCert, type PairConfirm, type PairDecline, type PairInvite, type PairRequest, type RequestedAccess, WIRE_VERSION } from './types.ts';
 
@@ -31,6 +31,8 @@ export function verifyNodeCert(cert: unknown): cert is NodeCert {
   const identityPk = publicKeyFrom(c.identity_pk);
   if (!identityPk) return false;
   if (c.user_id !== `usr_${fingerprintOf(identityPk)}`) return false;
+  const nodeEncPk = publicKeyFrom(c.node_enc_pk);
+  if (!nodeEncPk || !usableEncryptionKey(nodeEncPk) || !publicKeyFrom(c.node_sign_pk)) return false;
   return verifyObject(c as unknown as Record<string, unknown>, identityPk);
 }
 
@@ -63,6 +65,8 @@ function checkInvitation(json: string, nowMs: number): PairInvite {
   }
   if (invite.v !== WIRE_VERSION) throw new PairingError('This pairing code is for another version of the protocol.');
   if (!(Date.parse(invite.exp) > nowMs)) throw new PairingError('This pairing code has expired. Ask for a new one.');
+  const nodeEncPk = publicKeyFrom(invite.node_enc_pk);
+  if (!nodeEncPk || !usableEncryptionKey(nodeEncPk)) throw new PairingError('The pairing code is damaged.');
   return invite;
 }
 
@@ -186,7 +190,9 @@ export function verifyPairRequest(request: unknown, secret: Uint8Array): request
   const r = request as PairRequest;
   if (r.v !== WIRE_VERSION) return false;
   const signPk = publicKeyFrom(r.sign_pk);
-  if (!signPk || !publicKeyFrom(r.enc_pk)) return false;
+  const encPk = publicKeyFrom(r.enc_pk);
+  // The node will have to seal its answer to this key. One it cannot seal to is refused here, before the owner ever sees the request.
+  if (!signPk || !encPk || !usableEncryptionKey(encPk)) return false;
   let bytes: Uint8Array;
   let mac: Uint8Array;
   try {

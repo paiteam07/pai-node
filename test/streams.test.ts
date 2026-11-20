@@ -261,7 +261,11 @@ describe('link: what devices send (spec 8.4, 8.5)', () => {
     assert.equal(b.link.receive(await propose(base + 5, 'Walks on Friday.')), 'duplicate', 'the gap was skipped; what was in it is now too late');
 
     // Far too many messages ahead are not kept.
-    for (let i = 0; i < LINK_LIMITS.bufferedMessages; i++) assert.equal(b.link.receive(await propose(base + 20 + i, `Buffered ${i}.`)), 'buffered');
+    for (let i = 0; i < LINK_LIMITS.bufferedMessages; i++) {
+      // Spread over a few minutes: a device also has a budget of messages per minute.
+      if (i % 40 === 0) b.t.advance(MINUTE);
+      assert.equal(b.link.receive(await propose(base + 20 + i, `Buffered ${i}.`)), 'buffered');
+    }
     assert.equal(b.link.receive(await propose(base + 200, 'One too many.')), 'dropped_ahead');
   });
 

@@ -62,7 +62,8 @@ CREATE TABLE IF NOT EXISTS link_invites (id TEXT PRIMARY KEY, exp_ms INTEGER NOT
 CREATE TABLE IF NOT EXISTS link_streams (device TEXT PRIMARY KEY, sealed BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS link_sent (device TEXT NOT NULL, memory_id TEXT NOT NULL, stamp TEXT NOT NULL, PRIMARY KEY (device, memory_id));
 CREATE INDEX IF NOT EXISTS link_sent_memory ON link_sent (memory_id);
-CREATE TABLE IF NOT EXISTS link_tombstones (device TEXT NOT NULL, memory_id TEXT NOT NULL, seq INTEGER NOT NULL, acked INTEGER NOT NULL DEFAULT 0, at_ms INTEGER NOT NULL, PRIMARY KEY (device, memory_id));
+-- tag is a MAC over the row under a store key, so a row cannot be forged or marked as confirmed by editing the file.
+CREATE TABLE IF NOT EXISTS link_tombstones (device TEXT NOT NULL, memory_id TEXT NOT NULL, seq INTEGER NOT NULL, acked INTEGER NOT NULL DEFAULT 0, at_ms INTEGER NOT NULL, tag BLOB NOT NULL, PRIMARY KEY (device, memory_id));
 CREATE INDEX IF NOT EXISTS link_tombstones_memory ON link_tombstones (memory_id);
 CREATE TABLE IF NOT EXISTS link_outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, inbox TEXT NOT NULL, device TEXT, created_ms INTEGER NOT NULL, envelope BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS link_results (device TEXT NOT NULL, ref TEXT NOT NULL, at_ms INTEGER NOT NULL, sealed BLOB NOT NULL, PRIMARY KEY (device, ref));

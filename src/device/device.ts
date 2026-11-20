@@ -37,6 +37,9 @@ export const DEVICE_LIMITS = {
   resendMs: HOUR,
   bufferedMessages: 64,
   pagesPerSync: 20,
+  /** Bounds on what a node can make this end point hold. A maker's cloud pairs with nodes it does not control. */
+  cacheEntries: 50_000,
+  snapshotParts: 512,
 } as const;
 
 export class DeviceError extends Error {}
@@ -79,6 +82,12 @@ export interface DeviceState {
   up_seq: number;
   queue: QueuedMessage[];
   cache: Record<string, AgentView>;
+  /**
+   * What happened that the product has not confirmed handling yet, in order.
+   * It is stored with the rest, so a crash between applying a message and
+   * telling the product cannot lose an instruction to delete.
+   */
+  events: StoredEvent[];
   last_resync_ms?: number;
   last_contact_ms?: number;
 }
@@ -113,7 +122,15 @@ export type DeviceEvent =
   | { type: 'node_moved'; cert_seq: number }
   | { type: 'unpaired' };
 
+/** An event as it is stored: received memories are kept by id and read from the cache when the event is handed out. */
+type StoredEvent = Exclude<DeviceEvent, { type: 'upsert' }> | { type: 'upsert'; ids: string[] };
+
 export interface SyncResult {
+  /**
+   * Everything the product has not confirmed yet, oldest first, including
+   * events from earlier calls. Act on them, then call handled(): only then
+   * are they dropped, and only then does the node hear that deletions were done.
+   */
   events: DeviceEvent[];
   /** Set when the relay could not be reached or refused. State is saved; call sync again later. */
   problem?: string;
@@ -153,8 +170,17 @@ export interface ProposalInput {
   replaces?: string;
 }
 
-function fresh(): DeviceState {
-  return { format: 'pai-device-state', v: 1, down_last: 0, down_buffer: [], acked: 0, up_seq: 0, queue: [], cache: {} };
+/** Whether two relay addresses are the same usable https address. An address this end point would not connect to is never the same as anything. */
+function sameRelay(a: string, b: string): boolean {
+  try {
+    return normalizeRelayUrl(a) === normalizeRelayUrl(b);
+  } catch {
+    return false;
+  }
+}
+
+function fresh(events: StoredEvent[] = []): DeviceState {
+  return { format: 'pai-device-state', v: 1, down_last: 0, down_buffer: [], acked: 0, up_seq: 0, queue: [], cache: {}, events };
 }
 
 export class PaiDevice {
@@ -163,6 +189,8 @@ export class PaiDevice {
   private readonly clients = new Map<string, RelayClient>();
   private inboxReady = false;
   private busy: Promise<unknown> = Promise.resolve();
+  /** How many stored events the last sync() handed out: the ones handled() will drop. */
+  private handedOut = 0;
 
   private constructor(opts: DeviceOptions, state: DeviceState) {
     this.opts = opts;
@@ -172,7 +200,7 @@ export class PaiDevice {
   static async open(opts: DeviceOptions): Promise<PaiDevice> {
     const loaded = await opts.storage.load();
     if (loaded !== undefined && (loaded.format !== 'pai-device-state' || loaded.v !== 1)) throw new DeviceError('The stored device state is not in a format this version reads.');
-    return new PaiDevice(opts, loaded ?? fresh());
+    return new PaiDevice(opts, loaded ? { ...loaded, events: loaded.events ?? [] } : fresh());
   }
 
   private now(): number {
@@ -306,7 +334,7 @@ export class PaiDevice {
       // The keys are stored before the request goes out. If they were lost between the two, the owner
       // could approve a device that can never read the answer.
       this.state = {
-        ...fresh(),
+        ...fresh(before.events),
         keys: { sign_pk: b64u(sign.publicKey), sign_sk: b64u(sign.privateKey), enc_pk: b64u(enc.publicKey), enc_sk: b64u(enc.privateKey) },
         inbox,
         pairing: { invite, requested: structuredClone(opts.request), started_ms: now, request_hash: requestHash(request) },
@@ -334,17 +362,58 @@ export class PaiDevice {
   /** Forgets the pairing and everything cached, on this side only. The owner removes the device on the node. */
   unpair(): Promise<DeviceEvent[]> {
     return this.exclusive(async () => {
-      const events = this.wipe();
+      this.wipe();
       await this.opts.storage.save(this.state);
-      return events;
+      return this.pendingEvents();
     });
   }
 
-  private wipe(): DeviceEvent[] {
+  /** Drops keys, pairing and cache. The events still to be handled stay, with the instruction to delete everything added. */
+  private wipe(): void {
     const had = this.state.paired !== undefined;
-    this.state = fresh();
+    const events = this.state.events;
+    if (had) events.push({ type: 'purge', ids: 'all', reason: 'unpaired' }, { type: 'unpaired' });
+    this.state = fresh(events);
     this.inboxReady = false;
-    return had ? [{ type: 'purge', ids: 'all', reason: 'unpaired' }, { type: 'unpaired' }] : [];
+  }
+
+  /** The stored events as the product receives them. A received memory that has since been deleted again is left out. */
+  private pendingEvents(): DeviceEvent[] {
+    const out: DeviceEvent[] = [];
+    for (const e of this.state.events) {
+      if (e.type !== 'upsert') {
+        out.push(structuredClone(e));
+        continue;
+      }
+      const memories = e.ids.map((id) => this.state.cache[id]).filter((m) => m !== undefined).map((m) => structuredClone(m));
+      if (memories.length > 0) out.push({ type: 'upsert', memories });
+    }
+    this.handedOut = this.state.events.length;
+    return out;
+  }
+
+  /**
+   * Call this when the product has acted on the events sync() returned, in
+   * particular when it has deleted what it was told to delete from every copy
+   * it keeps. The events are dropped, and the node is sent the acknowledgement
+   * it counts as "deleted on this device" (spec 8.5).
+   */
+  handled(): Promise<void> {
+    return this.exclusive(async () => {
+      this.state.events.splice(0, this.handedOut);
+      this.handedOut = 0;
+      this.acknowledge();
+      await this.opts.storage.save(this.state);
+      await this.flush().catch(() => undefined);
+    });
+  }
+
+  /** Queues an acknowledgement of what was processed, once nothing the product still has to delete is outstanding. */
+  private acknowledge(): void {
+    const st = this.state;
+    if (!st.paired || st.down_last <= st.acked || st.events.some((e) => e.type === 'purge')) return;
+    this.queue('ack', { up_to: st.down_last });
+    st.acked = st.down_last;
   }
 
   // ---- sending (spec 8.4, uplink) ---------------------------------------------------------------
@@ -418,10 +487,9 @@ export class PaiDevice {
    */
   sync(): Promise<SyncResult> {
     return this.exclusive(async () => {
-      const events: DeviceEvent[] = [];
       const { keys, inbox } = this.state;
       const relayUrl = this.state.paired?.cert.relay ?? this.state.pairing?.invite.relay;
-      if (!keys || !inbox || relayUrl === undefined) return { events };
+      if (!keys || !inbox || relayUrl === undefined) return { events: this.pendingEvents() };
       const client = this.relay(normalizeRelayUrl(relayUrl));
       const sign = { publicKey: fromB64u(keys.sign_pk), privateKey: fromB64u(keys.sign_sk) };
       try {
@@ -434,40 +502,46 @@ export class PaiDevice {
           const { messages } = await client.fetchMessages(inbox, sign.privateKey, { limit: 20 });
           if (messages.length === 0) break;
           for (const m of messages) {
-            this.handle(m.envelope, events);
+            try {
+              this.handle(m.envelope);
+            } catch {
+              // A message that cannot be handled is ignored like any other that does not check out. It must not stop the rest.
+            }
             // An `unpaired` wiped the keys: nothing after it in this inbox is for us.
             if (!this.state.keys) break;
           }
+          // State and the events it produced are stored together, before the relay is told the messages arrived.
           await this.opts.storage.save(this.state);
           if (!this.state.keys) {
             await client.deleteInbox(inbox, sign.privateKey).catch(() => undefined);
-            return { events };
+            return { events: this.pendingEvents() };
           }
           await client.ack(inbox, sign.privateKey, messages.map((m) => m.msg_id));
           if (messages.length < 20) break;
         }
-        this.housekeeping(events);
+        this.housekeeping();
         await this.opts.storage.save(this.state);
         await this.flush();
       } catch (err) {
         await this.opts.storage.save(this.state);
         if (err instanceof RelayError) {
           if (err.status === 404) this.inboxReady = false;
-          return { events, problem: err.status === 0 ? 'unreachable' : `relay_${err.status}` };
+          return { events: this.pendingEvents(), problem: err.status === 0 ? 'unreachable' : `relay_${err.status}` };
         }
         throw err;
       }
-      return { events };
+      return { events: this.pendingEvents() };
     });
   }
 
-  private housekeeping(events: DeviceEvent[]): void {
+  private housekeeping(): void {
     const now = this.now();
     const st = this.state;
+    const events = st.events;
     if (st.pairing && now - st.pairing.started_ms > DEVICE_LIMITS.pairingWaitMs) {
-      this.state = fresh();
-      this.inboxReady = false;
       events.push({ type: 'declined', reason: 'timeout' });
+      this.state = fresh(events);
+      this.inboxReady = false;
       return;
     }
     if (!st.paired) return;
@@ -490,15 +564,13 @@ export class PaiDevice {
       st.last_resync_ms = now;
       st.last_contact_ms = now;
     }
-    // Acknowledge whatever was processed since the last acknowledgement. This covers "promptly after a tombstone" (spec 8.5).
-    if (st.down_last > st.acked) {
-      this.queue('ack', { up_to: st.down_last });
-      st.acked = st.down_last;
-    }
+    // Acknowledged at once when there is nothing for the product to delete; otherwise when it calls handled().
+    this.acknowledge();
   }
 
   /** Applies one envelope from this device's inbox. Anything that does not check out is ignored. */
-  private handle(envelope: Uint8Array, events: DeviceEvent[]): void {
+  private handle(envelope: Uint8Array): void {
+    const events = this.state.events;
     const keys = this.state.keys!;
     let value: unknown;
     try {
@@ -516,7 +588,7 @@ export class PaiDevice {
         if (!verifyPairConfirm(value, invite.fp, ownRequest)) return;
         // ... and three of our own: it is for this kind of end point, on the relay we were invited to, and gives nothing we did not ask for.
         if (!value.device_id.startsWith(this.opts.profile.kind === 'cloud' ? 'cld_' : 'dev_')) return;
-        if (normalizeRelayUrl(value.node_cert.relay) !== normalizeRelayUrl(invite.relay)) return;
+        if (sameRelay(value.node_cert.relay, invite.relay) !== true) return;
         if (!accessWithin(value.grants, requested)) return;
         this.state.paired = { device_id: value.device_id, identity_pk: value.node_cert.identity_pk, cert: value.node_cert, grants: value.grants };
         this.state.pairing = undefined;
@@ -524,9 +596,9 @@ export class PaiDevice {
         events.push({ type: 'paired', device_id: value.device_id, grants: structuredClone(value.grants) });
       } else if (type === 'pair_decline' && verifyPairDecline(value, fromB64u(invite.secret), ownRequest)) {
         // Only the node that received the invitation secret can decline this request (spec 7.4).
-        this.state = fresh();
-        this.inboxReady = false;
         events.push({ type: 'declined', reason: 'owner' });
+        this.state = fresh(events);
+        this.inboxReady = false;
       }
       return;
     }
@@ -538,7 +610,7 @@ export class PaiDevice {
       // The home node moved or changed its keys (spec 7.3). Only the identity key we stored at pairing can say so.
       if (!verifyNodeCert(value) || value.identity_pk !== paired.identity_pk || value.seq <= paired.cert.seq) return;
       // Following a node to another relay needs a new inbox there and a key_update (spec 8.7), which this version does not do.
-      if (normalizeRelayUrl(value.relay) !== normalizeRelayUrl(paired.cert.relay)) return;
+      if (sameRelay(value.relay, paired.cert.relay) !== true) return;
       const newKey = value.node_sign_pk !== paired.cert.node_sign_pk;
       paired.cert = value;
       // Whatever is queued goes to the inbox and the encryption key the new certificate names.
@@ -567,11 +639,11 @@ export class PaiDevice {
 
     if (message.type === 'unpaired') {
       // Acted on wherever it falls in the stream: deleting is always the safe direction.
-      events.push(...this.wipe());
+      this.wipe();
       return;
     }
     if (message.type === 'snapshot') {
-      this.snapshotPart(message as StreamMessage<SnapshotBody & Record<string, unknown>>, events);
+      this.snapshotPart(message as StreamMessage<SnapshotBody & Record<string, unknown>>);
       return;
     }
     const place = this.state.awaiting_snapshot ? 'ahead' : placeInStream(message.seq, this.state.down_last);
@@ -583,9 +655,9 @@ export class PaiDevice {
       this.state.down_gap_since_ms ??= this.now();
       return;
     }
-    this.apply(message, events);
+    this.apply(message);
     this.state.down_last = message.seq;
-    this.drain(events);
+    this.drain();
   }
 
   /**
@@ -606,12 +678,12 @@ export class PaiDevice {
   }
 
   /** Applies buffered messages that now follow in order (spec 8.5). */
-  private drain(events: DeviceEvent[]): void {
+  private drain(): void {
     const st = this.state;
     st.down_buffer = st.down_buffer.filter((b) => b.seq > st.down_last).sort((a, b) => a.seq - b.seq);
     while (st.down_buffer.length > 0 && st.down_buffer[0].seq === st.down_last + 1) {
       const next = st.down_buffer.shift()!;
-      this.apply(next, events);
+      this.apply(next);
       st.down_last = next.seq;
     }
     if (st.down_buffer.length === 0) st.down_gap_since_ms = undefined;
@@ -623,10 +695,11 @@ export class PaiDevice {
    * or before the position already reached, so an old snapshot played back by
    * a relay cannot bring deleted memories back.
    */
-  private snapshotPart(message: StreamMessage<SnapshotBody & Record<string, unknown>>, events: DeviceEvent[]): void {
+  private snapshotPart(message: StreamMessage<SnapshotBody & Record<string, unknown>>): void {
     const st = this.state;
+    const events = st.events;
     const { part, parts } = message.body;
-    if (part > parts) return;
+    if (part > parts || parts > DEVICE_LIMITS.snapshotParts) return;
     const base = message.seq - part;
     if (base < 0 || base + parts <= st.down_last) return;
     if (!st.snapshot || base > st.snapshot.base) st.snapshot = { base, parts, got: {} };
@@ -637,7 +710,14 @@ export class PaiDevice {
     const bodies = Array.from({ length: parts }, (_, i) => st.snapshot!.got[String(i + 1)]);
     const grants = bodies[parts - 1].grants;
     const next: Record<string, AgentView> = {};
-    for (const body of bodies) for (const m of body.memories) if (this.mayCache(m, grants)) next[m.id] = m;
+    let kept = 0;
+    for (const body of bodies) {
+      for (const m of body.memories) {
+        if (!this.mayCache(m, grants) || (!(m.id in next) && kept >= DEVICE_LIMITS.cacheEntries)) continue;
+        if (!(m.id in next)) kept++;
+        next[m.id] = m;
+      }
+    }
     const removed = Object.keys(st.cache).filter((id) => !(id in next));
     st.cache = next;
     st.paired!.grants = grants;
@@ -646,22 +726,24 @@ export class PaiDevice {
     st.down_last = base + parts;
     // Buffered messages up to here are dropped: the snapshot already reflects them. Answers to this
     // device's own requests are the exception. They are not part of the cache, so they are still delivered.
-    for (const held of st.down_buffer.filter((m) => m.seq <= st.down_last && m.type === 'result').sort((x, y) => x.seq - y.seq)) this.apply(held, events);
+    for (const held of st.down_buffer.filter((m) => m.seq <= st.down_last && m.type === 'result').sort((x, y) => x.seq - y.seq)) this.apply(held);
     if (removed.length > 0) events.push({ type: 'purge', ids: removed, reason: 'snapshot' });
     events.push({ type: 'grants', grants: structuredClone(grants) });
-    if (Object.keys(next).length > 0) events.push({ type: 'upsert', memories: Object.values(next).map((m) => structuredClone(m)) });
-    this.drain(events);
+    if (Object.keys(next).length > 0) events.push({ type: 'upsert', ids: Object.keys(next) });
+    this.drain();
   }
 
-  private apply(message: StreamMessage, events: DeviceEvent[]): void {
+  private apply(message: StreamMessage): void {
     const st = this.state;
+    const events = st.events;
     const body = message.body as Record<string, any>;
     switch (message.type) {
       case 'upsert': {
         // Rule 1: cache only what a current read grant covers.
-        const kept = (body.memories as AgentView[]).filter((m) => this.mayCache(m, st.paired!.grants));
+        let room = DEVICE_LIMITS.cacheEntries - Object.keys(st.cache).length;
+        const kept = (body.memories as AgentView[]).filter((m) => this.mayCache(m, st.paired!.grants) && (m.id in st.cache || room-- > 0));
         for (const m of kept) st.cache[m.id] = m;
-        if (kept.length > 0) events.push({ type: 'upsert', memories: kept.map((m) => structuredClone(m)) });
+        if (kept.length > 0) events.push({ type: 'upsert', ids: kept.map((m) => m.id) });
         break;
       }
       case 'tombstone': {

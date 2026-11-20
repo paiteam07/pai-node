@@ -65,6 +65,8 @@ try {
   const sync = async (device) => {
     const result = await device.sync();
     if (result.problem) throw new Error(`a device could not reach the relay: ${result.problem}`);
+    // A real product deletes its own copies here, then says so. Only then does the node count a deletion as done.
+    await device.handled();
     return result.events;
   };
   const approve = (inviteId) => {

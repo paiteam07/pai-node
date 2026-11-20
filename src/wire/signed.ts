@@ -20,8 +20,9 @@ export function newEncryptionKeyPair(): KeyPair {
 
 /** The bytes a signature or MAC covers: the object without the named members, in canonical form. */
 export function coveredBytes(obj: Record<string, unknown>, without: readonly string[]): Uint8Array {
-  const rest: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(obj)) if (!without.includes(key)) rest[key] = value;
+  // No prototype: a member named "__proto__" must be covered like any other, not swallowed by an assignment.
+  const rest: Record<string, unknown> = Object.create(null);
+  for (const key of Object.keys(obj)) if (!without.includes(key)) rest[key] = obj[key];
   return utf8.encode(canonicalize(rest));
 }
 
@@ -54,6 +55,21 @@ export function verifyObject(obj: Record<string, unknown>, signPk: Uint8Array): 
     return false;
   }
   return verifyBytes(bytes, obj.sig, signPk);
+}
+
+/**
+ * Whether a message can be sealed to this X25519 key. A key of small order
+ * (all zeros, for example) has the right length but makes sealing fail, so a
+ * key taken from someone else is checked before anything depends on it.
+ */
+export function usableEncryptionKey(encPk: Uint8Array): boolean {
+  if (encPk.length !== 32) return false;
+  try {
+    sodium.crypto_box_seal(new Uint8Array(1), encPk);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** A 32-byte public key from its base64url form, or undefined if it is not one. */

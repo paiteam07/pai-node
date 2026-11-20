@@ -39,6 +39,12 @@ export interface TickReport {
 const UPLINK_PAGES_PER_TICK = 10;
 const POISON_ATTEMPTS = 3;
 
+/** Whether an error says the store was locked by another process, rather than that something is wrong. */
+function isBusy(err: unknown): boolean {
+  const e = err as { errcode?: number; message?: string };
+  return e?.errcode === 5 || e?.errcode === 6 || /database is locked|database table is locked|SQLITE_BUSY/i.test(e?.message ?? '');
+}
+
 export class LinkWorker {
   private readonly link: Link;
   private readonly node: PaiNode;
@@ -47,6 +53,8 @@ export class LinkWorker {
   private client: RelayClient | undefined;
   private inboxReady = false;
   private readonly failures = new Map<string, number>();
+  private dropped: Record<string, number> = {};
+  private lastDroppedLogMs = 0;
   private running: Promise<TickReport> | undefined;
   private timer: NodeJS.Timeout | undefined;
   private listenAbort: AbortController | undefined;
@@ -154,32 +162,46 @@ export class LinkWorker {
   /** Publishes new invitations, collects pairing requests for open ones, and clears expired ones. */
   private async invitations(relay: RelayClient): Promise<number> {
     let requests = 0;
+    let unreachable: unknown;
     for (const invite of this.link.listInvites()) {
       // Each pairing inbox has its own key, so the relay cannot tell it belongs to this node (spec 8.1).
       const key = this.link.inviteKey(invite);
       // Run out or withdrawn: nothing more to do here, it is cleared below.
       if (this.node.now() > Date.parse(invite.exp)) continue;
-      if (invite.state === 'new') {
-        await relay.createInbox(invite.inbox, key);
-        if (invite.mode === 'code') {
-          const drop = this.link.drop(invite);
-          await this.dropRelay(relay).putDrop(drop.lookup_id, drop.body);
+      // One invitation that goes wrong must not stop the others, or the rest of the pass.
+      try {
+        if (invite.state === 'new') {
+          await relay.createInbox(invite.inbox, key);
+          if (invite.mode === 'code') {
+            const drop = this.link.drop(invite);
+            await this.dropRelay(relay).putDrop(drop.lookup_id, drop.body);
+          }
+          this.link.markPublished(invite.id);
+        } else if (invite.state === 'open') {
+          const { messages } = await relay.fetchMessages(invite.inbox, key.privateKey, { limit: 20 });
+          let accepted = false;
+          for (const m of messages) accepted = this.link.receivePairRequest(invite.id, m.envelope, m.received_at) || accepted;
+          if (accepted) requests++;
+          else if (messages.length > 0) await relay.ack(invite.inbox, key.privateKey, messages.map((m) => m.msg_id));
         }
-        this.link.markPublished(invite.id);
-      } else if (invite.state === 'open') {
-        const { messages } = await relay.fetchMessages(invite.inbox, key.privateKey, { limit: 20 });
-        let accepted = false;
-        for (const m of messages) accepted = this.link.receivePairRequest(invite.id, m.envelope, m.received_at) || accepted;
-        if (accepted) {
-          // The invitation is good for one request: its inbox goes, so nothing more can be sent to it (spec 7.4).
-          requests++;
-          await relay.deleteInbox(invite.inbox, key.privateKey);
-        } else if (messages.length > 0) {
-          await relay.ack(invite.inbox, key.privateKey, messages.map((m) => m.msg_id));
-        }
+      } catch (err) {
+        if (err instanceof RelayError && err.status === 0) unreachable = err;
+        else if (err instanceof RelayError && err.status === 404) this.link.cancelInvite(invite.id);
+        else this.opts.log?.(`link: an invitation could not be handled (${err instanceof RelayError ? `relay ${err.status}` : 'error'})`);
       }
     }
-    for (const gone of this.link.expireInvites()) await relay.deleteInbox(gone.inbox, gone.key.privateKey).catch(() => undefined);
+    this.link.expireInvites();
+    // Pairing inboxes that are used up or ran out are deleted on the relay, and that is tried again if it fails.
+    for (const gone of this.link.pendingCleanups()) {
+      try {
+        await relay.deleteInbox(gone.inbox, gone.key.privateKey);
+        this.link.cleanedUp(gone.inbox);
+      } catch (err) {
+        if (err instanceof RelayError && err.status === 0) unreachable = err;
+      }
+    }
+    // A relay that cannot be reached at all is a problem for the whole pass, and is reported as one.
+    if (unreachable) throw unreachable;
     return requests;
   }
 
@@ -203,58 +225,74 @@ export class LinkWorker {
     this.lastFetchMs = now;
     const config = this.link.config()!;
     const key = this.link.signingKey();
-    const dropped: Record<string, number> = {};
     let handled = 0;
     for (let page = 0; page < UPLINK_PAGES_PER_TICK; page++) {
       const { messages } = await relay.fetchMessages(config.inbox, key.privateKey, { limit: 20 });
       if (messages.length === 0) break;
       const done: string[] = [];
+      let busy = false;
       for (const m of messages) {
         let outcome: string;
         try {
           outcome = this.link.receive(m.envelope);
           this.failures.delete(m.msg_id);
-        } catch {
-          // The store refused (for example it was busy). Leave the message on the relay and try again,
-          // but not forever: a message that keeps failing is dropped so it cannot block the ones behind it.
+        } catch (err) {
+          // A store that is busy is not the message's fault: stop here and take it up again on the next pass.
+          if (isBusy(err)) {
+            busy = true;
+            break;
+          }
+          // Anything else is tried a few times, then the message is dropped so it cannot block the ones behind it.
           const attempts = (this.failures.get(m.msg_id) ?? 0) + 1;
           this.failures.set(m.msg_id, attempts);
-          if (attempts < POISON_ATTEMPTS) continue;
+          if (attempts < POISON_ATTEMPTS) break;
           this.failures.delete(m.msg_id);
           outcome = 'failed';
         }
         done.push(m.msg_id);
         if (outcome === 'processed' || outcome === 'duplicate' || outcome === 'buffered') handled++;
-        else dropped[outcome] = (dropped[outcome] ?? 0) + 1;
+        else this.dropped[outcome] = (this.dropped[outcome] ?? 0) + 1;
       }
       if (done.length > 0) await relay.ack(config.inbox, key.privateKey, done);
-      if (done.length < messages.length) break;
+      if (busy || done.length < messages.length) break;
       // More may be waiting: fetch again on the next pass even without a "new" event.
       this.wantFetch = messages.length === 20;
     }
-    // One line for everything that was dropped, so junk sent to the inbox cannot flood the log (spec 8.4: "dropped and logged").
-    if (Object.keys(dropped).length > 0) this.node.audit('anonymous', 'inbox.dropped', [], 'dropped', dropped);
+    // Dropped messages are logged (spec 8.4), as one line per ten minutes, so that junk sent to the inbox cannot flood the log.
+    if (Object.keys(this.dropped).length > 0 && now - this.lastDroppedLogMs >= 10 * 60_000) {
+      this.node.audit('anonymous', 'inbox.dropped', [], 'dropped', this.dropped);
+      this.dropped = {};
+      this.lastDroppedLogMs = now;
+    }
     return handled;
   }
 
-  /** Hands queued envelopes to the relay, keeping the order within each inbox. */
+  /**
+   * Hands queued envelopes to the relay, keeping the order within each inbox.
+   * An inbox the relay will not take a delivery for (gone, full, or over its
+   * rate limit) holds back only its own envelopes: the others are still sent.
+   */
   private async flush(relay: RelayClient): Promise<number> {
     let delivered = 0;
     const blocked = new Set<string>();
-    for (const row of this.link.outbox()) {
-      if (blocked.has(row.inbox)) continue;
-      try {
-        await relay.deliver(row.inbox, row.envelope);
-      } catch (err) {
-        // A missing or full inbox holds back only that device. Anything else is trouble with the relay itself.
-        if (err instanceof RelayError && (err.status === 404 || err.status === 507)) {
+    let limited = 0;
+    for (let batch = 0; batch < 10; batch++) {
+      const rows = this.link.outbox(200, [...blocked]);
+      if (rows.length === 0) break;
+      for (const row of rows) {
+        if (blocked.has(row.inbox)) continue;
+        try {
+          await relay.deliver(row.inbox, row.envelope);
+        } catch (err) {
+          if (!(err instanceof RelayError) || ![404, 429, 507].includes(err.status)) throw err;
           blocked.add(row.inbox);
+          // Refused for many inboxes in a row means the relay is limiting this node as a whole: stop for now.
+          if (err.status === 429 && ++limited >= 5) return delivered;
           continue;
         }
-        throw err;
+        this.link.delivered(row.id);
+        delivered++;
       }
-      this.link.delivered(row.id);
-      delivered++;
     }
     return delivered;
   }
