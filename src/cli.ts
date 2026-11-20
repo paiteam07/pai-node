@@ -488,7 +488,7 @@ async function main(): Promise<void> {
         for (const d of devices) {
           out(`${d.principal.id}  ${d.principal.name} — ${d.generic_name}, ${d.principal.device!.maker} ${d.principal.device!.model}`);
           out(`  last heard from: ${d.last_seen_at ?? 'never'}; waiting to send: ${d.waiting_to_send}; deletions not yet confirmed: ${d.deletions_pending}`);
-          for (const g of d.grants) out(`  ${g.id}  ${describeGrant(g)}`);
+          for (const g of d.grants) out(`  ${describeGrant(g)}`);
         }
         break;
       }

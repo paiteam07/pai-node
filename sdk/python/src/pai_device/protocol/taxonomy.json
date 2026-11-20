@@ -1,0 +1,166 @@
+{
+  "categories": [
+    {
+      "category": "profile",
+      "description": "How to address the user, languages, time zone, basic background",
+      "default_sensitivity": "low",
+      "restricted": false,
+      "subcategories": [
+        "profile.name",
+        "profile.language",
+        "profile.timezone",
+        "profile.background"
+      ]
+    },
+    {
+      "category": "preference",
+      "description": "Communication style, work habits, tastes",
+      "default_sensitivity": "low",
+      "restricted": false,
+      "subcategories": [
+        "preference.communication",
+        "preference.work",
+        "preference.food",
+        "preference.media",
+        "preference.home"
+      ]
+    },
+    {
+      "category": "schedule",
+      "description": "Plans and routines, as context. Calendar events stay in calendar systems.",
+      "default_sensitivity": "low",
+      "restricted": false,
+      "subcategories": [
+        "schedule.today",
+        "schedule.habits",
+        "schedule.travel"
+      ]
+    },
+    {
+      "category": "goal",
+      "description": "Goals the user is working toward",
+      "default_sensitivity": "low",
+      "restricted": false,
+      "subcategories": [
+        "goal.learning",
+        "goal.career",
+        "goal.personal"
+      ]
+    },
+    {
+      "category": "interest",
+      "description": "Topics and hobbies",
+      "default_sensitivity": "low",
+      "restricted": false,
+      "subcategories": [
+        "interest.topics",
+        "interest.hobbies"
+      ]
+    },
+    {
+      "category": "work",
+      "description": "Role, projects, deadlines",
+      "default_sensitivity": "medium",
+      "restricted": false,
+      "subcategories": [
+        "work.role",
+        "work.project"
+      ]
+    },
+    {
+      "category": "device",
+      "description": "Device state and context of use",
+      "default_sensitivity": "medium",
+      "restricted": false,
+      "subcategories": [
+        "device.context",
+        "device.setup"
+      ]
+    },
+    {
+      "category": "place",
+      "description": "Home, work and places the user often visits",
+      "default_sensitivity": "high",
+      "restricted": false,
+      "subcategories": [
+        "place.home",
+        "place.work",
+        "place.frequent"
+      ]
+    },
+    {
+      "category": "relationship",
+      "description": "People in the user's life",
+      "default_sensitivity": "high",
+      "restricted": false,
+      "subcategories": [
+        "relationship.family",
+        "relationship.work",
+        "relationship.friends"
+      ]
+    },
+    {
+      "category": "health",
+      "description": "Health, medical information, body metrics",
+      "default_sensitivity": "restricted",
+      "restricted": true,
+      "subcategories": [
+        "health.sleep",
+        "health.activity",
+        "health.medical"
+      ]
+    },
+    {
+      "category": "finance",
+      "description": "Income, accounts, spending",
+      "default_sensitivity": "restricted",
+      "restricted": true,
+      "subcategories": [
+        "finance.spending",
+        "finance.accounts"
+      ]
+    },
+    {
+      "category": "identity",
+      "description": "Documents, government ids, biometrics",
+      "default_sensitivity": "restricted",
+      "restricted": true,
+      "subcategories": []
+    }
+  ],
+  "extension": {
+    "category": "x",
+    "description": "Maker extensions (§4.5)",
+    "floor": "medium"
+  },
+  "slots": [
+    {
+      "slot": "profile.name#preferred",
+      "example": "The user likes to be called Sam."
+    },
+    {
+      "slot": "profile.language#primary",
+      "example": "The user speaks Chinese and English, Chinese first."
+    },
+    {
+      "slot": "profile.timezone#home",
+      "example": "The user's home time zone is Asia/Singapore."
+    },
+    {
+      "slot": "schedule.today#focus",
+      "example": "The user is focusing and does not want to be disturbed before 15:00."
+    },
+    {
+      "slot": "schedule.habits#wake",
+      "example": "The user usually wakes at 07:00 on weekdays."
+    },
+    {
+      "slot": "schedule.habits#sleep",
+      "example": "The user usually goes to bed around 23:30."
+    },
+    {
+      "slot": "preference.communication#reply_length",
+      "example": "The user prefers short answers."
+    }
+  ]
+}

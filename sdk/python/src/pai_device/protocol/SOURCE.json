@@ -1,0 +1,11 @@
+{
+  "commit": "b60ffbfe171e436d1da5f4dc723e58812f708bbc",
+  "files": [
+    "memory.schema.json",
+    "slots.schema.json",
+    "grant.schema.json",
+    "identity.schema.json",
+    "inbox.schema.json",
+    "memory_get.json"
+  ]
+}

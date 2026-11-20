@@ -1,0 +1,113 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "slots.schema.json",
+  "title": "PAI registered slots",
+  "description": "PAI Protocol 0.1, section 4.6. For a memory in a registered slot (category#key), value is required and must match that slot's schema, so devices can act on it without parsing content. $defs/slotBinding applies these rules to a memory object; tombstones (status forgotten) are exempt.",
+  "$defs": {
+    "slotBinding": {
+      "allOf": [
+        { "$ref": "#/$defs/bind_profile_name__preferred" },
+        { "$ref": "#/$defs/bind_profile_language__primary" },
+        { "$ref": "#/$defs/bind_profile_timezone__home" },
+        { "$ref": "#/$defs/bind_schedule_today__focus" },
+        { "$ref": "#/$defs/bind_schedule_habits__wake" },
+        { "$ref": "#/$defs/bind_schedule_habits__sleep" },
+        { "$ref": "#/$defs/bind_preference_communication__reply_length" }
+      ]
+    },
+    "notTombstone": {
+      "not": { "properties": { "status": { "const": "forgotten" } }, "required": ["status"] }
+    },
+
+    "bind_profile_name__preferred": {
+      "if": { "properties": { "category": { "const": "profile.name" }, "key": { "const": "preferred" } }, "required": ["category", "key"], "allOf": [{ "$ref": "#/$defs/notTombstone" }] },
+      "then": { "required": ["value"], "properties": { "value": { "$ref": "#/$defs/profile_name__preferred" } } }
+    },
+    "bind_profile_language__primary": {
+      "if": { "properties": { "category": { "const": "profile.language" }, "key": { "const": "primary" } }, "required": ["category", "key"], "allOf": [{ "$ref": "#/$defs/notTombstone" }] },
+      "then": { "required": ["value"], "properties": { "value": { "$ref": "#/$defs/profile_language__primary" } } }
+    },
+    "bind_profile_timezone__home": {
+      "if": { "properties": { "category": { "const": "profile.timezone" }, "key": { "const": "home" } }, "required": ["category", "key"], "allOf": [{ "$ref": "#/$defs/notTombstone" }] },
+      "then": { "required": ["value"], "properties": { "value": { "$ref": "#/$defs/profile_timezone__home" } } }
+    },
+    "bind_schedule_today__focus": {
+      "if": { "properties": { "category": { "const": "schedule.today" }, "key": { "const": "focus" } }, "required": ["category", "key"], "allOf": [{ "$ref": "#/$defs/notTombstone" }] },
+      "then": { "required": ["value"], "properties": { "value": { "$ref": "#/$defs/schedule_today__focus" } } }
+    },
+    "bind_schedule_habits__wake": {
+      "if": { "properties": { "category": { "const": "schedule.habits" }, "key": { "const": "wake" } }, "required": ["category", "key"], "allOf": [{ "$ref": "#/$defs/notTombstone" }] },
+      "then": { "required": ["value"], "properties": { "value": { "$ref": "#/$defs/schedule_habits__time" } } }
+    },
+    "bind_schedule_habits__sleep": {
+      "if": { "properties": { "category": { "const": "schedule.habits" }, "key": { "const": "sleep" } }, "required": ["category", "key"], "allOf": [{ "$ref": "#/$defs/notTombstone" }] },
+      "then": { "required": ["value"], "properties": { "value": { "$ref": "#/$defs/schedule_habits__time" } } }
+    },
+    "bind_preference_communication__reply_length": {
+      "if": { "properties": { "category": { "const": "preference.communication" }, "key": { "const": "reply_length" } }, "required": ["category", "key"], "allOf": [{ "$ref": "#/$defs/notTombstone" }] },
+      "then": { "required": ["value"], "properties": { "value": { "$ref": "#/$defs/preference_communication__reply_length" } } }
+    },
+
+    "profile_name__preferred": {
+      "x-pai-slot": "profile.name#preferred",
+      "description": "How the user likes to be addressed.",
+      "type": "object",
+      "properties": { "name": { "type": "string", "minLength": 1, "maxLength": 64 } },
+      "required": ["name"],
+      "additionalProperties": false
+    },
+    "profile_language__primary": {
+      "x-pai-slot": "profile.language#primary",
+      "description": "Languages the user uses, most preferred first.",
+      "type": "object",
+      "properties": {
+        "tags": { "type": "array", "items": { "$ref": "memory.schema.json#/$defs/lang" }, "minItems": 1, "maxItems": 10, "uniqueItems": true }
+      },
+      "required": ["tags"],
+      "additionalProperties": false
+    },
+    "profile_timezone__home": {
+      "x-pai-slot": "profile.timezone#home",
+      "description": "The user's home time zone, as an IANA time zone name.",
+      "type": "object",
+      "properties": { "tz": { "type": "string", "pattern": "^(?:UTC|[A-Za-z_]+(?:/[A-Za-z0-9_+-]+){1,2})$" } },
+      "required": ["tz"],
+      "additionalProperties": false
+    },
+    "schedule_today__focus": {
+      "x-pai-slot": "schedule.today#focus",
+      "description": "A focus or do-not-disturb block. Devices follow it (silence alerts, set lights). The memory's valid_until SHOULD equal until.",
+      "type": "object",
+      "properties": {
+        "mode": { "type": "string", "enum": ["focus", "do_not_disturb"] },
+        "from": { "$ref": "memory.schema.json#/$defs/timestamp" },
+        "until": { "$ref": "memory.schema.json#/$defs/timestamp" }
+      },
+      "required": ["mode", "until"],
+      "additionalProperties": false
+    },
+    "schedule_habits__time": {
+      "x-pai-slot": ["schedule.habits#wake", "schedule.habits#sleep"],
+      "description": "A usual time of day, optionally limited to some weekdays.",
+      "type": "object",
+      "properties": {
+        "time": { "type": "string", "pattern": "^(?:[01]\\d|2[0-3]):[0-5]\\d$" },
+        "days": { "type": "array", "items": { "$ref": "#/$defs/weekday" }, "minItems": 1, "maxItems": 7, "uniqueItems": true }
+      },
+      "required": ["time"],
+      "additionalProperties": false
+    },
+    "preference_communication__reply_length": {
+      "x-pai-slot": "preference.communication#reply_length",
+      "description": "How long the user likes answers to be.",
+      "type": "object",
+      "properties": { "length": { "type": "string", "enum": ["short", "medium", "long"] } },
+      "required": ["length"],
+      "additionalProperties": false
+    },
+    "weekday": {
+      "type": "string",
+      "enum": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+    }
+  }
+}

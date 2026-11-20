@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pai-device"
+version = "0.1.0"
+description = "PAI device SDK: the Device profile of PAI Protocol 0.1 (pairing, the encrypted inbox, the cache and its rules)"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+dependencies = ["PyNaCl>=1.5", "jsonschema>=4.18"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+pai_device = ["protocol/*.json"]
