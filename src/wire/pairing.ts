@@ -97,18 +97,30 @@ export interface CodeDerived {
   secret: Uint8Array;
 }
 
-function tagged(tag: string, code: string): Uint8Array {
-  return utf8.encode(tag + code);
+function tagged(tag: string, root: Uint8Array): Uint8Array {
+  const prefix = utf8.encode(tag);
+  const out = new Uint8Array(prefix.length + root.length);
+  out.set(prefix, 0);
+  out.set(root, prefix.length);
+  return out;
 }
 
-/** The three values both sides derive from a pairing code. `code` is 12 characters, already normalized. */
+/**
+ * The three values both sides derive from a pairing code (spec 8.2). `code` is
+ * 12 characters, already normalized. The derivation is deliberately slow
+ * (Argon2id): the relay holds the drop and its address, and with a fast hash
+ * it could try codes offline or build a table for every code in advance.
+ */
 export function deriveFromCode(code: string): CodeDerived {
   if (!/^[0-9A-HJKMNP-TV-Z]{12}$/.test(code)) throw new PairingError('A pairing code has 12 letters and digits.');
-  return {
-    lookup_id: base32Encode(sodium.crypto_generichash(16, tagged('PAI-DROP-ID', code), null)),
-    dropKey: blake2b(tagged('PAI-DROP-KEY', code)),
-    secret: blake2b(tagged('PAI-PAIR-SECRET', code)),
+  const root = sodium.crypto_pwhash(32, utf8.encode(code), utf8.encode('PAI-DROP-SALT-01'), 3, 2097152, sodium.crypto_pwhash_ALG_ARGON2ID13);
+  const derived = {
+    lookup_id: base32Encode(sodium.crypto_generichash(16, tagged('PAI-DROP-ID', root), null)),
+    dropKey: blake2b(tagged('PAI-DROP-KEY', root)),
+    secret: blake2b(tagged('PAI-PAIR-SECRET', root)),
   };
+  sodium.memzero(root);
+  return derived;
 }
 
 const NONCE_BYTES = 24;
@@ -189,25 +201,57 @@ export function verifyPairRequest(request: unknown, secret: Uint8Array): request
   return verifyBytes(bytes, r.sig, signPk);
 }
 
-export function buildPairConfirm(fields: { device_id: string; node_cert: NodeCert; grants: GrantedAccess[]; issued_at: string }, nodeSignSk: Uint8Array): PairConfirm {
+/**
+ * What binds a confirmation or a decline to the request it answers (spec
+ * 7.4): BLAKE2b-256 over the request without mac and sig, canonicalized. These
+ * are the bytes the request's own mac and sig cover.
+ */
+export function requestHash(request: PairRequest): string {
+  return b64u(blake2b(coveredBytes(request as unknown as Record<string, unknown>, REQUEST_UNSIGNED)));
+}
+
+export function buildPairConfirm(fields: { device_id: string; request: string; node_cert: NodeCert; grants: GrantedAccess[]; issued_at: string }, nodeSignSk: Uint8Array): PairConfirm {
   return signObject({ type: 'pair_confirm' as const, v: WIRE_VERSION, ...fields }, nodeSignSk);
 }
 
 /**
- * The three checks a device makes on a confirmation (spec 7.4, step 5): the
+ * The checks a device makes on a confirmation (spec 7.4, step 5): the
  * identity key signed the certificate, the identity is the one named in the
- * invitation, and the node key in the certificate signed the confirmation.
+ * invitation, the node key in the certificate signed the confirmation, and
+ * the confirmation answers this device's own request.
  */
-export function verifyPairConfirm(confirm: unknown, inviteFingerprint: string): confirm is PairConfirm {
+export function verifyPairConfirm(confirm: unknown, inviteFingerprint: string, ownRequestHash: string): confirm is PairConfirm {
   if (!matches('pairConfirm', confirm)) return false;
   const c = confirm as PairConfirm;
   if (c.v !== WIRE_VERSION) return false;
   if (!verifyNodeCert(c.node_cert)) return false;
   if (fingerprintOf(publicKeyFrom(c.node_cert.identity_pk)!) !== inviteFingerprint) return false;
   const nodeSignPk = publicKeyFrom(c.node_cert.node_sign_pk);
-  return nodeSignPk !== undefined && verifyObject(c as unknown as Record<string, unknown>, nodeSignPk);
+  if (nodeSignPk === undefined || !verifyObject(c as unknown as Record<string, unknown>, nodeSignPk)) return false;
+  return c.request === ownRequestHash;
 }
 
-export function buildPairDecline(issuedAt: string, nodeSignSk: Uint8Array): PairDecline {
-  return signObject({ type: 'pair_decline' as const, v: WIRE_VERSION, issued_at: issuedAt }, nodeSignSk);
+const DECLINE_UNSIGNED: readonly string[] = ['mac'];
+
+/** A decline carries a MAC under the invitation secret, because the device holds no node key at that point (spec 7.4). */
+export function buildPairDecline(fields: { request: string; issued_at: string }, secret: Uint8Array): PairDecline {
+  if (secret.length !== 32) throw new Error('An invitation secret is 32 bytes');
+  const unsigned = { type: 'pair_decline' as const, v: WIRE_VERSION, ...fields };
+  return { ...unsigned, mac: b64u(sodium.crypto_auth(coveredBytes(unsigned, DECLINE_UNSIGNED), secret)) };
+}
+
+/** A device accepts a decline only if its MAC verifies under the invitation secret and it names the device's own request. */
+export function verifyPairDecline(decline: unknown, secret: Uint8Array, ownRequestHash: string): decline is PairDecline {
+  if (!matches('pairDecline', decline) || secret.length !== 32) return false;
+  const d = decline as PairDecline;
+  if (d.v !== WIRE_VERSION || d.request !== ownRequestHash) return false;
+  let mac: Uint8Array;
+  let bytes: Uint8Array;
+  try {
+    mac = fromB64u(d.mac);
+    bytes = coveredBytes(d as unknown as Record<string, unknown>, DECLINE_UNSIGNED);
+  } catch {
+    return false;
+  }
+  return mac.length === sodium.crypto_auth_BYTES && sodium.crypto_auth_verify(mac, bytes, secret);
 }

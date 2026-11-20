@@ -16,6 +16,8 @@
     "publicKey": { "description": "32-byte Ed25519 or X25519 public key, base64url.", "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$" },
     "signature": { "description": "64-byte Ed25519 signature, base64url.", "type": "string", "pattern": "^[A-Za-z0-9_-]{86}$" },
     "secret32": { "description": "32 random bytes, base64url.", "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$" },
+    "hash32": { "description": "A 32-byte BLAKE2b-256 digest, base64url.", "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$" },
+    "mac32": { "description": "A 32-byte crypto_auth tag (HMAC-SHA-512-256), base64url.", "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$" },
     "fingerprint": {
       "description": "First 10 bytes of BLAKE2b-256 over the identity public key, as 16 Crockford base32 characters.",
       "type": "string",
@@ -27,7 +29,11 @@
       "type": "string",
       "pattern": "^ibx_[0-9A-HJKMNP-TV-Z]{26}$"
     },
-    "relayUrl": { "type": "string", "maxLength": 256, "pattern": "^https://[^\\s/?#]+(?:/[^\\s]*)?$" },
+    "relayUrl": {
+      "description": "An https URL. Plain http is allowed only on a loopback address, for a relay under test (spec 8.2).",
+      "type": "string", "maxLength": 256,
+      "pattern": "^(?:https://[^\\s/?#]+|http://(?:127\\.0\\.0\\.1|\\[::1\\])(?::[0-9]{1,5})?)(?:/[^\\s]*)?$"
+    },
     "requestedAccess": {
       "type": "object",
       "properties": {
@@ -104,7 +110,7 @@
         "inbox": { "$ref": "#/$defs/inboxId" },
         "requested": { "type": "array", "items": { "$ref": "#/$defs/requestedAccess" }, "maxItems": 20 },
         "passport": { "type": ["object", "null"], "description": "Optional Device Passport. Format to be defined before 2027.05." },
-        "mac": { "$ref": "#/$defs/secret32" },
+        "mac": { "$ref": "#/$defs/mac32" },
         "sig": { "$ref": "#/$defs/signature" }
       },
       "required": ["type", "v", "kind", "device_category", "maker", "model", "name", "sign_pk", "enc_pk", "inbox", "requested", "mac", "sig"],
@@ -112,30 +118,33 @@
     },
     "pairConfirm": {
       "title": "Pairing confirmation (spec 7.4)",
-      "description": "Sent to the device's inbox, encrypted to its enc_pk and signed with node_cert.node_sign_pk. The device checks that the identity key signed node_cert and that its fingerprint equals the invitation's fp.",
+      "description": "Sent to the device's inbox, encrypted to its enc_pk and signed with node_cert.node_sign_pk. The device checks that the identity key signed node_cert, that its fingerprint equals the invitation's fp, that sig verifies, and that request matches its own request.",
       "type": "object",
       "properties": {
         "type": { "const": "pair_confirm" },
         "v": { "$ref": "#/$defs/version" },
         "device_id": { "type": "string", "pattern": "^(?:dev|cld)_[0-9A-HJKMNP-TV-Z]{26}$" },
+        "request": { "$ref": "#/$defs/hash32", "description": "BLAKE2b-256 over the pair_request without mac and sig, canonicalized: the bytes mac and sig cover." },
         "node_cert": { "$ref": "#/$defs/nodeCert" },
         "grants": { "type": "array", "items": { "$ref": "#/$defs/grantedAccess" } },
         "issued_at": { "$ref": "memory.schema.json#/$defs/timestamp" },
         "sig": { "$ref": "#/$defs/signature" }
       },
-      "required": ["type", "v", "device_id", "node_cert", "grants", "issued_at", "sig"],
+      "required": ["type", "v", "device_id", "request", "node_cert", "grants", "issued_at", "sig"],
       "additionalProperties": false
     },
     "pairDecline": {
       "title": "Pairing declined (spec 7.4)",
+      "description": "Sent to the device's inbox, encrypted to its enc_pk. The device holds no node signing key yet, so 'mac' is crypto_auth under the invitation secret, over the object without mac, canonicalized. The device accepts it only if mac verifies and request matches its own request.",
       "type": "object",
       "properties": {
         "type": { "const": "pair_decline" },
         "v": { "$ref": "#/$defs/version" },
+        "request": { "$ref": "#/$defs/hash32" },
         "issued_at": { "$ref": "memory.schema.json#/$defs/timestamp" },
-        "sig": { "$ref": "#/$defs/signature" }
+        "mac": { "$ref": "#/$defs/mac32" }
       },
-      "required": ["type", "v", "issued_at", "sig"],
+      "required": ["type", "v", "request", "issued_at", "mac"],
       "additionalProperties": false
     },
     "keyUpdate": {

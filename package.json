@@ -10,7 +10,8 @@
   },
   "bin": {
     "pai-node": "dist/cli.js",
-    "pai-relay": "dist/relay/cli.js"
+    "pai-relay": "dist/relay/cli.js",
+    "pai-device-sim": "dist/device/sim.js"
   },
   "scripts": {
     "sync:protocol": "node scripts/sync-protocol.mjs",
@@ -18,7 +19,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --test --test-reporter=spec \"test/**/*.test.ts\"",
     "start": "node dist/cli.js serve",
-    "dev": "node src/cli.ts"
+    "dev": "node src/cli.ts",
+    "demo:devices": "node scripts/demo-devices.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "2.4.0",

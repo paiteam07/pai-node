@@ -13,7 +13,7 @@ import { filterMatches, isRestrictedCategory, rank } from '../taxonomy.ts';
 import { newInboxId } from '../wire/base32.ts';
 import { openEnvelope, sealEnvelope } from '../wire/envelope.ts';
 import { buildMessage, placeInStream, verifyMessage } from '../wire/message.ts';
-import { accessWithin, buildPairRequest, decodeInvitation, deriveFromCode, openDrop, parsePairingCode, verifyNodeCert, verifyPairConfirm } from '../wire/pairing.ts';
+import { accessWithin, buildPairRequest, decodeInvitation, deriveFromCode, openDrop, parsePairingCode, requestHash, verifyNodeCert, verifyPairConfirm, verifyPairDecline } from '../wire/pairing.ts';
 import { isPublicRelayHost, normalizeRelayUrl, RelayClient, RelayError } from '../wire/relay-client.ts';
 import { matches } from '../wire/schema.ts';
 import { newEncryptionKeyPair, newSigningKeyPair } from '../wire/signed.ts';
@@ -53,6 +53,7 @@ interface QueuedMessage {
   id: string;
   seq: number;
   type: UplinkType;
+  body: Record<string, unknown>;
   /** The signed message. It is sealed when it is sent, to whatever node key is current then. */
   json: string;
   delivered: boolean;
@@ -65,11 +66,13 @@ export interface DeviceState {
   v: 1;
   keys?: { sign_pk: string; sign_sk: string; enc_pk: string; enc_sk: string };
   inbox?: string;
-  pairing?: { invite: PairInvite; requested: RequestedAccess[]; started_ms: number };
+  pairing?: { invite: PairInvite; requested: RequestedAccess[]; started_ms: number; request_hash: string };
   paired?: { device_id: string; identity_pk: string; cert: NodeCert; grants: GrantedAccess[] };
   down_last: number;
   down_buffer: StreamMessage[];
   down_gap_since_ms?: number;
+  /** After the node's signing key changed: nothing is applied until a snapshot arrives (spec 8.5). */
+  awaiting_snapshot?: boolean;
   /** The downlink position last acknowledged to the node. */
   acked: number;
   snapshot?: { base: number; parts: number; got: Record<string, SnapshotBody> };
@@ -123,6 +126,11 @@ export interface DeviceOptions {
   now?: () => number;
   /** PAI_RELAY_DEV_MAP-style mapping for a relay under test. */
   devMap?: Map<string, string>;
+  /**
+   * The relay that holds pairing-code drops: the PAI default relay (spec 7.4).
+   * Until that relay exists, a pairing by code has to be given the address.
+   */
+  defaultRelay?: string;
   /**
    * Decides which relay addresses this end point will connect to. An
    * invitation names its relay, and a service that accepts invitations from
@@ -255,7 +263,7 @@ export class PaiDevice {
 
   /**
    * Answers an invitation: either the scanned `pai-pair:` text, or the
-   * 12-character code together with the relay the node uses. Sends the
+   * 12-character code (looked up on the default relay, or on `relay`). Sends the
    * pairing request; the owner then approves it on the node, and a later
    * sync() reports `paired` or `declined`.
    */
@@ -267,14 +275,15 @@ export class PaiDevice {
       if (opts.invitation !== undefined) {
         invite = decodeInvitation(opts.invitation, now);
       } else if (opts.code !== undefined) {
-        if (opts.relay === undefined) throw new DeviceError('Pairing with a code needs the address of the relay the node uses.');
-        const relayUrl = normalizeRelayUrl(opts.relay);
-        if (!this.relayAllowed(relayUrl)) throw new DeviceError('This relay address is not allowed.');
+        const dropRelay = opts.relay ?? this.opts.defaultRelay;
+        if (dropRelay === undefined) throw new DeviceError('Pairing with a code needs the address of the relay that holds the invitation.');
+        const dropUrl = normalizeRelayUrl(dropRelay);
+        if (!this.relayAllowed(dropUrl)) throw new DeviceError('This relay address is not allowed.');
         const derived = deriveFromCode(parsePairingCode(opts.code));
-        const body = await this.relay(relayUrl).getDrop(derived.lookup_id);
+        const body = await this.relay(dropUrl).getDrop(derived.lookup_id);
         if (!body) throw new DeviceError('No invitation was found for this code. Check it, or ask for a new one.');
+        // The invitation inside names the node's own relay, which need not be the one that held the drop.
         invite = openDrop(body, derived, now);
-        if (normalizeRelayUrl(invite.relay) !== relayUrl) throw new DeviceError('The invitation names another relay.');
       } else {
         throw new DeviceError('Give either the scanned invitation or a pairing code.');
       }
@@ -294,13 +303,19 @@ export class PaiDevice {
 
       const client = this.relay(relayUrl);
       await client.createInbox(inbox, sign);
-      await client.deliver(invite.inbox, sealEnvelope(JSON.stringify(request), fromB64u(invite.node_enc_pk)));
+      try {
+        await client.deliver(invite.inbox, sealEnvelope(JSON.stringify(request), fromB64u(invite.node_enc_pk)));
+      } catch (err) {
+        // An invitation is good for one request; its inbox is deleted once the node has one (spec 7.4).
+        if (err instanceof RelayError && err.status === 404) throw new DeviceError('This invitation was already used or has run out. Ask for a new one.');
+        throw err;
+      }
       this.inboxReady = true;
       this.state = {
         ...fresh(),
         keys: { sign_pk: b64u(sign.publicKey), sign_sk: b64u(sign.privateKey), enc_pk: b64u(enc.publicKey), enc_sk: b64u(enc.privateKey) },
         inbox,
-        pairing: { invite, requested: structuredClone(opts.request), started_ms: now },
+        pairing: { invite, requested: structuredClone(opts.request), started_ms: now, request_hash: requestHash(request) },
       };
       await this.opts.storage.save(this.state);
     });
@@ -339,7 +354,7 @@ export class PaiDevice {
       throw new DeviceError('The message is too large. Send fewer proposals at once.');
     }
     this.state.up_seq = seq;
-    this.state.queue.push({ id: message.id, seq, type, json, delivered: false });
+    this.state.queue.push({ id: message.id, seq, type, body, json, delivered: false });
     return message.id;
   }
 
@@ -485,10 +500,10 @@ export class PaiDevice {
     const type = (value as { type?: unknown }).type;
 
     if (this.state.pairing) {
-      const { invite, requested } = this.state.pairing;
+      const { invite, requested, request_hash: ownRequest } = this.state.pairing;
       if (type === 'pair_confirm') {
-        // The three checks of spec 7.4 step 5 ...
-        if (!verifyPairConfirm(value, invite.fp)) return;
+        // The checks of spec 7.4 step 5, including that it answers this device's own request ...
+        if (!verifyPairConfirm(value, invite.fp, ownRequest)) return;
         // ... and three of our own: it is for this kind of end point, on the relay we were invited to, and gives nothing we did not ask for.
         if (!value.device_id.startsWith(this.opts.profile.kind === 'cloud' ? 'cld_' : 'dev_')) return;
         if (normalizeRelayUrl(value.node_cert.relay) !== normalizeRelayUrl(invite.relay)) return;
@@ -497,8 +512,8 @@ export class PaiDevice {
         this.state.pairing = undefined;
         this.state.last_contact_ms = this.now();
         events.push({ type: 'paired', device_id: value.device_id, grants: structuredClone(value.grants) });
-      } else if (type === 'pair_decline' && matches('pairDecline', value)) {
-        // A decline cannot be verified before pairing (SPEC-QUESTIONS H6). All it can do is end the wait.
+      } else if (type === 'pair_decline' && verifyPairDecline(value, fromB64u(invite.secret), ownRequest)) {
+        // Only the node that received the invitation secret can decline this request (spec 7.4).
         this.state = fresh();
         this.inboxReady = false;
         events.push({ type: 'declined', reason: 'owner' });
@@ -514,15 +529,21 @@ export class PaiDevice {
       if (!verifyNodeCert(value) || value.identity_pk !== paired.identity_pk || value.seq <= paired.cert.seq) return;
       // Following a node to another relay needs a new inbox there and a key_update (spec 8.7), which this version does not do.
       if (normalizeRelayUrl(value.relay) !== normalizeRelayUrl(paired.cert.relay)) return;
+      const newKey = value.node_sign_pk !== paired.cert.node_sign_pk;
       paired.cert = value;
-      // A new certificate starts the streams again (SPEC-QUESTIONS H9): the new node sends a snapshot,
-      // and everything unanswered goes to its inbox.
-      this.state.down_last = 0;
-      this.state.acked = 0;
-      this.state.down_buffer = [];
-      this.state.down_gap_since_ms = undefined;
-      this.state.snapshot = undefined;
+      // Whatever is queued goes to the inbox and the encryption key the new certificate names.
       for (const item of this.state.queue) item.delivered = false;
+      if (newKey) {
+        // Streams belong to the node signing key (spec 8.5). Under a new key both start again: nothing is
+        // applied until a snapshot arrives, and unanswered requests are sent again from seq 1.
+        this.state.down_last = 0;
+        this.state.acked = 0;
+        this.state.down_buffer = [];
+        this.state.snapshot = undefined;
+        this.state.awaiting_snapshot = true;
+        this.state.down_gap_since_ms = this.now();
+        this.restartUplink();
+      }
       this.state.last_contact_ms = this.now();
       events.push({ type: 'node_moved', cert_seq: value.seq });
       return;
@@ -543,7 +564,7 @@ export class PaiDevice {
       this.snapshotPart(message as StreamMessage<SnapshotBody & Record<string, unknown>>, events);
       return;
     }
-    const place = placeInStream(message.seq, this.state.down_last);
+    const place = this.state.awaiting_snapshot ? 'ahead' : placeInStream(message.seq, this.state.down_last);
     if (place === 'duplicate') return;
     if (place === 'ahead') {
       if (this.state.down_buffer.length < DEVICE_LIMITS.bufferedMessages && !this.state.down_buffer.some((b) => b.seq === message.seq)) {
@@ -555,6 +576,23 @@ export class PaiDevice {
     this.apply(message, events);
     this.state.down_last = message.seq;
     this.drain(events);
+  }
+
+  /**
+   * Starts the uplink again at seq 1 (spec 8.5). Unanswered proposals and
+   * forget requests keep their ids and get new seqs, ahead of anything new.
+   * Acknowledgements and resync requests for the old stream mean nothing now.
+   */
+  private restartUplink(): void {
+    const st = this.state;
+    const signSk = fromB64u(st.keys!.sign_sk);
+    const unanswered = st.queue.filter((q) => q.type === 'propose' || q.type === 'forget');
+    st.up_seq = 0;
+    st.queue = unanswered.map((q) => {
+      const seq = ++st.up_seq;
+      const message = buildMessage({ type: q.type, from: st.paired!.device_id, to: 'node', seq, body: q.body, id: q.id }, signSk, this.now());
+      return { id: q.id, seq, type: q.type, body: q.body, json: JSON.stringify(message), delivered: false };
+    });
   }
 
   /** Applies buffered messages that now follow in order (spec 8.5). */
@@ -594,6 +632,7 @@ export class PaiDevice {
     st.cache = next;
     st.paired!.grants = grants;
     st.snapshot = undefined;
+    st.awaiting_snapshot = undefined;
     st.down_last = base + parts;
     // Buffered messages up to here are dropped: the snapshot already reflects them. Answers to this
     // device's own requests are the exception. They are not part of the cache, so they are still delivered.

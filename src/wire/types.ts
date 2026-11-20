@@ -86,6 +86,8 @@ export interface PairConfirm {
   type: 'pair_confirm';
   v: string;
   device_id: string;
+  /** BLAKE2b-256 over the request this answers, without mac and sig, canonicalized (spec 7.4). */
+  request: string;
   node_cert: NodeCert;
   grants: GrantedAccess[];
   issued_at: string;
@@ -95,8 +97,10 @@ export interface PairConfirm {
 export interface PairDecline {
   type: 'pair_decline';
   v: string;
+  request: string;
   issued_at: string;
-  sig: string;
+  /** crypto_auth under the invitation secret: the device holds no node key yet (spec 7.4). */
+  mac: string;
 }
 
 export type UplinkType = 'propose' | 'forget' | 'ack' | 'resync';

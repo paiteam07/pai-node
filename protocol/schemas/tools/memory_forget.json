@@ -79,7 +79,8 @@
           "owner_confirmed",
           "needs_owner",
           "bulk_limit",
-          "owner_declined"
+          "owner_declined",
+          "queued"
         ]
       },
       "memoryId": {

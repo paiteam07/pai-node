@@ -39,13 +39,20 @@
   "pairing_drop": {
     "code_shown": "7K2Q-9XMB-T4RW",
     "code_bytes": "7K2Q9XMBT4RW",
-    "lookup_id": "A8JV3GJQJF9YFHDRB9BB9V8FSW",
-    "drop_key_hex": "14012ad2b244465fb81d729394eaca960bd3ec945ee892916841e44641e2759a",
-    "invitation_secret_b64u": "3QD8iWmnB698C4_pVQY_aDBGfQHXvOnmWlTjrqRKZNY",
+    "pwhash": {
+      "alg": "argon2id13",
+      "salt": "PAI-DROP-SALT-01",
+      "opslimit": 3,
+      "memlimit": 2097152
+    },
+    "root_hex": "b247dcce1d1230db02f3d851e473357c3680d3e2fc062cbf828b73343afc5ad3",
+    "lookup_id": "7N2HKPQJP6GTVWSCCRPFZN5V6G",
+    "drop_key_hex": "a3fbb04957996a829df7118fda8a737d97d08d80d454802560f5f430699e7cbf",
+    "invitation_secret_b64u": "svBRiJiIlAVOxPeXbRpSgefjN1iCNokcFP-N0LGQolE",
     "nonce_hex": "303132333435363738393a3b3c3d3e3f4041424344454647",
-    "additional_data": "pai-drop/0.1A8JV3GJQJF9YFHDRB9BB9V8FSW",
-    "plaintext": "{\"type\":\"pair_invite\",\"v\":\"0.1\",\"relay\":\"https://relay.example\",\"inbox\":\"ibx_00000000000000000000000000\",\"node_enc_pk\":\"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc\",\"fp\":\"YXGZDZ6X339XA272\",\"secret\":\"3QD8iWmnB698C4_pVQY_aDBGfQHXvOnmWlTjrqRKZNY\",\"exp\":\"2026-12-01T07:50:00+08:00\"}",
-    "body_b64u": "MDEyMzQ1Njc4OTo7PD0-P0BBQkNERUZH0iRdy-qZXtitrU8eJ9mFK8ApeM5QkCtCdCaNJV2Lxh8URqV21mA17qedebchw5S85YLXeUrgz394SO2IFjrM6a-tOrWElUISEaEdmclt5yY59wK43rjb6M-Rvbk0qpcl48S2tdJL9IEjrq0QkxQf6cPDYlDcPvJGBn1TJ0lH2VRLLZfj9skyAY4YDOtNnjr3geKFMbIzOJDfdtGuFyPUOqVVa1ha5Uxu3bsyr9rN7h-KQocvXcs9DYyPVw7J_empB2JmAAVGt1yYJgxnNu-oe3xSbPFvrDkwsypHSRuaCo9RfoFD7qIuL3n_EtmayEZE2GxQURLQ9TUdLLs4kREGDmkx3TIfOnzBPkgTK1Hvx9GhXJV69l46gticrlfOuwYAn-kaBYbH"
+    "additional_data": "pai-drop/0.17N2HKPQJP6GTVWSCCRPFZN5V6G",
+    "plaintext": "{\"type\":\"pair_invite\",\"v\":\"0.1\",\"relay\":\"https://relay.example\",\"inbox\":\"ibx_00000000000000000000000000\",\"node_enc_pk\":\"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc\",\"fp\":\"YXGZDZ6X339XA272\",\"secret\":\"svBRiJiIlAVOxPeXbRpSgefjN1iCNokcFP-N0LGQolE\",\"exp\":\"2026-12-01T07:50:00+08:00\"}",
+    "body_b64u": "MDEyMzQ1Njc4OTo7PD0-P0BBQkNERUZHqCOBVZ3-4vThH5Az-6UKXlh_JLGNj9pgBbQXrBTh2GmmuI7WV4nuA52lle8eKyJkNG_cr6yl_wr69YN8azrw7TfJWIKvnofTeiFn_h--eqtH6tr_Gfzdml_QrxFnD2BaJbCDHp6k_bSgz858syki43JMiyd1V0NZMnMk68tB2rHczzOOyPXmxhQVvzckimQfm-zfuiWH1DGJ77vkNbB7t_eCbqA9nW9n7B8AcheSqNn4qf352kvZqN6syzN_U4bg4Mrpg1i4U8PYMn7XiqIvRZyZiYXaVmk_8Xu_901BDnyKvx-Fm_ETpCr1dvsBn4PkvcXNPx_-D0y2WuGz2v_zZPGlT-B33ECcudhl5_iay_PqPxWwxAfmJAX3f0HaPVcPUy-OZ1Rj"
   },
   "backup": {
     "note": "Decode vector. The secretstream header is random, so a fresh encoding gives different bytes.",
@@ -118,5 +125,47 @@
       "settings": {}
     },
     "file_b64u": "eyJmb3JtYXQiOiJwYWktYmFja3VwIiwidiI6IjAuMSIsImZwIjoiWVhHWkRaNlgzMzlYQTI3MiIsImNyZWF0ZWRfYXQiOiIyMDI2LTEyLTAxVDAzOjAwOjAwKzA4OjAwIn0KMA1MOOlyiDz2GifhtqTtzqvS_ftnLCU-AAAEs0hhwN6QQ_PXwwkx87SzUCrUVj4r6N5WiDCFUD42l4KbPR_qYFMfMi1oGmmidDF9CPLXgZ561x1AwEFLrW4SdSQgy7Pc1gh11G3Xg1Z3Y6Ye3Mdl3sglstV6DlSvCBS5Il6dOE-ubldrijq7hb-25NjunkMXeCCTxzy-p9xjG3F1yLm2CoSxLRhGbvyi4JkrsQoYIhEcOttM24IciSKTw-XVr_bEcsRWbQCJmc607CmaCKGLGa26OxXJUd7_vwuoYNPCfSUhCzTwLyi09foM7nmlEV8DmOxxSIdckL1Q8_sD4xaTANXhFwZiP0Y8eHI8uQUd2sbTGNEIp3lS3WeUvwPN3O2ohsO_p-4NosuyCUKpZcWCebe9YFkE71ekUsc-40rZNIXHcxDmRaRx4Ehq11ho7LVRnrUiG_UlqEtdvuZLlzi1eWvlpvWsrMXd2TCCVbP4rur7oKRvMHUUeu1f4ahsJdjAoImtTKoryR3kGjd8zCJXYEj3e_dmuLbrxgAxhshuctCd7fUoVXCvj6zJILQOY5f2DmC7huco6qJmR4z0HhtRmJeQmHzRf5HmDJLussuJ8tyNNoBzA1xHR3NutlgQlLzHBYvb93t405nGbQnau4NuVfCZ9JWzPnXE_vVEGi85k210bLqa1XJ-MMmMb3daveUCBWWGKRqfRwHvpn_Y3c7a0huRzEshtyFM1X8ku1PAWa8_ikHFlFuLjLTmbv-EbptDshBG9OGymYzoiwButtQO_jjtKVmnUdqkPIssxz6iBTT3fMyO4P834EBYIa3UBscyb8o25txIenLU0sd3FSjCD_OtRsmPlvpD8Ui8Kbm5FTy2lDCYN-IU3io0RbP3uuNXr6DFnSW-Lke-7H6TwEk40FGhLjokdgS9NPVQFNieQtb_osYX58FpQFl5LrNYiMi3cOHk2FA4_9KweJUFb28BI_ALMO-AKcf75xJ1Th8daUNkICpQC4NZQ1ZZtnRheIK3Qtp_DwEGgg3UpH61aLZJCUPKhNmf-WKwh_j3pxnXRe3sWXGAksqjkYXNH5XdzbYh96pKCRpT5JG9O9ugkfehLAxsBaF_pbf6VHd4iMHu2rO5CMSNTSHWWcok7MftUDHdUpJcV5LwcRNXoQT47gyeb9H2NtDkJZelFPTM2fepW_igLnUxSHWG_Vgbu7Mtci95ko6751x2Ddy68ekgRK9cBM559k0tlMZEnWUXEhe0Pf66yZIxlrszehycnonjw4S5KSsrpWsg2cucl0uCA2LT-lumc-qgVhIy9gLCnjpGEn3zyXZAGsttKogWY_jqtWd9sE_FIOa5ViY_beVvoAToJhxH3YKtKIc3wZS5xCnhSINru7lW2CiI5ZX5tqndsphQvelD3uIXeEJQ1rFXq2_xsnbgYicV6yKRweCqghn075aDwfRsYwKLbm88i6Pnqaj-_l_vePVlHl3QY0ndSCSaGm-Xq6SOTRV1FR53Cos_nKN1ktrnYXC9lk6bwmq7YRUCh-PujACc7rEf3MXD-AP2Ur9b_9_zNY2rYJrXib_07FA6djWvqlRG3Y097OhkY0o1cQtd1gsiOC8H9qyK3aeRzSSKDzOQ-zOmGe4aP817nw"
+  },
+  "pairing_binding": {
+    "note": "The invitation secret here is test data, as if from a QR invitation.",
+    "invitation_secret_hex": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+    "request_without_mac_and_sig": {
+      "type": "pair_request",
+      "v": "0.1",
+      "kind": "device",
+      "device_category": "ai_glasses",
+      "maker": "Example Maker",
+      "model": "Model A",
+      "name": "AI glasses",
+      "sign_pk": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+      "enc_pk": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI",
+      "inbox": "ibx_11111111111111111111111111",
+      "requested": [
+        {
+          "category": "schedule.*",
+          "actions": [
+            "read"
+          ]
+        },
+        {
+          "category": "schedule.today",
+          "actions": [
+            "propose"
+          ]
+        }
+      ],
+      "passport": null
+    },
+    "request_canonical": "{\"device_category\":\"ai_glasses\",\"enc_pk\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"inbox\":\"ibx_11111111111111111111111111\",\"kind\":\"device\",\"maker\":\"Example Maker\",\"model\":\"Model A\",\"name\":\"AI glasses\",\"passport\":null,\"requested\":[{\"actions\":[\"read\"],\"category\":\"schedule.*\"},{\"actions\":[\"propose\"],\"category\":\"schedule.today\"}],\"sign_pk\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"type\":\"pair_request\",\"v\":\"0.1\"}",
+    "request_hash_b64u": "PUqgn6vJIjZa6mgm9GhiHk4WzEo_pVO6y-gQOdBBsEg",
+    "request_mac_b64u": "dRQS0yreAEsipejrcsThNXG5k_5hxukHYvjLhk4mx68",
+    "decline_without_mac": {
+      "type": "pair_decline",
+      "v": "0.1",
+      "request": "PUqgn6vJIjZa6mgm9GhiHk4WzEo_pVO6y-gQOdBBsEg",
+      "issued_at": "2026-12-01T07:43:00+08:00"
+    },
+    "decline_canonical": "{\"issued_at\":\"2026-12-01T07:43:00+08:00\",\"request\":\"PUqgn6vJIjZa6mgm9GhiHk4WzEo_pVO6y-gQOdBBsEg\",\"type\":\"pair_decline\",\"v\":\"0.1\"}",
+    "decline_mac_b64u": "YSMZj8FNDdEvsZN3eGmNQW2sib71ij8291TryY6NfMc"
   }
 }

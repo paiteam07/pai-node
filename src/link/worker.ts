@@ -19,6 +19,8 @@ export interface WorkerOptions {
   /** Wall clock for the lease and relay request signatures. Defaults to the node's clock. */
   now?: () => number;
   log?: (line: string) => void;
+  /** The relay that holds pairing-code drops, if it is not the node's own. Defaults to PAI_DEFAULT_RELAY. */
+  defaultRelay?: string;
   /** How often the node inbox is fetched when no "new" event asked for it. Tests pass 0 to fetch on every pass. */
   pollEveryMs?: number;
 }
@@ -74,6 +76,19 @@ export class LinkWorker {
       this.inboxReady = false;
     }
     return this.client;
+  }
+
+  /**
+   * Where pairing-code drops go. The spec puts them on the PAI default relay,
+   * whichever relay the node uses otherwise (spec 7.4), so that a device that
+   * knows nothing else knows where to look. Until that relay exists its
+   * address comes from PAI_DEFAULT_RELAY, and without it drops go to the
+   * node's own relay.
+   */
+  private dropRelay(own: RelayClient): RelayClient {
+    const url = this.opts.defaultRelay ?? process.env.PAI_DEFAULT_RELAY;
+    if (url === undefined || url === '' || url === own.url) return own;
+    return new RelayClient(url, { fetch: this.opts.fetch, now: () => this.now(), devMap: this.opts.devMap ?? parseDevMap(process.env.PAI_RELAY_DEV_MAP) });
   }
 
   /** Something changed that devices may need to hear about. The next tick syncs. */
@@ -137,22 +152,23 @@ export class LinkWorker {
 
   /** Publishes new invitations, collects pairing requests for open ones, and clears expired ones. */
   private async invitations(relay: RelayClient): Promise<number> {
-    const key = this.link.signingKey();
     let requests = 0;
     for (const invite of this.link.listInvites()) {
+      // Each pairing inbox has its own key, so the relay cannot tell it belongs to this node (spec 8.1).
+      const key = this.link.inviteKey(invite);
       if (invite.state === 'new') {
         await relay.createInbox(invite.inbox, key);
         if (invite.mode === 'code') {
           const drop = this.link.drop(invite);
-          await relay.putDrop(drop.lookup_id, drop.body);
+          await this.dropRelay(relay).putDrop(drop.lookup_id, drop.body);
         }
         this.link.markPublished(invite.id);
       } else if (invite.state === 'open') {
         const { messages } = await relay.fetchMessages(invite.inbox, key.privateKey, { limit: 20 });
         let accepted = false;
-        for (const m of messages) accepted = this.link.receivePairRequest(invite.id, m.envelope) || accepted;
+        for (const m of messages) accepted = this.link.receivePairRequest(invite.id, m.envelope, m.received_at) || accepted;
         if (accepted) {
-          // The invitation is used up: its inbox goes, so nothing more can be sent to it.
+          // The invitation is good for one request: its inbox goes, so nothing more can be sent to it (spec 7.4).
           requests++;
           await relay.deleteInbox(invite.inbox, key.privateKey);
         } else if (messages.length > 0) {
@@ -160,7 +176,7 @@ export class LinkWorker {
         }
       }
     }
-    for (const inbox of this.link.expireInvites()) await relay.deleteInbox(inbox, key.privateKey).catch(() => undefined);
+    for (const gone of this.link.expireInvites()) await relay.deleteInbox(gone.inbox, gone.key.privateKey).catch(() => undefined);
     return requests;
   }
 

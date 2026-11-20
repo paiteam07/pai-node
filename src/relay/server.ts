@@ -54,6 +54,7 @@ export const DEFAULT_LIMITS: RelayLimits = {
 export const MESSAGE_RETENTION_MS = 30 * DAY;
 export const DROP_LIFETIME_MS = 10 * MINUTE;
 export const INBOX_IDLE_MS = 90 * DAY;
+const LISTEN_MAX_MS = DAY;
 
 export interface RelayOptions {
   /** The SQLite file, or ":memory:". */
@@ -449,7 +450,13 @@ export class Relay {
     res.write(': ok\n\n');
     set.add(res);
     this.listenerCount++;
-    res.on('close', () => this.dropListener(id, res));
+    // A stream is closed after 24 hours; the client reconnects with a fresh signature (spec 8.2).
+    const expire = setTimeout(() => res.end(), LISTEN_MAX_MS);
+    expire.unref();
+    res.on('close', () => {
+      clearTimeout(expire);
+      this.dropListener(id, res);
+    });
     // Anything already waiting is announced at once, so a client that listens first and fetches on "new" misses nothing.
     if (this.db.prepare('SELECT 1 FROM messages WHERE inbox = ? LIMIT 1').get(id)) res.write('event: new\ndata: {}\n\n');
   }

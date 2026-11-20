@@ -126,6 +126,39 @@
         "additionalProperties": false
       },
       {
+        "description": "From a device bridge, when the node has not answered within 10 seconds (spec 5.11).",
+        "type": "object",
+        "properties": {
+          "status": {
+            "const": "pending"
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "const": "queued"
+            },
+            "minItems": 1,
+            "maxItems": 1
+          },
+          "message": {
+            "type": "string",
+            "maxLength": 300,
+            "description": "One line the agent can pass on to the user."
+          },
+          "ref": {
+            "$ref": "#/$defs/messageId",
+            "description": "The uplink message that carries the proposal. The node's answer comes later."
+          }
+        },
+        "required": [
+          "status",
+          "reasons",
+          "message",
+          "ref"
+        ],
+        "additionalProperties": false
+      },
+      {
         "$ref": "#/$defs/toolError"
       }
     ],
@@ -140,6 +173,10 @@
         "description": "mem_ followed by a 26-character ULID in Crockford base32.",
         "type": "string",
         "pattern": "^mem_[0-9A-HJKMNP-TV-Z]{26}$"
+      },
+      "messageId": {
+        "type": "string",
+        "pattern": "^msg_[0-9A-HJKMNP-TV-Z]{26}$"
       },
       "reasonCode": {
         "type": "string",

@@ -383,11 +383,19 @@
                             },
                             "reasons": {
                               "type": "array",
-                              "items": {
-                                "$ref": "#/$defs/forgetReason"
-                              },
                               "minItems": 1,
-                              "uniqueItems": true
+                              "uniqueItems": true,
+                              "items": {
+                                "type": "string",
+                                "enum": [
+                                  "own_memory",
+                                  "forget_grant",
+                                  "owner_confirmed",
+                                  "needs_owner",
+                                  "bulk_limit",
+                                  "owner_declined"
+                                ]
+                              }
                             },
                             "message": {
                               "type": "string",
@@ -956,17 +964,6 @@
         "other"
       ]
     },
-    "forgetReason": {
-      "type": "string",
-      "enum": [
-        "own_memory",
-        "forget_grant",
-        "owner_confirmed",
-        "needs_owner",
-        "bulk_limit",
-        "owner_declined"
-      ]
-    },
     "grantedAccess": {
       "type": "object",
       "properties": {
@@ -992,6 +989,11 @@
         "max_sensitivity"
       ],
       "additionalProperties": false
+    },
+    "hash32": {
+      "description": "A 32-byte BLAKE2b-256 digest, base64url.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{43}$"
     },
     "inboxId": {
       "description": "128 random bits as 26 Crockford base32 characters. Not linkable to the user.",
@@ -1053,6 +1055,11 @@
       "description": "BCP 47 language tag.",
       "type": "string",
       "pattern": "^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$"
+    },
+    "mac32": {
+      "description": "A 32-byte crypto_auth tag (HMAC-SHA-512-256), base64url.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{43}$"
     },
     "memoryId": {
       "description": "mem_ followed by a 26-character ULID in Crockford base32.",
@@ -1132,7 +1139,7 @@
     },
     "pairConfirm": {
       "title": "Pairing confirmation (spec 7.4)",
-      "description": "Sent to the device's inbox, encrypted to its enc_pk and signed with node_cert.node_sign_pk. The device checks that the identity key signed node_cert and that its fingerprint equals the invitation's fp.",
+      "description": "Sent to the device's inbox, encrypted to its enc_pk and signed with node_cert.node_sign_pk. The device checks that the identity key signed node_cert, that its fingerprint equals the invitation's fp, that sig verifies, and that request matches its own request.",
       "type": "object",
       "properties": {
         "type": {
@@ -1144,6 +1151,10 @@
         "device_id": {
           "type": "string",
           "pattern": "^(?:dev|cld)_[0-9A-HJKMNP-TV-Z]{26}$"
+        },
+        "request": {
+          "$ref": "#/$defs/hash32",
+          "description": "BLAKE2b-256 over the pair_request without mac and sig, canonicalized: the bytes mac and sig cover."
         },
         "node_cert": {
           "$ref": "#/$defs/nodeCert"
@@ -1165,6 +1176,7 @@
         "type",
         "v",
         "device_id",
+        "request",
         "node_cert",
         "grants",
         "issued_at",
@@ -1174,6 +1186,7 @@
     },
     "pairDecline": {
       "title": "Pairing declined (spec 7.4)",
+      "description": "Sent to the device's inbox, encrypted to its enc_pk. The device holds no node signing key yet, so 'mac' is crypto_auth under the invitation secret, over the object without mac, canonicalized. The device accepts it only if mac verifies and request matches its own request.",
       "type": "object",
       "properties": {
         "type": {
@@ -1182,18 +1195,22 @@
         "v": {
           "$ref": "#/$defs/version"
         },
+        "request": {
+          "$ref": "#/$defs/hash32"
+        },
         "issued_at": {
           "$ref": "#/$defs/timestamp"
         },
-        "sig": {
-          "$ref": "#/$defs/signature"
+        "mac": {
+          "$ref": "#/$defs/mac32"
         }
       },
       "required": [
         "type",
         "v",
+        "request",
         "issued_at",
-        "sig"
+        "mac"
       ],
       "additionalProperties": false
     },
@@ -1257,7 +1274,7 @@
           "description": "Optional Device Passport. Format to be defined before 2027.05."
         },
         "mac": {
-          "$ref": "#/$defs/secret32"
+          "$ref": "#/$defs/mac32"
         },
         "sig": {
           "$ref": "#/$defs/signature"
@@ -1378,9 +1395,10 @@
       ]
     },
     "relayUrl": {
+      "description": "An https URL. Plain http is allowed only on a loopback address, for a relay under test (spec 8.2).",
       "type": "string",
       "maxLength": 256,
-      "pattern": "^https://[^\\s/?#]+(?:/[^\\s]*)?$"
+      "pattern": "^(?:https://[^\\s/?#]+|http://(?:127\\.0\\.0\\.1|\\[::1\\])(?::[0-9]{1,5})?)(?:/[^\\s]*)?$"
     },
     "requestedAccess": {
       "type": "object",
@@ -1449,11 +1467,6 @@
         "until"
       ],
       "additionalProperties": false
-    },
-    "secret32": {
-      "description": "32 random bytes, base64url.",
-      "type": "string",
-      "pattern": "^[A-Za-z0-9_-]{43}$"
     },
     "sensitivity": {
       "type": "string",

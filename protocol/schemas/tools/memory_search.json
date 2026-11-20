@@ -60,6 +60,10 @@
           },
           "more": {
             "type": "boolean"
+          },
+          "synced_at": {
+            "$ref": "#/$defs/timestamp",
+            "description": "Set only when a device bridge answers from its cache: the last time it fetched its inbox and found its downlink complete (spec 5.11)."
           }
         },
         "required": [

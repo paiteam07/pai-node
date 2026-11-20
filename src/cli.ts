@@ -17,7 +17,10 @@ import type { ProposalInput } from './node.ts';
 import { BRIDGE_WARNING, EXPORT_WARNING, GRANT_NOTICE, type GrantInput, OwnerError, PRESETS, RECOVERY_NOTICE } from './owner.ts';
 import { protocolSource } from './protocol.ts';
 import { NODE_VERSION, serve } from './server.ts';
+import { cleanLabel, type Invite, Link, LinkError, pairingNotice } from './link/link.ts';
+import { LinkWorker } from './link/worker.ts';
 import { startUi } from './ui.ts';
+import { genericName } from './wire/types.ts';
 import { type AutoAccept, isRestrictedCategory, parseFilter, type Sensitivity } from './taxonomy.ts';
 
 const HELP = `pai-node ${NODE_VERSION} — a PAI home node (PAI Protocol 0.1, local MCP)
@@ -78,6 +81,18 @@ Recovery key and backups
   restore <backup-file> [--key-store KIND] [--recovery-key-env VAR]
                                                 Restore a backup into a new home (--home), with your recovery key
 
+Devices (AI hardware and maker clouds, through a relay)
+  relay set <https-url>                         Choose the relay devices reach this node through
+  relay show
+  run                                           Keep devices in sync without the interface (Ctrl-C to stop)
+  device invite [--code] [--no-wait]            Show a pairing code for a device (QR text, or 12 characters with --code)
+  device requests                               Pairing requests waiting for your answer
+  device approve <invite-id> [--name NAME] [--grant SPEC]... [--yes]
+                                                Pair the device. Without --grant it gets what it asked for
+  device decline <invite-id>
+  device list
+  device remove <device-id> [--yes]             Unpair: the device is told to delete everything it cached
+
 Housekeeping
   audit [--limit N] [--agent <agent>]
   sweep                                         Delete expired waiting items and long-expired memories
@@ -120,6 +135,8 @@ const { values: flags, positionals } = parseArgs({
     'recovery-key-env': { type: 'string' },
     port: { type: 'string' },
     'no-open': { type: 'boolean' },
+    code: { type: 'boolean' },
+    'no-wait': { type: 'boolean' },
   },
 });
 
@@ -331,10 +348,160 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (cmd === 'run') {
+    const n = openNode(home);
+    const link = new Link(n.owner);
+    if (!link.config()) {
+      n.store.close();
+      throw new UsageError('No relay is set up yet. Choose one first: pai-node relay set https://...');
+    }
+    const worker = new LinkWorker(link, n.node, { log: (line) => err(`pai-node: ${line}`) });
+    const daily = (): void => {
+      try {
+        n.owner.sweepIfDue();
+        n.owner.backupIfDue();
+      } catch (e) {
+        err(`pai-node: the daily backup or housekeeping failed: ${e instanceof OwnerError || e instanceof BackupError ? e.message : 'unexpected error'}`);
+      }
+    };
+    daily();
+    setInterval(daily, 60 * 60 * 1000).unref();
+    worker.start();
+    out(`pai-node ${NODE_VERSION}: keeping ${n.owner.listDevices().length} device(s) in sync through ${link.config()!.relay}`);
+    out('Press Ctrl-C to stop.');
+    const stop = (): void => { void worker.stop().then(() => { n.store.close(); process.exit(0); }); };
+    process.on('SIGINT', stop);
+    process.on('SIGTERM', stop);
+    // Keeps the process alive: the worker's own timers do not.
+    setInterval(() => undefined, 60_000);
+    return;
+  }
+
   const n = openNode(home);
   const { owner } = n;
+  const link = new Link(owner);
+  /** Sends what is waiting for devices. If the PAI app is running it holds the link and sends it itself. */
+  const sendToDevices = async (): Promise<void> => {
+    if (!link.config()) return;
+    const worker = new LinkWorker(link, n.node);
+    try {
+      for (let i = 0; i < 5; i++) {
+        const report = await worker.tick();
+        if (!report.active) return out('The PAI app is running and will pass this on within a few seconds.');
+        if (report.problem) return out(`The relay could not be reached (${report.problem}). It will be sent the next time the PAI app or "pai-node run" is running.`);
+        if (link.outbox(1).length === 0) return;
+      }
+    } finally {
+      await worker.stop();
+    }
+  };
+  const describeRequest = (invite: Invite): void => {
+    const r = invite.request!;
+    out(`  ${invite.id}  ${cleanLabel(r.name)} — ${genericName(r.kind, r.device_category)}, ${cleanLabel(r.maker)} ${cleanLabel(r.model)}`);
+    out(r.requested.length === 0 ? '    asks for nothing' : `    asks for: ${r.requested.map((g) => `${g.category}:${g.actions.join(',')}`).join('  ')}`);
+    out(`    ${pairingNotice(r.kind, cleanLabel(r.maker))}`);
+  };
   try {
     switch (`${cmd} ${sub ?? ''}`.trim()) {
+      case 'relay set': {
+        const config = link.enable(need(rest[0], 'the relay address'));
+        out(`Devices reach this node through ${config.relay}`);
+        out('Add one with: pai-node device invite');
+        break;
+      }
+
+      case 'relay show': {
+        const config = link.config();
+        out(config ? `${config.relay} (node certificate ${config.cert.seq})` : 'No relay is set up. Choose one: pai-node relay set https://...');
+        break;
+      }
+
+      case 'device invite': {
+        if (!link.config()) throw new UsageError('No relay is set up yet. Choose one first: pai-node relay set https://...');
+        const invite = link.createInvite(flags.code ? 'code' : 'qr');
+        const worker = new LinkWorker(link, n.node);
+        try {
+          // Publish it. If the PAI app holds the link, it does that within a couple of seconds.
+          const deadline = Date.now() + 20_000;
+          while (link.getInvite(invite.id)?.state === 'new' && Date.now() < deadline) {
+            await worker.tick();
+            if (link.getInvite(invite.id)?.state === 'new') await new Promise((r) => setTimeout(r, 500));
+          }
+          if (link.getInvite(invite.id)?.state !== 'open') {
+            link.cancelInvite(invite.id);
+            throw new UsageError('The relay could not be reached, so no pairing code was made. Check the connection and try again.');
+          }
+          const shown = link.presentation(invite);
+          out(shown.code ? `Pairing code: ${shown.code}   (relay: ${link.config()!.relay})` : `Pairing text for the device to scan as a QR code:\n\n${shown.qr}\n`);
+          out(`Valid for 10 minutes, for one device. Invitation ${invite.id}.`);
+          if (flags['no-wait']) break;
+          out('Waiting for the device ... (Ctrl-C to stop waiting; the code stays valid)');
+          for (;;) {
+            const current = link.getInvite(invite.id);
+            if (!current) { out('The code ran out before a device used it.'); break; }
+            if (current.state === 'requested') {
+              out('A device asks to be paired:');
+              describeRequest(current);
+              out(`Approve: pai-node device approve ${invite.id}     Decline: pai-node device decline ${invite.id}`);
+              break;
+            }
+            await worker.tick();
+            await new Promise((r) => setTimeout(r, 1500));
+          }
+        } finally {
+          await worker.stop();
+        }
+        break;
+      }
+
+      case 'device requests': {
+        const waiting = link.listInvites().filter((i) => i.state === 'requested');
+        if (waiting.length === 0) out('No pairing requests are waiting.');
+        for (const invite of waiting) describeRequest(invite);
+        break;
+      }
+
+      case 'device approve': {
+        const invite = link.getInvite(need(rest[0], 'the invitation id'));
+        if (!invite || invite.state !== 'requested' || !invite.request) throw new UsageError('There is no pairing request with this id. See: pai-node device requests');
+        const grants: GrantInput[] = flags.grant ? flags.grant.map(parseGrantSpec) : invite.request.requested.map((g) => ({ category: g.category, actions: g.actions }));
+        describeRequest(invite);
+        out(grants.length === 0 ? 'It will be paired with no access.' : `It will get: ${grants.map(describeGrant).join('; ')}`);
+        for (const g of grants) for (const w of grantWarnings(g)) out(`  ! ${w}`);
+        if (!flags.yes) await confirm('Pair this device?');
+        const principal = link.approve(invite.id, { name: flags.name, grants });
+        out(`Paired ${principal.name} as ${principal.id}.`);
+        await sendToDevices();
+        break;
+      }
+
+      case 'device decline': {
+        link.decline(need(rest[0], 'the invitation id'));
+        out('Declined.');
+        await sendToDevices();
+        break;
+      }
+
+      case 'device list': {
+        const devices = link.devices();
+        if (devices.length === 0) out('No devices are paired.');
+        for (const d of devices) {
+          out(`${d.principal.id}  ${d.principal.name} — ${d.generic_name}, ${d.principal.device!.maker} ${d.principal.device!.model}`);
+          out(`  last heard from: ${d.last_seen_at ?? 'never'}; waiting to send: ${d.waiting_to_send}; deletions not yet confirmed: ${d.deletions_pending}`);
+          for (const g of d.grants) out(`  ${g.id}  ${describeGrant(g)}`);
+        }
+        break;
+      }
+
+      case 'device remove': {
+        const id = need(rest[0], 'the device id');
+        if (!flags.yes) await confirm('Remove this device? It is told to delete everything it cached from you.');
+        link.unpair(id);
+        out('Removed.');
+        await sendToDevices();
+        break;
+      }
+
       case 'status': {
         const config = readConfig(home)!;
         const q = owner.queue();
@@ -649,7 +816,7 @@ async function main(): Promise<void> {
 }
 
 main().catch((e: unknown) => {
-  if (e instanceof UsageError || e instanceof OwnerError || e instanceof ToolError || e instanceof BackupError || e instanceof RecoveryKeyError || e instanceof NotInitializedError || e instanceof NodeLockedError) {
+  if (e instanceof UsageError || e instanceof LinkError || e instanceof OwnerError || e instanceof ToolError || e instanceof BackupError || e instanceof RecoveryKeyError || e instanceof NotInitializedError || e instanceof NodeLockedError) {
     err(e.message);
   } else {
     err(e instanceof Error ? (e.stack ?? e.message) : String(e));

@@ -10,7 +10,7 @@ import { canonicalize, CanonicalizationError } from '../src/wire/jcs.ts';
 import { buildMessage, placeInStream, verifyMessage } from '../src/wire/message.ts';
 import {
   buildNodeCert, buildPairConfirm, buildPairRequest, decodeInvitation, deriveFromCode, encodeInvitation, formatPairingCode, newPairingCode,
-  openDrop, PairingError, parsePairingCode, sealDrop, verifyNodeCert, verifyPairConfirm, verifyPairRequest,
+  buildPairDecline, openDrop, PairingError, parsePairingCode, requestHash, sealDrop, verifyNodeCert, verifyPairConfirm, verifyPairDecline, verifyPairRequest,
 } from '../src/wire/pairing.ts';
 import { checkRelayAuth, relayAuthHeader } from '../src/wire/relay-auth.ts';
 import { isPublicRelayHost, normalizeRelayUrl, parseDevMap } from '../src/wire/relay-client.ts';
@@ -215,7 +215,8 @@ describe('pairing code and drop (spec 8.2)', () => {
 
 // The verifiers are type predicates. Called through these, a failed check does not narrow the test's own values.
 const requestOk = (request: unknown, secret: Uint8Array): boolean => verifyPairRequest(request, secret);
-const confirmOk = (confirm: unknown, fp: string): boolean => verifyPairConfirm(confirm, fp);
+const confirmOk = (confirm: unknown, fp: string, request: string): boolean => verifyPairConfirm(confirm, fp, request);
+const declineOk = (decline: unknown, secret: Uint8Array, request: string): boolean => verifyPairDecline(decline, secret, request);
 const certOk = (cert: unknown): boolean => verifyNodeCert(cert);
 
 describe('pairing objects (spec 7.3, 7.4)', () => {
@@ -280,22 +281,49 @@ describe('pairing objects (spec 7.3, 7.4)', () => {
     assert.ok(!requestOk(undefined, secret));
   });
 
-  it('a confirmation passes the three checks of step 5, and nothing less', () => {
-    const confirm = buildPairConfirm({ device_id: 'dev_01JD8JZ4M2P6Q8R0S2T4V6W8X0', node_cert: cert, grants: [{ category: 'schedule.*', actions: ['read'], max_sensitivity: 'medium' }], issued_at: '2026-12-01T00:01:00Z' }, nodeSign.privateKey);
+  it('a confirmation passes the checks of step 5, and nothing less', () => {
+    const r = request();
+    const hash = requestHash(r);
+    const confirm = buildPairConfirm({ device_id: 'dev_01JD8JZ4M2P6Q8R0S2T4V6W8X0', request: hash, node_cert: cert, grants: [{ category: 'schedule.*', actions: ['read'], max_sensitivity: 'medium' }], issued_at: '2026-12-01T00:01:00Z' }, nodeSign.privateKey);
     assert.ok(matches('pairConfirm', confirm));
-    assert.ok(confirmOk(confirm, invite.fp));
-    assert.ok(!confirmOk(confirm, deriveIdentity(randomBytes(20)).fingerprint), 'another identity than the invitation named');
-    assert.ok(!confirmOk({ ...confirm, grants: [{ category: '*', actions: ['read'], max_sensitivity: 'high' }] }, invite.fp), 'changed grants');
+    assert.ok(confirmOk(confirm, invite.fp, hash));
+    assert.ok(!confirmOk(confirm, deriveIdentity(randomBytes(20)).fingerprint, hash), 'another identity than the invitation named');
+    assert.ok(!confirmOk({ ...confirm, grants: [{ category: '*', actions: ['read'], max_sensitivity: 'high' }] }, invite.fp, hash), 'changed grants');
+    // A confirmation the same node issued for another device's request does not pass for this one.
+    assert.ok(!confirmOk(confirm, invite.fp, requestHash(request())), 'bound to one request');
     // Signed by a key that is not the certificate's node key.
     const { sig: _s, type: _t, v: _v, ...fields } = confirm;
-    assert.ok(!confirmOk(buildPairConfirm(fields, newSigningKeyPair().privateKey), invite.fp));
+    assert.ok(!confirmOk(buildPairConfirm(fields, newSigningKeyPair().privateKey), invite.fp, hash));
     // A certificate from another identity that claims the invited fingerprint cannot be built: the fingerprint is computed from the key.
     const other = deriveIdentity(randomBytes(20));
     const otherSk = sodium.crypto_sign_seed_keypair(fromB64u(other.identity_seed)).privateKey;
     const { sig: _cs, type: _ct, v: _cv, ...certFields } = cert;
     const otherCert = buildNodeCert({ ...certFields, user_id: other.user_id, identity_pk: other.identity_pk }, otherSk);
     assert.ok(certOk(otherCert));
-    assert.ok(!confirmOk(buildPairConfirm({ ...fields, node_cert: otherCert }, nodeSign.privateKey), invite.fp));
+    assert.ok(!confirmOk(buildPairConfirm({ ...fields, node_cert: otherCert }, nodeSign.privateKey), invite.fp, hash));
+  });
+
+  it('a decline is accepted only from whoever holds the invitation secret, and only for this request', () => {
+    const r = request();
+    const hash = requestHash(r);
+    const decline = buildPairDecline({ request: hash, issued_at: '2026-12-01T00:02:00Z' }, secret);
+    assert.ok(matches('pairDecline', decline));
+    assert.ok(declineOk(decline, secret, hash));
+    assert.ok(!declineOk(decline, randomBytes(32), hash), 'someone without the secret, for example the relay');
+    assert.ok(!declineOk(decline, secret, requestHash(request())), 'a decline of another request');
+    assert.ok(!declineOk({ ...decline, issued_at: '2026-12-01T00:03:00Z' }, secret, hash));
+    assert.ok(!declineOk({ type: 'pair_decline', v: '0.1', issued_at: '2026-12-01T00:02:00Z', sig: 'A'.repeat(86) }, secret, hash), 'the old, unverifiable form');
+  });
+
+  it('the request hash and the decline MAC match the published vector', () => {
+    const v = vectors.pairing_binding;
+    const vectorSecret = Buffer.from(v.invitation_secret_hex, 'hex');
+    assert.equal(canonicalize(v.request_without_mac_and_sig), v.request_canonical);
+    assert.equal(requestHash({ ...v.request_without_mac_and_sig, mac: 'x', sig: 'y' }), v.request_hash_b64u);
+    assert.equal(b64u(sodium.crypto_auth(utf8.encode(v.request_canonical), vectorSecret)), v.request_mac_b64u);
+    const decline = buildPairDecline({ request: v.decline_without_mac.request, issued_at: v.decline_without_mac.issued_at }, vectorSecret);
+    assert.equal(decline.mac, v.decline_mac_b64u);
+    assert.ok(declineOk(decline, vectorSecret, v.request_hash_b64u));
   });
 
   it('stream messages are signed by their sender and placed by seq', () => {

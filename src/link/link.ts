@@ -19,7 +19,7 @@ import { canonicalize } from '../wire/jcs.ts';
 import { buildMessage, placeInStream, verifyMessage } from '../wire/message.ts';
 import {
   accessWithin, buildNodeCert, buildPairConfirm, buildPairDecline, type CodeDerived, deriveFromCode, encodeInvitation, formatPairingCode, INVITE_LIFETIME_MS,
-  newPairingCode, sealDrop, verifyPairRequest,
+  newPairingCode, requestHash, sealDrop, verifyPairRequest,
 } from '../wire/pairing.ts';
 import { normalizeRelayUrl } from '../wire/relay-client.ts';
 import { matches } from '../wire/schema.ts';
@@ -59,6 +59,16 @@ export const LINK_LIMITS = {
 
 export class LinkError extends Error {}
 
+/**
+ * What the owner is told before approving a pairing request (docs/DESIGN-devices.md, 3.2).
+ * A device's AI usually runs in its maker's cloud, so what it reads may go there.
+ */
+export function pairingNotice(kind: 'device' | 'cloud', maker: string): string {
+  return kind === 'cloud'
+    ? `This is ${maker}'s cloud service. It keeps a copy of what it may read, and must delete it when you forget a memory or remove this connection.`
+    : `What this device reads may be sent to ${maker}'s AI service to answer you.`;
+}
+
 interface StoredKeys {
   sign_pk: string;
   sign_sk: string;
@@ -77,6 +87,9 @@ export interface Invite {
   mode: 'qr' | 'code';
   /** The one-time pairing inbox. */
   inbox: string;
+  /** The key that owns the pairing inbox: made for this invitation alone, so the relay cannot link it to the node inbox (spec 8.1). */
+  inbox_pk: string;
+  inbox_sk: string;
   secret: string;
   /** The 12 characters, without hyphens. Only for mode "code". */
   code?: string;
@@ -91,8 +104,6 @@ interface StreamState {
   down_seq: number;
   down_acked: number;
   up_last: number;
-  /** After a restore: the first uplink message seen sets the position (SPEC-QUESTIONS H9). */
-  up_reset: boolean;
   up_gap_since_ms?: number;
   needs_snapshot: boolean;
   /** Canonical JSON of the grants the device was last told about. */
@@ -272,7 +283,8 @@ export class Link {
       for (const p of this.owner.listDevices()) {
         // The certificate first, as it is: it is signed by the identity key, which is all the device trusts.
         this.push(p.device!.inbox, p.id, JSON.stringify(config.cert), p.device!.enc_pk);
-        this.saveStream(p.id, { ...this.freshStream(), up_reset: true });
+        // Streams belong to the node signing key (spec 8.5): under the new key both start again at 1.
+        this.saveStream(p.id, this.freshStream());
         this.db.prepare('DELETE FROM link_sent WHERE device = ?').run(p.id);
       }
       return config;
@@ -353,10 +365,13 @@ export class Link {
       const waiting = this.listInvites().filter((i) => i.state !== 'requested');
       for (const old of waiting.slice(0, Math.max(0, waiting.length - (LINK_LIMITS.openInvites - 1)))) this.removeInvite(old.id);
       const code = mode === 'code' ? newPairingCode() : undefined;
+      const inboxKey = sodium.crypto_sign_keypair();
       const invite: Invite = {
         id: newId('inv', this.node.now()),
         mode,
         inbox: newInboxId(),
+        inbox_pk: b64u(inboxKey.publicKey),
+        inbox_sk: b64u(inboxKey.privateKey),
         secret: b64u(code ? deriveFromCode(code).secret : randomBytes(32)),
         ...(code && { code }),
         exp: timestamp(this.node.now() + INVITE_LIFETIME_MS),
@@ -385,6 +400,11 @@ export class Link {
     return { lookup_id: derived.lookup_id, body: sealDrop(this.invitation(invite), derived) };
   }
 
+  /** The key pair that owns an invitation's pairing inbox on the relay. */
+  inviteKey(invite: Invite): KeyPair {
+    return { publicKey: fromB64u(invite.inbox_pk), privateKey: fromB64u(invite.inbox_sk) };
+  }
+
   /** The pairing inbox, and the drop if any, are on the relay: devices can answer now. */
   markPublished(id: string): void {
     this.store.tx(() => {
@@ -401,9 +421,11 @@ export class Link {
    * Handles one envelope from an invitation's pairing inbox (spec 7.4, steps
    * 3 and 4). The first request that carries a valid MAC under the invitation
    * secret and a valid signature wins; everything else is ignored. Returns
-   * whether a request was accepted for the owner to look at.
+   * whether a request was accepted for the owner to look at. `receivedAt` is
+   * the relay's arrival time for the envelope: a request MUST reach the pairing
+   * inbox before the invitation runs out (spec 7.4).
    */
-  receivePairRequest(inviteId: string, envelope: Uint8Array): boolean {
+  receivePairRequest(inviteId: string, envelope: Uint8Array, receivedAt: string): boolean {
     const config = this.requireConfig();
     const enc = this.encryptionKey();
     let request: unknown;
@@ -416,6 +438,8 @@ export class Link {
       const invite = this.getInvite(inviteId);
       const now = this.node.now();
       if (!invite || invite.state !== 'open' || now > Date.parse(invite.exp) + LINK_LIMITS.inviteGraceMs) return false;
+      const arrived = Date.parse(receivedAt);
+      if (!Number.isFinite(arrived) || arrived >= Date.parse(invite.exp)) return false;
       if (!verifyPairRequest(request, fromB64u(invite.secret))) return false;
       // A device's inbox is its own. One that names ours, or one already in use, is not a device we want.
       if (request.inbox === config.inbox || request.inbox === invite.inbox) return false;
@@ -455,7 +479,7 @@ export class Link {
       this.store.putPrincipal(principal, null);
       const grants = inputs.map((g) => this.owner.writeGrant(principal.id, g));
       this.saveStream(principal.id, this.freshStream());
-      const confirm = buildPairConfirm({ device_id: principal.id, node_cert: config.cert, grants: grantedAccess(grants), issued_at: timestamp(now) }, this.signingKey().privateKey);
+      const confirm = buildPairConfirm({ device_id: principal.id, request: requestHash(request), node_cert: config.cert, grants: grantedAccess(grants), issued_at: timestamp(now) }, this.signingKey().privateKey);
       this.push(request.inbox, principal.id, JSON.stringify(confirm), request.enc_pk);
       this.removeInvite(invite.id);
       this.node.audit('user', 'owner.device.pair', [], 'ok', { principal: principal.id, kind: principal.kind, grants: grants.length });
@@ -469,7 +493,7 @@ export class Link {
       const invite = this.getInvite(inviteId);
       if (!invite) return;
       if (invite.state === 'requested' && invite.request) {
-        const declined = buildPairDecline(timestamp(this.node.now()), this.signingKey().privateKey);
+        const declined = buildPairDecline({ request: requestHash(invite.request), issued_at: timestamp(this.node.now()) }, fromB64u(invite.secret));
         this.push(invite.request.inbox, null, JSON.stringify(declined), invite.request.enc_pk);
         this.node.audit('user', 'owner.device.decline', [], 'ok', { invite: invite.id });
       }
@@ -480,16 +504,16 @@ export class Link {
   /**
    * Removes invitations nobody answered in time, and declines requests the
    * owner left unanswered for a day. Returns the pairing inboxes that can be
-   * deleted on the relay.
+   * deleted on the relay, each with the key that owns it.
    */
-  expireInvites(): string[] {
+  expireInvites(): { inbox: string; key: KeyPair }[] {
     const now = this.node.now();
-    const inboxes: string[] = [];
+    const inboxes: { inbox: string; key: KeyPair }[] = [];
     for (const invite of this.listInvites()) {
       if (invite.state === 'requested') {
         if (now > Date.parse(invite.requested_at ?? invite.exp) + LINK_LIMITS.requestAnswerMs) this.decline(invite.id);
       } else if (now > Date.parse(invite.exp) + LINK_LIMITS.inviteGraceMs) {
-        inboxes.push(invite.inbox);
+        inboxes.push({ inbox: invite.inbox, key: this.inviteKey(invite) });
         this.removeInvite(invite.id);
       }
     }
@@ -557,7 +581,7 @@ export class Link {
   // ---- streams (spec 8.5) -------------------------------------------------------------------------
 
   private freshStream(): StreamState {
-    return { down_seq: 0, down_acked: 0, up_last: 0, up_reset: false, needs_snapshot: true, grants_sent: '', read_filters: [] };
+    return { down_seq: 0, down_acked: 0, up_last: 0, needs_snapshot: true, grants_sent: '', read_filters: [] };
   }
 
   private stream(device: string): StreamState {
@@ -722,10 +746,6 @@ export class Link {
       const st = this.stream(p.id);
       const now = this.node.now();
       st.last_seen_ms = now;
-      if (st.up_reset) {
-        st.up_last = message.seq - 1;
-        st.up_reset = false;
-      }
       let outcome: string;
       const place = placeInStream(message.seq, st.up_last);
       if (place === 'duplicate') {
