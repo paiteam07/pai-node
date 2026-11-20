@@ -27,6 +27,7 @@ const COPY = [
   'schemas/identity.schema.json',
   'schemas/export.schema.json',
   'schemas/backup-archive.schema.json',
+  'schemas/inbox.schema.json',
   'schemas/tools/memory_profile.json',
   'schemas/tools/memory_search.json',
   'schemas/tools/memory_get.json',

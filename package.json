@@ -1,7 +1,7 @@
 {
   "name": "pai-node",
   "version": "0.1.0",
-  "description": "Reference PAI home node: an MCP server implementing the Core node profile of PAI Protocol 0.1 (local MCP part).",
+  "description": "Reference PAI home node, relay and device SDK for PAI Protocol 0.1.",
   "license": "Apache-2.0",
   "private": true,
   "type": "module",
@@ -9,7 +9,8 @@
     "node": ">=24"
   },
   "bin": {
-    "pai-node": "dist/cli.js"
+    "pai-node": "dist/cli.js",
+    "pai-relay": "dist/relay/cli.js"
   },
   "scripts": {
     "sync:protocol": "node scripts/sync-protocol.mjs",

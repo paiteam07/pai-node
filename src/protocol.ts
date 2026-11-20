@@ -33,6 +33,7 @@ export const schemas = {
   identity: load<JsonSchema>('schemas/identity.schema.json'),
   export: load<JsonSchema>('schemas/export.schema.json'),
   backupArchive: load<JsonSchema>('schemas/backup-archive.schema.json'),
+  inbox: load<JsonSchema>('schemas/inbox.schema.json'),
 };
 
 export interface TaxonomyFile {

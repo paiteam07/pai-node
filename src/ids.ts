@@ -22,7 +22,7 @@ export function ulid(nowMs: number = Date.now()): string {
   return time + rand;
 }
 
-export type IdPrefix = 'mem' | 'agt' | 'grt' | 'imp' | 'fgr';
+export type IdPrefix = 'mem' | 'agt' | 'grt' | 'imp' | 'fgr' | 'dev' | 'cld' | 'inv';
 
 export function newId(prefix: IdPrefix, nowMs?: number): string {
   return `${prefix}_${ulid(nowMs)}`;
