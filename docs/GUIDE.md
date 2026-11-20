@@ -294,7 +294,7 @@ Open the Memories page.
 - **Find**: the search box filters by content, category and source; the menu next to it filters by top-level category.
 - **Details**: click a memory to see its category, sensitivity, source, times, structured value and history.
 - **Mark as confirmed**: tells the node this one is right. An assistant then cannot change it without asking.
-- **Forget**: erases the memory and its whole history. **This cannot be undone.** The node keeps only a marker without content, so the same thing cannot be written back. The bottom of the page says how many have been forgotten.
+- **Forget**: erases the memory and its whole history. **This cannot be undone.** The node keeps only a marker without content (the protocol uses it to tell paired devices to delete their copy). The same fact can be saved again later, as a new memory. The bottom of the page says how many have been forgotten.
 - **Add a memory**: write one yourself.
   - "What to remember": one fact as a sentence, such as "The user prefers short answers."
   - "Category": from the table below, such as `preference.food`.
