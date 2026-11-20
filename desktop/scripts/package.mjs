@@ -8,14 +8,16 @@
 import { execFileSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { join } from 'node:path';
+import { resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { packager } from '@electron/packager';
 import { appIcon } from './icon.mjs';
 
 const desktop = fileURLToPath(new URL('..', import.meta.url));
 const nodeRepo = join(desktop, '..');
-const build = join(desktop, 'build');
+// PAI_DESKTOP_BUILD_DIR builds somewhere else, for example while an app started from build/ is still running:
+// this script empties its output folder first.
+const build = process.env.PAI_DESKTOP_BUILD_DIR ? resolve(process.env.PAI_DESKTOP_BUILD_DIR) : join(desktop, 'build');
 const staged = join(build, 'app');
 const run = (command, args, cwd) => execFileSync(command, args, { cwd, stdio: 'inherit' });
 
