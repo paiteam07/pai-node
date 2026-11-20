@@ -32,6 +32,8 @@ export interface LinkBench {
   relay: Relay;
   base: string;
   devMap: Map<string, string>;
+  /** Set `down` to make every request to the relay fail, for the node and the devices alike. */
+  net: { down: boolean };
   /** A relay client, for looking into inboxes the way a relay operator or an attacker on the relay could. */
   client: RelayClient;
   newDevice(profile?: DeviceProfile): Promise<TestDevice>;
@@ -51,7 +53,9 @@ export async function linkBench(opts: { enable?: boolean; limits?: Partial<Relay
   t.owner.setupRecovery();
   const link = new Link(t.owner);
   if (opts.enable !== false) link.enable(RELAY_URL);
-  const worker = new LinkWorker(link, t.node, { devMap, pollEveryMs: 0 });
+  const net = { down: false };
+  const netFetch: typeof fetch = (...args) => (net.down ? Promise.reject(new Error('network down')) : fetch(...args));
+  const worker = new LinkWorker(link, t.node, { devMap, pollEveryMs: 0, fetch: netFetch });
   const client = new RelayClient(RELAY_URL, { devMap, now: () => t.now() });
 
   const tick = async (): Promise<void> => {
@@ -61,7 +65,7 @@ export async function linkBench(opts: { enable?: boolean; limits?: Partial<Relay
   };
   const newDevice = async (profile: DeviceProfile = GLASSES): Promise<TestDevice> => {
     const storage = new MemoryStorage();
-    const device = await PaiDevice.open({ storage, profile, devMap, now: () => t.now() });
+    const device = await PaiDevice.open({ storage, profile, devMap, now: () => t.now(), fetch: netFetch });
     return {
       device,
       storage,
@@ -73,7 +77,7 @@ export async function linkBench(opts: { enable?: boolean; limits?: Partial<Relay
     };
   };
   return {
-    t, link, worker, relay, base, devMap, client, newDevice, tick,
+    t, link, worker, relay, base, devMap, net, client, newDevice, tick,
     async pair(request, o = {}) {
       const d = await newDevice(o.profile);
       const invite = link.createInvite('qr');

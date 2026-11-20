@@ -104,7 +104,7 @@ export type DeviceEvent =
    * These memories must be deleted from every copy the product keeps, not only
    * from this cache (docs/DESIGN-devices.md, 3.1). "all" means everything received from this user.
    */
-  | { type: 'purge'; ids: string[] | 'all'; reason: 'forgotten' | 'grant' | 'expired' | 'snapshot' | 'unpaired' }
+  | { type: 'purge'; ids: string[] | 'all'; reason: 'deleted' | 'grant' | 'expired' | 'snapshot' | 'unpaired' }
   | { type: 'grants'; grants: GrantedAccess[] }
   | { type: 'result'; ref: string; results: Record<string, unknown>[] }
   | { type: 'node_moved'; cert_seq: number }
@@ -595,6 +595,9 @@ export class PaiDevice {
     st.paired!.grants = grants;
     st.snapshot = undefined;
     st.down_last = base + parts;
+    // Buffered messages up to here are dropped: the snapshot already reflects them. Answers to this
+    // device's own requests are the exception. They are not part of the cache, so they are still delivered.
+    for (const held of st.down_buffer.filter((m) => m.seq <= st.down_last && m.type === 'result').sort((x, y) => x.seq - y.seq)) this.apply(held, events);
     if (removed.length > 0) events.push({ type: 'purge', ids: removed, reason: 'snapshot' });
     events.push({ type: 'grants', grants: structuredClone(grants) });
     if (Object.keys(next).length > 0) events.push({ type: 'upsert', memories: Object.values(next).map((m) => structuredClone(m)) });
@@ -615,7 +618,7 @@ export class PaiDevice {
       case 'tombstone': {
         // Rule 3. Every id is reported, cached here or not: the product may hold a copy elsewhere.
         for (const id of body.ids as string[]) delete st.cache[id];
-        events.push({ type: 'purge', ids: [...(body.ids as string[])], reason: 'forgotten' });
+        events.push({ type: 'purge', ids: [...(body.ids as string[])], reason: 'deleted' });
         break;
       }
       case 'grant_update': {
