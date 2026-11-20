@@ -82,4 +82,15 @@ export function openNode(home: string, env: NodeJS.ProcessEnv = process.env): Op
   return open(home, loadKey(home, env));
 }
 
+/** The command an MCP client runs to start this node. */
+export interface ServerCommand {
+  command: string;
+  args: string[];
+}
+
+/** The MCP launch configuration the owner pastes into a client, with that agent's client key. */
+export function launchConfig(home: string, clientKey: string, server: ServerCommand): { mcpServers: { pai: { command: string; args: string[]; env: Record<string, string> } } } {
+  return { mcpServers: { pai: { command: server.command, args: server.args, env: { PAI_CLIENT_KEY: clientKey, PAI_NODE_HOME: home } } } };
+}
+
 export { readConfig };

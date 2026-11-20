@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 // pai-node: the home node's own interface for the owner, and the MCP server entry point.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { initNode, type OpenNode, openNode, restoreNode } from './app.ts';
+import { initNode, launchConfig, type OpenNode, openNode, restoreNode } from './app.ts';
 import { BackupError } from './backup.ts';
 import { RecoveryKeyError } from './identity.ts';
 import { ToolError } from './errors.ts';
@@ -15,6 +17,7 @@ import type { ProposalInput } from './node.ts';
 import { BRIDGE_WARNING, EXPORT_WARNING, GRANT_NOTICE, type GrantInput, OwnerError, PRESETS, RECOVERY_NOTICE } from './owner.ts';
 import { protocolSource } from './protocol.ts';
 import { NODE_VERSION, serve } from './server.ts';
+import { startUi } from './ui.ts';
 import { type AutoAccept, isRestrictedCategory, parseFilter, type Sensitivity } from './taxonomy.ts';
 
 const HELP = `pai-node ${NODE_VERSION} — a PAI home node (PAI Protocol 0.1, local MCP)
@@ -26,6 +29,7 @@ Setup
                                                 Create the node (default home: ~/.pai-node, or $PAI_NODE_HOME)
                                                 and show your recovery key, once
   status                                        Show the node, its agents and its queues
+  ui [--port N] [--no-open]                     Open the node's interface in your browser (this computer only)
   serve                                         Run the MCP server over stdio (reads PAI_CLIENT_KEY)
 
 Agents and grants
@@ -114,6 +118,8 @@ const { values: flags, positionals } = parseArgs({
     agent: { type: 'string' },
     'backup-dir': { type: 'string' },
     'recovery-key-env': { type: 'string' },
+    port: { type: 'string' },
+    'no-open': { type: 'boolean' },
   },
 });
 
@@ -205,14 +211,36 @@ function serverCommand(): { command: string; args: string[] } {
 }
 
 function printKey(n: OpenNode, name: string, clientKey: string): void {
-  const { command, args } = serverCommand();
   out('Client key (shown once; the node keeps only a hash of it):');
   out(`  ${clientKey}`);
   out();
   out('MCP launch configuration for this agent:');
-  out(JSON.stringify({ mcpServers: { pai: { command, args, env: { PAI_CLIENT_KEY: clientKey, PAI_NODE_HOME: n.home } } } }, null, 2));
+  out(JSON.stringify(launchConfig(n.home, clientKey, serverCommand()), null, 2));
   out();
   out(`Keep the key out of shared files. To replace it: pai-node agent rotate-key "${name}"`);
+}
+
+/**
+ * Opens the interface in the owner's browser. The address holds the session key, and a process's
+ * arguments are visible to other users of the machine, so the browser is given a file only the
+ * owner can read, which forwards to the address. The file is removed a moment later.
+ */
+function openInBrowser(url: string): void {
+  try {
+    const dir = mkdtempSync(join(tmpdir(), 'pai-node-ui-'));
+    const file = join(dir, 'open.html');
+    const target = url.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+    writeFileSync(file, `<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=${target}"><title>PAI</title>`, { mode: 0o600 });
+    const [command, args] = process.platform === 'darwin' ? ['open', [file]] : process.platform === 'win32' ? ['cmd', ['/c', 'start', '', file]] : ['xdg-open', [file]];
+    const child = spawn(command, args, { stdio: 'ignore', detached: true });
+    child.on('error', () => err('pai-node: could not open a browser. Open the address above yourself.'));
+    child.unref();
+    const remove = (): void => rmSync(dir, { recursive: true, force: true });
+    setTimeout(remove, 15_000).unref();
+    process.on('exit', remove);
+  } catch {
+    err('pai-node: could not open a browser. Open the address above yourself.');
+  }
 }
 
 async function main(): Promise<void> {
@@ -279,6 +307,26 @@ async function main(): Promise<void> {
       log: (line) => err(`pai-node: ${line}`),
     });
     err(`pai-node ${NODE_VERSION}: serving MCP over stdio (home ${home})`);
+    return;
+  }
+
+  if (cmd === 'ui') {
+    let port: number | undefined;
+    if (flags.port !== undefined) {
+      port = Number(flags.port);
+      if (!Number.isInteger(port) || port < 0 || port > 65535) throw new UsageError('--port must be a port number.');
+    }
+    const ui = await startUi({ home, port, serverCommand: serverCommand(), version: NODE_VERSION, log: (line) => err(`pai-node: ${line}`) });
+    out(`pai-node ${NODE_VERSION}: the interface is at`);
+    out();
+    out(`    ${ui.url}`);
+    out();
+    out('Only this computer can reach it, and only with this address: it holds a key that changes every time.');
+    out('Press Ctrl-C to stop.');
+    if (!flags['no-open']) openInBrowser(ui.url);
+    const stop = (): void => { void ui.close().then(() => process.exit(0)); };
+    process.on('SIGINT', stop);
+    process.on('SIGTERM', stop);
     return;
   }
 
