@@ -21,6 +21,10 @@ import { BackupError, listBackupFiles, readBackupHeader } from './backup.ts';
 import { b64u, randomBytes } from './crypto.ts';
 import { ToolError } from './errors.ts';
 import { RecoveryKeyError } from './identity.ts';
+import { cleanLabel, type Invite, Link, LinkError, pairingNotice } from './link/link.ts';
+import { LinkWorker } from './link/worker.ts';
+import { genericName } from './wire/types.ts';
+import qrcode from 'qrcode-generator';
 import { defaultKeyStore, type KeyStoreKind, NodeLockedError } from './keystore.ts';
 import type { Action, Memory } from './model.ts';
 import type { ProposalInput } from './node.ts';
@@ -178,6 +182,8 @@ export async function startUi(opts: UiOptions): Promise<RunningUi> {
   }
 
   let opened: OpenNode | undefined;
+  // The link worker lives here: this process stays up, and it is where the owner answers pairing requests.
+  let worker: LinkWorker | undefined;
   let allowedHosts = new Set<string>();
   let allowedOrigins = new Set<string>();
 
@@ -206,7 +212,49 @@ export async function startUi(opts: UiOptions): Promise<RunningUi> {
       throw e;
     }
     daily();
+    startWorker(opened);
     return { state: 'ready', n: opened };
+  }
+
+  /** Starts keeping devices in sync, once the node is open and a relay is chosen. */
+  function startWorker(n: OpenNode): void {
+    if (worker || !new Link(n.owner).config()) return;
+    worker = new LinkWorker(new Link(n.owner), n.node, { log });
+    worker.start();
+  }
+
+  function linkOf(): Link {
+    return new Link(ready().owner);
+  }
+
+  /** The QR code as rows of 0 and 1, drawn by the page. The text never goes to any other service. */
+  function qrMatrix(text: string): string[] {
+    const qr = qrcode(0, 'L');
+    qr.addData(text, 'Byte');
+    qr.make();
+    const size = qr.getModuleCount();
+    return Array.from({ length: size }, (_, row) => Array.from({ length: size }, (_, col) => (qr.isDark(row, col) ? '1' : '0')).join(''));
+  }
+
+  function describeInvite(link: Link, invite: Invite): Record<string, unknown> {
+    const shown = invite.state === 'requested' ? {} : link.presentation(invite);
+    const r = invite.request;
+    return {
+      id: invite.id,
+      mode: invite.mode,
+      state: invite.state,
+      exp: invite.exp,
+      ...(shown.qr && { qr: qrMatrix(shown.qr), qr_text: shown.qr }),
+      ...(shown.code && { code: shown.code }),
+      ...(r && {
+        request: {
+          // Text a device sent about itself is shown as text only, with control and direction characters removed.
+          name: cleanLabel(r.name), maker: cleanLabel(r.maker), model: cleanLabel(r.model), kind: r.kind,
+          generic_name: genericName(r.kind, r.device_category), requested: r.requested, requested_at: invite.requested_at,
+          notice: pairingNotice(r.kind, cleanLabel(r.maker)),
+        },
+      }),
+    };
   }
 
   function ready(): OpenNode {
@@ -229,6 +277,57 @@ export async function startUi(opts: UiOptions): Promise<RunningUi> {
   }
 
   const routes: Record<string, (body: Body, query: URLSearchParams) => unknown> = {
+    'GET /api/devices': () => {
+      const link = linkOf();
+      const config = link.config();
+      return {
+        relay: config?.relay ?? null,
+        link: worker?.lastReport() ?? null,
+        devices: link.devices().map((d) => ({
+          id: d.principal.id, name: d.principal.name, kind: d.principal.kind, created_at: d.principal.created_at,
+          maker: d.principal.device!.maker, model: d.principal.device!.model, generic_name: d.generic_name,
+          grants: d.grants, last_seen_at: d.last_seen_at, waiting_to_send: d.waiting_to_send, deletions_pending: d.deletions_pending,
+        })),
+        requests: link.listInvites().filter((i) => i.state === 'requested').map((i) => describeInvite(link, i)),
+      };
+    },
+
+    'POST /api/devices/relay': (body) => {
+      const config = linkOf().enable(str(body, 'url', 256));
+      startWorker(ready());
+      return { relay: config.relay };
+    },
+
+    'POST /api/devices/invite': async (body) => {
+      const mode = str(body, 'mode', 8);
+      if (mode !== 'qr' && mode !== 'code') throw bad('mode must be qr or code.');
+      const link = linkOf();
+      if (!link.config() || !worker) throw new LinkError('Choose a relay first.');
+      const invite = link.createInvite(mode);
+      // Shown only once the relay has it, so the owner never sees a code no device can use.
+      await worker.publish(invite.id);
+      return { invite: describeInvite(link, link.getInvite(invite.id)!), relay: link.config()!.relay };
+    },
+
+    'GET /api/devices/invite': (_body, query) => {
+      const link = linkOf();
+      const invite = link.getInvite(query.get('id') ?? '');
+      return invite && Date.parse(invite.exp) > 0 ? { invite: describeInvite(link, invite) } : { invite: null };
+    },
+
+    // Withdraws a code nobody used. One a device already answered stays, for the owner to approve or decline.
+    'POST /api/devices/invite/cancel': (body) => { linkOf().cancelInvite(str(body, 'id', 64)); return {}; },
+
+    'POST /api/devices/approve': (body) => {
+      if (!Array.isArray(body.grants) || body.grants.length > 20) throw bad('grants must be a list.');
+      const principal = linkOf().approve(str(body, 'id', 64), { name: optStr(body, 'name', 256), grants: body.grants.map(grantInput) });
+      return { device: { id: principal.id, name: principal.name } };
+    },
+
+    'POST /api/devices/decline': (body) => { linkOf().decline(str(body, 'id', 64)); return {}; },
+    'POST /api/devices/rename': (body) => ({ device: { name: linkOf().renameDevice(str(body, 'id', 64), str(body, 'name', 256)).name } }),
+    'POST /api/devices/remove': (body) => { linkOf().unpair(str(body, 'id', 64)); return {}; },
+
     'GET /api/state': () => {
       const s = current();
       return {
@@ -249,6 +348,7 @@ export async function startUi(opts: UiOptions): Promise<RunningUi> {
       const n = initNode(home, kind, withPassphrase(body, kind));
       n.node.audit('user', 'owner.init', [], 'ok', { key_store: kind });
       opened = n;
+      startWorker(n);
       return { recovery_key: n.recoveryKey, user_id: n.owner.identity()?.user_id, notice: RECOVERY_NOTICE };
     },
 
@@ -275,6 +375,7 @@ export async function startUi(opts: UiOptions): Promise<RunningUi> {
       const kind = keyStore(body);
       const r = restoreNode(home, kind, file, str(body, 'recovery_key', 128), withPassphrase(body, kind));
       opened = r;
+      startWorker(r);
       return { created_at: r.header.created_at, summary: r.summary, agents: r.owner.listAgents().map((a) => a.name) };
     },
 
@@ -300,6 +401,8 @@ export async function startUi(opts: UiOptions): Promise<RunningUi> {
           forgets: q.forgets.length,
           tombstones: owner.tombstones().length,
           agents: owner.listAgents().length,
+          devices: owner.listDevices().length,
+          device_requests: new Link(owner).listInvites().filter((i) => i.state === 'requested').length,
         },
         backup: { dir: owner.backupDir() ?? null, last: owner.lastBackupAt() ?? null, count: owner.backups().length },
       };
@@ -443,7 +546,7 @@ export async function startUi(opts: UiOptions): Promise<RunningUi> {
   function fail(res: ServerResponse, e: unknown): void {
     if (e instanceof ApiError) return send(res, e.status, { error: { code: e.code, message: e.message } });
     if (e instanceof ToolError) return send(res, 400, { error: { code: e.body.code, message: e.body.message } });
-    if (e instanceof OwnerError || e instanceof BackupError || e instanceof RecoveryKeyError) return send(res, 400, { error: { code: 'refused', message: e.message } });
+    if (e instanceof OwnerError || e instanceof LinkError || e instanceof BackupError || e instanceof RecoveryKeyError) return send(res, 400, { error: { code: 'refused', message: e.message } });
     if (e instanceof NodeLockedError) return send(res, 409, { error: { code: 'locked', message: e.message } });
     // A folder or file the owner typed that cannot be read or written: say so, in the system's terms.
     const fsError = e as NodeJS.ErrnoException;
@@ -493,7 +596,9 @@ export async function startUi(opts: UiOptions): Promise<RunningUi> {
         if (!(req.headers['content-type'] ?? '').startsWith('application/json')) throw new ApiError(415, 'invalid', 'Send JSON.');
         body = await readBody(req);
       }
-      send(res, 200, route(body, url.searchParams) ?? {});
+      send(res, 200, (await route(body, url.searchParams)) ?? {});
+      // Whatever the owner just did may concern a device: do not wait for the next pass.
+      if (req.method === 'POST') worker?.nudge();
     } catch (e) {
       fail(res, e);
     }
@@ -536,12 +641,13 @@ export async function startUi(opts: UiOptions): Promise<RunningUi> {
     token,
     close: () => new Promise<void>((done) => {
       clearInterval(timer);
-      server.close(() => {
+      const stopped = worker ? worker.stop() : Promise.resolve();
+      worker = undefined;
+      void stopped.then(() => server.close(() => {
         try { opened?.store.close(); } catch { /* already closed */ }
         opened = undefined;
         done();
-      });
-      server.closeAllConnections();
+      })).then(() => server.closeAllConnections());
     }),
   };
 }

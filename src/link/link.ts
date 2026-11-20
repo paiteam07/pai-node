@@ -363,7 +363,8 @@ export class Link {
     return this.store.tx(() => {
       if (this.owner.listDevices().length >= LINK_LIMITS.pairedDevices) throw new LinkError('Too many devices are paired. Remove one first.');
       const waiting = this.listInvites().filter((i) => i.state !== 'requested');
-      for (const old of waiting.slice(0, Math.max(0, waiting.length - (LINK_LIMITS.openInvites - 1)))) this.removeInvite(old.id);
+      const live = waiting.filter((i) => Date.parse(i.exp) > 0);
+      for (const old of live.slice(0, Math.max(0, live.length - (LINK_LIMITS.openInvites - 1)))) this.cancelInvite(old.id);
       const code = mode === 'code' ? newPairingCode() : undefined;
       const inboxKey = sodium.crypto_sign_keypair();
       const invite: Invite = {
@@ -413,8 +414,19 @@ export class Link {
     });
   }
 
+  /**
+   * Withdraws an invitation nobody has answered. It is marked as run out, so
+   * the next pass of the worker deletes its pairing inbox on the relay. A
+   * request that is already waiting for the owner is left alone: it has to be
+   * approved or declined, so that the device is told.
+   */
   cancelInvite(id: string): void {
-    this.removeInvite(id);
+    this.store.tx(() => {
+      const invite = this.getInvite(id);
+      if (!invite || invite.state === 'requested') return;
+      this.writeInvite({ ...invite, state: 'open', exp: timestamp(0) });
+      this.db.prepare('UPDATE link_invites SET exp_ms = 0 WHERE id = ?').run(id);
+    });
   }
 
   /**

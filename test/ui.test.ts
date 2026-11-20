@@ -100,7 +100,8 @@ describe('the interface: who may reach it', () => {
     for (const banned of ['innerHTML', 'outerHTML', 'insertAdjacentHTML', 'document.write', 'eval(', 'new Function']) {
       assert.ok(!js.includes(banned), `app.js must not use ${banned}`);
     }
-    assert.ok(!/https?:\/\/(?!127\.0\.0\.1)/.test(js + html + readFileSync(join(dir, 'app.css'), 'utf8')), 'the page loads nothing from the network');
+    // The one address-like text allowed is the SVG namespace name, which identifies the element type and is never fetched.
+    assert.ok(!/https?:\/\/(?!127\.0\.0\.1|www\.w3\.org\/2000\/svg')/.test(js + html + readFileSync(join(dir, 'app.css'), 'utf8')), 'the page loads nothing from the network');
   });
 
   it('answers the API only to the holder of the token', async () => {
@@ -185,7 +186,7 @@ describe('the interface: the owner\'s tasks', () => {
 
     const overview = await get('/api/overview');
     assert.equal(overview.user_id, made.user_id);
-    assert.deepEqual(overview.counts, { accepted: 0, pending: 0, quarantined: 0, forgets: 0, tombstones: 0, agents: 0 });
+    assert.deepEqual(overview.counts, { accepted: 0, pending: 0, quarantined: 0, forgets: 0, tombstones: 0, agents: 0, devices: 0, device_requests: 0 });
     assert.deepEqual(overview.backup, { dir: null, last: null, count: 0 });
 
     // The key is not kept: nothing the interface serves afterwards holds it.
@@ -280,7 +281,7 @@ describe('the interface: the owner\'s tasks', () => {
       assert.equal(asked.status, 'pending');
 
       // The interface sees what the agents' processes wrote, without a restart.
-      assert.deepEqual((await get('/api/overview')).counts, { accepted: 2, pending: 1, quarantined: 2, forgets: 1, tombstones: 0, agents: 2 });
+      assert.deepEqual((await get('/api/overview')).counts, { accepted: 2, pending: 1, quarantined: 2, forgets: 1, tombstones: 0, agents: 2, devices: 0, device_requests: 0 });
       const q = await get('/api/queue');
       assert.deepEqual([q.pending[0].memory.id, q.pending[0].reasons, q.pending[0].suggested_category, q.pending[0].would_replace], [sick.id, ['sensitive_content'], 'health.medical', null]);
       assert.deepEqual(q.quarantined.map((x: any) => x.memory.id).sort(), [pay.id, pay2.id].sort());
@@ -301,7 +302,7 @@ describe('the interface: the owner\'s tasks', () => {
       assert.equal((await refused('/api/queue/reject', { id: pay.id })).status, 400);
       assert.deepEqual((await post('/api/queue/forget-approve', { id: q.forgets[0].id })).forgotten, [tea.id]);
       assert.equal(call(reader.client_key, 'memory_search', { query: 'tea' }).items.length, 0);
-      assert.deepEqual((await get('/api/overview')).counts, { accepted: 3, pending: 0, quarantined: 0, forgets: 0, tombstones: 1, agents: 2 });
+      assert.deepEqual((await get('/api/overview')).counts, { accepted: 3, pending: 0, quarantined: 0, forgets: 0, tombstones: 1, agents: 2, devices: 0, device_requests: 0 });
 
       // A forget request the owner declines; a pending proposal the owner rejects.
       const again = call(reader.client_key, 'memory_forget', { id: markup.id });

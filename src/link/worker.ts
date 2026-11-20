@@ -156,6 +156,8 @@ export class LinkWorker {
     for (const invite of this.link.listInvites()) {
       // Each pairing inbox has its own key, so the relay cannot tell it belongs to this node (spec 8.1).
       const key = this.link.inviteKey(invite);
+      // Run out or withdrawn: nothing more to do here, it is cleared below.
+      if (this.node.now() > Date.parse(invite.exp)) continue;
       if (invite.state === 'new') {
         await relay.createInbox(invite.inbox, key);
         if (invite.mode === 'code') {

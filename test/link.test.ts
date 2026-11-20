@@ -163,7 +163,8 @@ describe('link: pairing (spec 7.4)', () => {
 
   it('keeps at most four invitations open, cancelling the oldest', () => {
     const ids = Array.from({ length: 6 }, () => b.link.createInvite('qr').id);
-    const open = b.link.listInvites().map((i) => i.id);
+    // A withdrawn invitation stays until the next pass has deleted its inbox on the relay; it is marked as run out.
+    const open = b.link.listInvites().filter((i) => Date.parse(i.exp) > 0).map((i) => i.id);
     assert.deepEqual(open.filter((id) => ids.includes(id)), ids.slice(2));
     for (const id of ids) b.link.cancelInvite(id);
   });

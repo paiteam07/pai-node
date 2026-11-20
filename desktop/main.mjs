@@ -161,7 +161,7 @@ async function countWaiting() {
   const res = await fetch(`${ui.origin}/api/overview`, { headers: { Authorization: `Bearer ${ui.token}` } });
   if (!res.ok) return undefined;
   const { counts } = await res.json();
-  return counts.pending + counts.quarantined + counts.forgets;
+  return counts.pending + counts.quarantined + counts.forgets + (counts.device_requests ?? 0);
 }
 
 async function poll() {

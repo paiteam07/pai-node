@@ -221,7 +221,7 @@ let meta = null;
 let lastCounts = '';
 let pollTimer;
 
-const ROUTES = ['overview', 'review', 'memories', 'agents', 'activity', 'backups'];
+const ROUTES = ['overview', 'review', 'memories', 'agents', 'devices', 'activity', 'backups'];
 function route() {
   const name = location.hash.replace(/^#\/?/, '');
   return ROUTES.includes(name) ? name : 'overview';
@@ -411,6 +411,7 @@ function renderShell() {
   const nav = ROUTES.map((name) => h('a', { class: 'nav-link', href: `#/${name}`, 'data-route': name },
     h('span', {}, t(`nav.${name}`)),
     name === 'review' && h('span', { class: 'badge hidden', id: 'review-badge' }),
+    name === 'devices' && h('span', { class: 'badge hidden', id: 'devices-badge' }),
   ));
   root.replaceChildren(h('div', { class: 'shell' },
     h('aside', { class: 'side' },
@@ -431,6 +432,13 @@ function setBadge(counts) {
   const waiting = counts.pending + counts.quarantined + counts.forgets;
   badge.textContent = String(waiting);
   badge.classList.toggle('hidden', waiting === 0);
+  // A device asking to be paired also waits for the owner.
+  const requests = counts.device_requests ?? 0;
+  const devices = document.getElementById('devices-badge');
+  if (devices) {
+    devices.textContent = String(requests);
+    devices.classList.toggle('hidden', requests === 0);
+  }
 }
 
 let rendering = 0;
@@ -454,7 +462,7 @@ async function poll() {
     setBadge(overview.counts);
     const counts = JSON.stringify(overview.counts);
     // Something changed on the node, for example an assistant proposed a memory: show it.
-    if (lastCounts && counts !== lastCounts && ['overview', 'review'].includes(route())) renderView();
+    if (lastCounts && counts !== lastCounts && ['overview', 'review', 'devices'].includes(route())) renderView();
     lastCounts = counts;
   } catch (e) {
     if (e.status === 401) showBlocked();
@@ -975,6 +983,210 @@ async function backupsView(page) {
   return true;
 }
 
-const VIEWS = { overview: overviewView, review: reviewView, memories: memoriesView, agents: agentsView, activity: activityView, backups: backupsView };
+
+// ---- devices: AI hardware and maker clouds, through a relay ---------------------------------------
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+/** Draws a QR code from rows of 0 and 1. Always black on white, with the quiet zone scanners need. */
+function qrImage(rows) {
+  const quiet = 4;
+  const size = rows.length + quiet * 2;
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', `0 0 ${size} ${size}`);
+  svg.setAttribute('class', 'qr');
+  svg.setAttribute('role', 'img');
+  svg.setAttribute('aria-label', t('devices.add.qr.alt'));
+  const background = document.createElementNS(SVG_NS, 'rect');
+  background.setAttribute('width', String(size));
+  background.setAttribute('height', String(size));
+  background.setAttribute('fill', '#fff');
+  let d = '';
+  rows.forEach((row, y) => {
+    for (let x = 0; x < row.length; x++) if (row[x] === '1') d += `M${x + quiet} ${y + quiet}h1v1h-1z`;
+  });
+  const modules = document.createElementNS(SVG_NS, 'path');
+  modules.setAttribute('d', d);
+  modules.setAttribute('fill', '#000');
+  svg.append(background, modules);
+  return svg;
+}
+
+function requestedText(requested) {
+  return requested.length === 0 ? t('devices.request.nothing') : requested.map((r) => `${r.category}: ${r.actions.map((a) => label('action', a)).join(t('grant.and'))}`).join(' · ');
+}
+
+/** The owner's answer to a pairing request: all, some or none of what was asked, never more. */
+function approveDialog(invite) {
+  const r = invite.request;
+  const name = h('input', { type: 'text', value: r.name });
+  const levels = ['low', 'medium', 'high', 'restricted'];
+  const rows = r.requested.map((g) => {
+    const top = g.category.split('.')[0];
+    const restricted = meta.categories.some((c) => c.restricted && c.category === top);
+    const box = h('input', { type: 'checkbox', checked: !restricted });
+    const max = h('select', {}, levels.map((l) => h('option', { value: l, selected: l === (restricted ? 'restricted' : 'medium') }, label('sens', l))));
+    return { g, box, max, restricted };
+  });
+  const read = () => rows.filter((x) => x.box.checked).map((x) => ({ category: x.g.category, actions: x.g.actions, max_sensitivity: x.max.value }));
+  dialog({
+    title: t('devices.approve.title'),
+    wide: true,
+    body: h('div', { class: 'stack' },
+      h('p', {}, h('strong', {}, r.name), ` · ${r.generic_name} · ${r.maker} ${r.model}`),
+      h('p', { class: 'notice' }, t(r.kind === 'cloud' ? 'devices.notice.cloud' : 'devices.notice.device', { maker: r.maker })),
+      field(t('devices.approve.name'), name, t('devices.approve.name.hint')),
+      h('h3', {}, t('devices.approve.asks')),
+      rows.length === 0
+        ? h('p', { class: 'note' }, t('devices.request.nothing'))
+        : h('div', { class: 'grant-list' }, rows.map((x) => h('label', { class: 'grant' },
+          h('span', { class: 'grant-text' }, x.box, h('code', {}, x.g.category), x.g.actions.map((a) => chip(label('action', a))), x.restricted && chip(t('devices.approve.restricted'), 'bad')),
+          h('span', { class: 'dim' }, t('devices.approve.upto'), ' ', x.max),
+        ))),
+      h('p', { class: 'note' }, t('devices.approve.hint')),
+    ),
+    actions: [
+      { label: t('devices.decline'), kind: 'danger', run: async () => { await post('/api/devices/decline', { id: invite.id }); await renderView(); return true; } },
+      { label: t('devices.approve.go'), kind: 'primary', run: async () => { await post('/api/devices/approve', { id: invite.id, name: name.value, grants: read() }); toast(t('devices.approve.done')); await renderView(); return true; } },
+    ],
+  });
+}
+
+/** Shows a pairing code and waits for a device to use it. The QR code first; a 12-character code on request. */
+async function addDeviceDialog() {
+  const first = await attempt(() => post('/api/devices/invite', { mode: 'qr' }));
+  if (!first) return;
+  const invites = [first.invite];
+  const picture = h('div', { class: 'qr-box' }, qrImage(first.invite.qr));
+  const remaining = h('p', { class: 'dim' });
+  const codeArea = h('div', { class: 'stack' });
+  let done = false;
+  const showCode = async (event) => {
+    event.currentTarget.disabled = true;
+    const made = await attempt(() => post('/api/devices/invite', { mode: 'code' }));
+    if (!made) { event.currentTarget.disabled = false; return; }
+    invites.push(made.invite);
+    codeArea.replaceChildren(
+      h('p', { class: 'code-big' }, made.invite.code),
+      h('p', { class: 'note' }, t('devices.add.code.relay', { relay: made.relay })),
+    );
+  };
+  codeArea.append(h('div', { class: 'row' }, button(t('devices.add.code.show'), showCode, 'small')));
+  const d = dialog({
+    title: t('devices.add.title'),
+    wide: true,
+    dismissLabel: t('common.close'),
+    body: h('div', { class: 'stack' },
+      h('p', {}, t('devices.add.text')),
+      picture,
+      remaining,
+      h('h3', {}, t('devices.add.code.title')),
+      h('p', { class: 'note' }, t('devices.add.code.text')),
+      codeArea,
+    ),
+  });
+  const tick = async () => {
+    const left = Math.max(0, Date.parse(first.invite.exp) - Date.now());
+    remaining.textContent = left > 0 ? t('devices.add.remaining', { time: `${Math.floor(left / 60000)}:${String(Math.floor((left % 60000) / 1000)).padStart(2, '0')}` }) : t('devices.add.expired');
+    if (left === 0) picture.classList.add('spent');
+    for (const invite of invites) {
+      let now;
+      try {
+        now = (await get(`/api/devices/invite?id=${encodeURIComponent(invite.id)}`)).invite;
+      } catch {
+        return;
+      }
+      if (now?.state === 'requested' && !done) {
+        done = true;
+        d.close();
+        approveDialog(now);
+        return;
+      }
+    }
+  };
+  const timer = setInterval(tick, 1500);
+  tick();
+  d.el.addEventListener('close', () => {
+    clearInterval(timer);
+    // Codes nobody used are withdrawn when the dialog closes. One a device answered stays, for the owner to decide.
+    for (const invite of invites) post('/api/devices/invite/cancel', { id: invite.id }).catch(() => undefined);
+    renderView();
+  });
+}
+
+async function devicesView(page) {
+  const data = await get('/api/devices');
+  const change = (path, body) => async () => { await attempt(() => post(path, body)); await renderView(); };
+  add(page, h('header', { class: 'page-head with-action' }, h('h1', {}, t('devices.title')), data.relay && button(t('devices.add'), addDeviceDialog, 'primary')));
+  add(page, h('p', { class: 'lead' }, t('devices.lead')));
+
+  if (!data.relay) {
+    const url = h('input', { type: 'text', spellcheck: false, placeholder: t('devices.relay.placeholder') });
+    add(page, h('article', { class: 'card' },
+      h('h2', {}, t('devices.relay.title')),
+      h('p', {}, t('devices.relay.text')),
+      h('div', { class: 'row end' }, field(t('devices.relay.url'), url), button(t('common.save'), change('/api/devices/relay', { get url() { return url.value.trim(); } }), 'primary')),
+    ));
+    return true;
+  }
+
+  const problem = data.link && (!data.link.active ? t('devices.link.elsewhere') : data.link.problem ? t('devices.link.problem') : null);
+  add(page, h('p', { class: 'dim' }, t('devices.relay.using', { relay: data.relay }), problem && ' · ', problem && h('span', { class: 'warn-text' }, problem)));
+
+  for (const invite of data.requests) {
+    const r = invite.request;
+    add(page, h('article', { class: 'card risky' },
+      h('h2', {}, t('devices.request.title', { name: r.name })),
+      h('p', { class: 'dim' }, `${r.generic_name} · ${r.maker} ${r.model}`),
+      h('p', {}, t('devices.request.asks'), ' ', requestedText(r.requested)),
+      h('div', { class: 'row' }, button(t('devices.request.review'), () => approveDialog(invite), 'primary'), button(t('devices.decline'), change('/api/devices/decline', { id: invite.id }), 'danger')),
+    ));
+  }
+
+  if (data.devices.length === 0 && data.requests.length === 0) {
+    add(page, empty(t('devices.empty.title'), t('devices.empty.text'), button(t('devices.add'), addDeviceDialog, 'primary')));
+    return true;
+  }
+  for (const dv of data.devices) {
+    const rename = () => {
+      const input = h('input', { type: 'text', value: dv.name });
+      dialog({ title: t('agents.rename.title', { name: dv.name }), body: field(t('agents.new.name'), input), actions: [{ label: t('common.save'), kind: 'primary', run: async () => { await post('/api/devices/rename', { id: dv.id, name: input.value }); await renderView(); return true; } }] });
+      input.focus();
+    };
+    const remove = async () => {
+      if (await ask({ title: t('devices.remove.title', { name: dv.name }), text: t('devices.remove.text'), confirm: t('agents.remove'), danger: true })) await change('/api/devices/remove', { id: dv.id })();
+    };
+    add(page, h('article', { class: 'card agent' },
+      h('div', { class: 'agent-head' },
+        h('div', {},
+          h('h2', {}, dv.name),
+          h('p', { class: 'dim' }, `${dv.maker} ${dv.model} · `, h('code', {}, dv.id), ` · ${t('agents.added', { when: when(dv.created_at) })}`),
+        ),
+        h('div', { class: 'row' }, chip(dv.generic_name), dv.kind === 'cloud' && chip(t('devices.kind.cloud'))),
+      ),
+      h('p', { class: 'dim' },
+        t('devices.seen', { when: dv.last_seen_at ? when(dv.last_seen_at) : t('common.never') }),
+        dv.waiting_to_send > 0 && ` · ${t('devices.waiting', { n: dv.waiting_to_send })}`,
+        dv.deletions_pending > 0 && ` · ${t('devices.deletions', { n: dv.deletions_pending })}`,
+      ),
+      h('p', { class: 'note' }, t('devices.agents_see', { name: dv.generic_name })),
+      h('h3', {}, t('agents.grants')),
+      dv.grants.length === 0
+        ? h('p', { class: 'note' }, t('devices.grants.none'))
+        : h('div', { class: 'grant-list' }, dv.grants.map((g) => h('div', { class: 'grant' }, describeGrant(g), button(t('agents.grant.revoke'), async () => {
+          const yes = await ask({ title: t('agents.grant.revoke.title'), text: t('devices.grant.revoke.text', { name: dv.name, category: g.category }), confirm: t('agents.grant.revoke'), danger: true });
+          if (yes) await change('/api/grants/revoke', { id: g.id })();
+        }, 'small danger')))),
+      h('div', { class: 'row' },
+        button(t('agents.grant.add'), () => addGrantDialog({ id: dv.id, name: dv.name }), 'small'),
+        button(t('agents.rename'), rename, 'small'),
+        button(t('agents.remove'), remove, 'small danger'),
+      ),
+    ));
+  }
+  return true;
+}
+
+const VIEWS = { overview: overviewView, review: reviewView, memories: memoriesView, agents: agentsView, devices: devicesView, activity: activityView, backups: backupsView };
 
 start();

@@ -193,3 +193,10 @@ dialog .toast { position: sticky; bottom: 0; left: auto; transform: none; max-wi
   .stats { grid-template-columns: minmax(0, 1fr); }
   .recovery-key { grid-template-columns: repeat(2, auto); }
 }
+
+/* Devices */
+.qr-box { align-self: center; background: #fff; border-radius: 12px; padding: 6px; width: min(300px, 70vw); line-height: 0; }
+.qr-box.spent { opacity: .25; }
+.qr { width: 100%; height: auto; display: block; shape-rendering: crispEdges; }
+.code-big { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 30px; letter-spacing: .12em; text-align: center; user-select: all; }
+label.grant { cursor: pointer; }
