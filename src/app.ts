@@ -6,6 +6,7 @@ import { deriveKeys, sodium } from './crypto.ts';
 import { backupKeyOf, deriveIdentity, parseRecoveryKey } from './identity.ts';
 import { createKey, dbPath, keychainDelete, keychainHas, type KeyStoreKind, loadKey, readConfig } from './keystore.ts';
 import { timestamp } from './model.ts';
+import { restoreLink } from './link/restore.ts';
 import { PaiNode } from './node.ts';
 import { Owner } from './owner.ts';
 import { Store } from './store.ts';
@@ -67,6 +68,7 @@ export function restoreNode(home: string, keyStore: KeyStoreKind, backupPath: st
     opened = open(home, createKey(home, keyStore, timestamp(Date.now()), env));
     opened.owner.adoptIdentity(secrets);
     const summary = restoreArchive(opened.store, archive);
+    restoreLink(opened.owner, archive);
     opened.node.audit('user', 'owner.restore', [], 'ok', { backup_created_at: header.created_at, ...summary });
     return { ...opened, header, summary };
   } catch (err) {

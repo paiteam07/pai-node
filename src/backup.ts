@@ -17,7 +17,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSyn
 import { join } from 'node:path';
 import { sodium, utf8 } from './crypto.ts';
 import type { Identity } from './identity.ts';
-import type { AuditEntry, ForgetRequest, Grant, Memory, MemoryInternal, Principal, Tombstone } from './model.ts';
+import type { AuditEntry, DeviceInfo, ForgetRequest, Grant, Memory, MemoryInternal, Principal, Tombstone } from './model.ts';
 import { PROTOCOL_VERSION } from './protocol.ts';
 import type { Store } from './store.ts';
 import { validateWith } from './validate.ts';
@@ -74,10 +74,10 @@ export interface BackupArchive {
   /** Client keys and their hashes are never included. */
   principals: ArchivePrincipal[];
   grants: Grant[];
-  /** The state of every device stream. Empty: this node has no inbox yet. */
-  streams: unknown[];
-  /** The current node certificate. Null: this node issues none yet. */
-  node_cert: unknown | null;
+  /** The positions of every device stream (spec 8.5). */
+  streams: { principal: string; uplink_last: number; downlink_last: number; downlink_acked: number }[];
+  /** The current node certificate, or null if the node has not issued one. */
+  node_cert: Record<string, unknown> | null;
   audit: Omit<AuditEntry, 'seq'>[];
   settings: Record<string, unknown>;
   ext?: Record<string, Record<string, unknown>>;
@@ -95,6 +95,7 @@ export function buildArchive(store: Store, identity: Identity, createdAt: string
     forget_requests: store.listForgetRequests(),
     forget_events: store.listForgetEvents(),
   };
+  const devices = new Set(store.listPrincipals().filter((p) => p.device).map((p) => p.id));
   return {
     format: 'pai-backup-archive',
     v: PROTOCOL_VERSION,
@@ -104,10 +105,15 @@ export function buildArchive(store: Store, identity: Identity, createdAt: string
     principals: store.listPrincipals().map((p) => ({
       id: p.id, kind: p.kind, name: p.name, created_at: p.created_at, always_ask: p.always_ask,
       ...(p.confirm_in_conversation === false && { confirm_in_conversation: false }),
+      // Public keys and the inbox id only: a device's private keys never leave the device (spec 7.1).
+      ...(p.device && { device_category: p.device.category, maker: p.device.maker, model: p.device.model, sign_pk: p.device.sign_pk, enc_pk: p.device.enc_pk, inbox: p.device.inbox }),
     })),
     grants: store.listGrants(),
-    streams: [],
-    node_cert: null,
+    streams: store.linkStreams<{ up_last: number; down_seq: number; down_acked: number }>()
+      .filter((s) => devices.has(s.device))
+      .map((s) => ({ principal: s.device, uplink_last: s.state.up_last, downlink_last: s.state.down_seq, downlink_acked: s.state.down_acked })),
+    // The certificate is public. The node's own private keys are never in a backup (spec 10.3).
+    node_cert: store.getSecret<{ cert: Record<string, unknown> }>('link_config')?.cert ?? null,
     audit: store.allAudit().map(({ seq: _seq, ...entry }) => entry),
     settings: Object.fromEntries(Object.entries(store.listSettings()).filter(([k]) => !LOCAL_SETTINGS.has(k))),
     ext: { [EXT_KEY]: ext as unknown as Record<string, unknown> },
@@ -210,8 +216,8 @@ export interface RestoreSummary {
   agents: number;
   grants: number;
   audit: number;
-  /** Devices and maker clouds in the backup. This node cannot hold them yet, so they and their grants are left out. */
-  skipped_principals: number;
+  /** Devices and maker clouds in the backup. They stay paired: the new node sends each its certificate (spec 7.3). */
+  devices: number;
 }
 
 /** Writes an archive into an empty store. Agents come back without client keys (spec 7.3). */
@@ -228,14 +234,19 @@ export function restoreArchive(store: Store, archive: BackupArchive): RestoreSum
     return root;
   };
   return store.tx(() => {
-    const summary: RestoreSummary = { memories: 0, tombstones: 0, agents: 0, grants: 0, audit: 0, skipped_principals: 0 };
+    const summary: RestoreSummary = { memories: 0, tombstones: 0, agents: 0, grants: 0, audit: 0, devices: 0 };
     const agents = new Set<string>();
     for (const p of archive.principals) {
-      if (p.kind !== 'agent') { summary.skipped_principals++; continue; }
-      const principal: Principal = { id: p.id, kind: 'agent', name: p.name, created_at: p.created_at, always_ask: p.always_ask === true, has_key: false, ...(p.confirm_in_conversation === false && { confirm_in_conversation: false }) };
+      const principal: Principal = { id: p.id, kind: p.kind, name: p.name, created_at: p.created_at, always_ask: p.always_ask === true, has_key: false, ...(p.confirm_in_conversation === false && { confirm_in_conversation: false }) };
+      if (p.kind !== 'agent') {
+        // The archive schema requires these for devices and maker clouds.
+        principal.device = { category: p.device_category as DeviceInfo['category'], maker: String(p.maker ?? 'Unknown'), model: String(p.model ?? 'Unknown'), sign_pk: String(p.sign_pk), enc_pk: String(p.enc_pk), inbox: String(p.inbox) };
+        summary.devices++;
+      } else {
+        summary.agents++;
+      }
       store.putPrincipal(principal, null);
       agents.add(p.id);
-      summary.agents++;
     }
     for (const g of archive.grants) {
       if (!agents.has(g.principal)) continue;

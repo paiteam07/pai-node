@@ -202,6 +202,12 @@ export class Store {
     return open<T>(this.keys.record, aad, blob);
   }
 
+  /** The sealed stream state of every paired device, for backups. The link owns its shape. */
+  linkStreams<T>(): { device: string; state: T }[] {
+    const rows = this.db.prepare('SELECT device, sealed FROM link_streams ORDER BY device').all() as { device: string; sealed: Uint8Array }[];
+    return rows.map((r) => ({ device: r.device, state: open<T>(this.keys.record, `link_streams:${r.device}`, r.sealed) }));
+  }
+
   /** How many paired devices were sent any of these memories and have not yet been told to delete them. */
   devicesHolding(memoryIds: string[]): number {
     if (memoryIds.length === 0) return 0;

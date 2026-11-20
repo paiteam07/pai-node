@@ -276,7 +276,7 @@ async function main(): Promise<void> {
       out(`${agents.length} agent(s) came back with their grants but without a client key. Give each a new key:`);
       for (const a of agents) out(`  pai-node agent rotate-key "${a.name}"`);
     }
-    if (r.summary.skipped_principals > 0) out(`${r.summary.skipped_principals} device(s) in the backup were left out: this version cannot pair devices.`);
+    if (r.summary.devices > 0) out(`${r.summary.devices} paired device(s) restored. They stay paired: each is told about this node the next time the PAI app or "pai-node run" is running.`);
     out('Your recovery key stays the same. Pick a backup folder for this node: pai-node backup set-folder DIR');
     return;
   }

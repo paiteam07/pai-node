@@ -230,7 +230,7 @@ describe('restoring a backup', () => {
     const home = join(temp(), 'new-home');
     const restored = restoreNode(home, 'file', backup, recoveryKey.toLowerCase().replace(/-/g, ' '));
     const { owner, node, store } = restored;
-    assert.deepEqual(restored.summary, { memories: 10, tombstones: 1, agents: 2, grants: 5, audit: restored.summary.audit, skipped_principals: 0 });
+    assert.deepEqual(restored.summary, { memories: 10, tombstones: 1, agents: 2, grants: 5, audit: restored.summary.audit, devices: 0 });
     assert.deepEqual(owner.identity(), t.owner.identity(), 'the same identity');
 
     // Memories: every status, byte for byte, in the same order.
