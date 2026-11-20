@@ -22,6 +22,7 @@ This guide is for the owner of the node: you. It follows the order in which you 
 14. [When something goes wrong](#14-when-something-goes-wrong)
 15. [What it cannot do yet](#15-what-it-cannot-do-yet)
 16. [Command reference](#16-command-reference)
+17. [Devices: AI hardware and maker clouds (for testing)](#17-devices-ai-hardware-and-maker-clouds-for-testing)
 
 ---
 
@@ -487,7 +488,8 @@ Quit the app and every AI client, and delete the node's folder (`~/.pai-node` by
 
 ## 15. What it cannot do yet
 
-- **Phones, the desk calendar and other devices**: pairing, sync and the relay are not implemented.
+- **AI hardware you can buy:** connecting devices is built and can be tried with simulated devices (section 17). There is no public relay yet, and no SDK for phone apps or small hardware, so real products cannot connect for now.
+- **Assistants on a second computer:** they cannot connect to the node on this one yet.
 - **AI on the web or on a phone**: it cannot reach the node on your computer until the node supports remote connections.
 - **A release build**: the desktop app has no Developer ID signature or notarization, no installer, no automatic updates, and no Windows or Linux build.
 - **Export and import in the interface**: command line only.
@@ -529,3 +531,82 @@ Every command starts with `node dist/cli.js` (left out below). The full list: `n
 | Activity | `audit [--agent NAME] [--limit N]` |
 
 Levels are `low`, `medium`, `high` and `restricted`.
+
+## 17. Devices: AI hardware and maker clouds (for testing)
+
+Besides the assistants on this computer, AI hardware can connect too: a ring, earbuds, glasses, a desk device, or the maker's cloud service behind them.
+
+**Where it stands:** this part is built and runs end to end on one computer with simulated devices. PAI does not operate a public relay yet, so for now it is for internal testing, not for pairing products you can buy.
+
+### How a device connects
+
+Devices do not use your home network. They go through a **relay**:
+
+- The node and each device have an inbox on the relay. Both sides only fetch and deliver.
+- Nothing has to be opened on this computer.
+- The relay sees sealed messages of fixed lengths. It sees no content and has no accounts.
+
+Devices sync while the PAI app (or `pai-node run`) is running. When it is not, a device uses its own cached copy and its proposals wait on the relay.
+
+### Adding a device
+
+1. Open **Devices**. The first time, enter the relay address.
+2. Choose **Add a device**. The page shows a QR code that is valid for 10 minutes and works once.
+3. Scan it with the device or the app that came with it. For a device that cannot scan, choose **Show a code** and use the 12-character code.
+4. When the device has sent its request, the approval dialog opens by itself.
+
+### What to look at before approving
+
+| Shown | Meaning |
+|---|---|
+| Name, maker, model | What the device says about itself. You can change the name |
+| A notice | Where what the device reads will go (below) |
+| The access it asks for | Untick any line, or lower its "up to" level |
+
+The two notices:
+
+- **A device:** what it reads may be sent to its maker's AI service to answer you.
+- **A maker cloud:** this is the maker's cloud service; it keeps a copy of what it may read, and must delete it when you forget a memory or remove the connection.
+
+At pairing a device can get at most what it asked for. Restricted categories (health, finance, identity) start unticked. To give more later, add a grant on the Devices page.
+
+### After pairing
+
+- It receives what it may read within a few seconds, and changes after that.
+- What it proposes is checked like an assistant's proposals: ordinary ones are saved, sensitive ones wait in Review.
+- To assistants and other devices, its memories come from its category name (for example "AI wearable"), never the brand or model. Only you see the real name.
+
+### Forgetting and revoking
+
+- When you forget a memory, the node tells every device that holds it and waits for each to confirm. "Deletions not yet confirmed" on a device's card is what is still outstanding.
+- Revoking a grant tells the device to delete what it cached in that category.
+- Removing a device tells it to delete everything it cached. Memories it wrote stay.
+
+One limit to know: the node tells and records confirmations. Whether a device or a maker's cloud really deletes depends on it following the protocol.
+
+### A new computer
+
+After a restore (section 11), paired devices **do not have to be paired again**. The new node sends each one its new certificate; devices trust your identity key, not a machine.
+
+### Command line
+
+| To | Command |
+|---|---|
+| Set or show the relay | `relay set https://…`, `relay show` |
+| Make a pairing code and wait | `device invite` (QR text), `device invite --code` (12 characters) |
+| See waiting requests | `device requests` |
+| Approve or decline | `device approve <invite-id> [--grant SPEC]`, `device decline <invite-id>` |
+| List or remove devices | `device list`, `device remove <device-id>` |
+| Keep devices in sync without the interface | `run` |
+
+### Try it on this computer
+
+```bash
+npm run build
+```
+
+```bash
+npm run demo:devices
+```
+
+The second command starts a relay, a throwaway node, an AI app, a simulated ring and a simulated maker cloud on this computer, and runs through pairing, sharing, forgetting and removal. It does not touch your real node or the network.
