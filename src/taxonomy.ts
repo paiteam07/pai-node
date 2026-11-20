@@ -98,6 +98,16 @@ export function filtersOverlap(a: string, b: string): boolean {
   return isAtOrBelow(fa.path, fb.path) || isAtOrBelow(fb.path, fa.path);
 }
 
+/** Whether every category `inner` matches is also matched by `outer`. */
+export function filterCovers(outer: string, inner: string): boolean {
+  const fo = parseFilter(outer);
+  const fi = parseFilter(inner);
+  if (fi.kind === 'all') return fo.kind === 'all';
+  if (fo.kind === 'all') return !isRestrictedCategory(fi.path);
+  if (fo.kind === 'prefix') return isAtOrBelow(fi.path, fo.path);
+  return fi.kind === 'exact' && fi.path === fo.path;
+}
+
 /** The lowest sensitivity floor a filter can cover; used to report auto_accept per grant. */
 export function filterFloor(filter: string): Sensitivity {
   const f = parseFilter(filter);

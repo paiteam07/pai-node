@@ -105,10 +105,24 @@ export interface Grant {
   created_at: string;
 }
 
+/** What the node keeps about a paired device or maker cloud (spec 6.1, 7.4). */
+export interface DeviceInfo {
+  category: 'ai_glasses' | 'ai_earbuds' | 'ai_wearable' | 'ai_desk_device' | 'smart_home' | 'car' | 'phone' | 'computer' | 'other';
+  maker: string;
+  model: string;
+  /** The device's Ed25519 signing key and X25519 encryption key, base64url. */
+  sign_pk: string;
+  enc_pk: string;
+  /** The device's own inbox on the relay. */
+  inbox: string;
+}
+
 export interface Principal {
   id: string;
-  kind: 'agent';
+  kind: 'agent' | 'device' | 'cloud';
   name: string;
+  /** Present exactly when kind is device or cloud. */
+  device?: DeviceInfo;
   created_at: string;
   /** "Always ask": every proposal from this source waits for the owner (spec 9.5). */
   always_ask: boolean;
@@ -146,8 +160,12 @@ export interface AuditEntry {
   detail?: Record<string, unknown>;
 }
 
-/** The agent view of a memory (spec 3.7): no source id, status, version, supersedes, derived_from or created_at. */
-export function agentView(m: Memory): AgentView {
+/**
+ * The agent view of a memory (spec 3.7): no source id, status, version, supersedes, derived_from or created_at.
+ * `sourceName` replaces the stored name for a device or maker cloud, whose name in this view is its
+ * generic category and never a model or brand (spec 3.2).
+ */
+export function agentView(m: Memory, sourceName: string = m.source.name): AgentView {
   return {
     id: m.id,
     category: m.category,
@@ -158,7 +176,7 @@ export function agentView(m: Memory): AgentView {
     ...(m.valid_until !== undefined && { valid_until: m.valid_until }),
     ...(m.confidence !== undefined && { confidence: m.confidence }),
     observed_at: m.observed_at,
-    source: { kind: m.source.kind, name: m.source.name },
+    source: { kind: m.source.kind, name: sourceName },
     sensitivity: m.sensitivity,
     confirmed: m.confirmed,
     updated_at: m.updated_at,

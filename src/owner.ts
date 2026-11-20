@@ -7,6 +7,7 @@ import { b64u, blake2b, constantTimeEqual, fromB64u, passphraseKey, PWHASH_MEMLI
 import { backupKeyOf, deriveIdentity, formatRecoveryKey, type Identity, type IdentitySecrets, parseRecoveryKey, publicIdentity } from './identity.ts';
 import { ToolError } from './errors.ts';
 import { AGENT_ID_RE, MEMORY_ID_RE, newId } from './ids.ts';
+import { DEVICE_ID_RE } from './wire/types.ts';
 import {
   type Action, type AuditEntry, type ForgetRequest, type Grant, isExpired, type Memory, type MemoryRecord, type Principal,
   slotName, timestamp, type Tombstone,
@@ -114,13 +115,26 @@ export class Owner {
   }
 
   private requireAgent(id: string): Principal {
-    const p = AGENT_ID_RE.test(id) ? this.store.getPrincipal(id) : this.store.listPrincipals().find((x) => x.name === id);
-    if (!p) throw new OwnerError(`No agent "${id}".`);
+    const p = AGENT_ID_RE.test(id) ? this.store.getPrincipal(id) : this.store.listPrincipals().find((x) => x.kind === 'agent' && x.name === id);
+    if (!p || p.kind !== 'agent') throw new OwnerError(`No agent "${id}".`);
+    return p;
+  }
+
+  /** An agent by id or name, or a paired device or maker cloud by id. Grants can belong to either. */
+  private requirePrincipal(id: string): Principal {
+    if (!DEVICE_ID_RE.test(id)) return this.requireAgent(id);
+    const p = this.store.getPrincipal(id);
+    if (!p) throw new OwnerError(`No device "${id}".`);
     return p;
   }
 
   listAgents(): Principal[] {
-    return this.store.listPrincipals();
+    return this.store.listPrincipals().filter((p) => p.kind === 'agent');
+  }
+
+  /** Paired devices and maker clouds (spec 6.1). */
+  listDevices(): Principal[] {
+    return this.store.listPrincipals().filter((p) => p.kind !== 'agent');
   }
 
   getAgent(idOrName: string): Principal {
@@ -187,7 +201,7 @@ export class Owner {
 
   // ---- grants (spec 6.2) ----------------------------------------------------
 
-  private checkGrantInput(input: GrantInput): Required<GrantInput> {
+  checkGrantInput(input: GrantInput): Required<GrantInput> {
     const g: Required<GrantInput> = {
       category: input.category,
       actions: [...new Set(input.actions)],
@@ -210,7 +224,7 @@ export class Owner {
     return g;
   }
 
-  private writeGrant(principal: string, g: Required<GrantInput>): Grant {
+  writeGrant(principal: string, g: Required<GrantInput>): Grant {
     const grant: Grant = { id: newId('grt', this.node.now()), principal, ...g, created_at: this.nowIso() };
     const problem = validateWith('grant.schema.json', grant);
     if (problem) throw new OwnerError(`The grant does not match the grant schema: ${problem}`);
@@ -219,14 +233,14 @@ export class Owner {
   }
 
   addGrant(idOrName: string, input: GrantInput): Grant {
-    const p = this.requireAgent(idOrName);
+    const p = this.requirePrincipal(idOrName);
     const grant = this.writeGrant(p.id, this.checkGrantInput(input));
     this.node.audit(OWNER, 'owner.grant.add', [], 'ok', { principal: p.id, grant: grant.id });
     return grant;
   }
 
   listGrants(idOrName?: string): Grant[] {
-    return this.store.listGrants(idOrName ? this.requireAgent(idOrName).id : undefined);
+    return this.store.listGrants(idOrName ? this.requirePrincipal(idOrName).id : undefined);
   }
 
   /** Revokes a grant. It takes effect on the principal's next request (spec 6.5). */

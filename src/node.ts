@@ -13,6 +13,7 @@ import {
 import { NOTICE, taxonomyFile, TOOL_NAMES, type ToolDefinition, toolDefinitions, type ToolName } from './protocol.ts';
 import { MAX_VALUE_DEPTH, type RiskReason, riskReasons, valueDepth } from './risk.ts';
 import type { Store } from './store.ts';
+import { genericName } from './wire/types.ts';
 import {
   categoryFloor, coreCategories, filterFloor, filterMatches, isRestrictedCategory, isValidCategory, KEY_RE, maxSensitivity, rank,
   type Sensitivity, topSegment,
@@ -138,6 +139,14 @@ export interface ForgetResult {
 const HAN = /\p{Script=Han}/u;
 const CONTROL = /\p{Cc}/u;
 const QUARANTINE: ProposeReason[] = ['payment', 'instruction_like', 'prompt_injection', 'secret'];
+
+/** Whether every string in a JSON value, member names included, is well-formed Unicode. */
+function wellFormed(value: unknown): boolean {
+  if (typeof value === 'string') return (value as unknown as { isWellFormed(): boolean }).isWellFormed();
+  if (Array.isArray(value)) return value.every(wellFormed);
+  if (value !== null && typeof value === 'object') return Object.entries(value).every(([k, v]) => wellFormed(k) && wellFormed(v));
+  return true;
+}
 
 function codePoints(s: string): number {
   let n = 0;
@@ -323,7 +332,7 @@ export class PaiNode {
           if (typeof args.replaces === 'string') ids.push(args.replaces);
           const r = resume
             ? this.resumePropose(access, resume.state, resume.answer)
-            : this.submit(args as ProposalInput, { source: { kind: 'agent', id: principal!.id, name: principal!.name }, trust: { kind: 'grant', access } });
+            : this.submit(args as ProposalInput, { source: { kind: principal!.kind, id: principal!.id, name: principal!.name }, trust: { kind: 'grant', access } });
           ids.unshift(r.id);
           outcome = `${r.status}:${r.reasons.join(',')}`;
           if (!resume && r.status === 'pending' && mayAsk) {
@@ -419,9 +428,11 @@ export class PaiNode {
   }
 
   private forgetQuestion(m: Memory): string {
+    // The source is named as agents see it: a device by its generic category (spec 5.2.5).
+    const source = this.view(m).source.name;
     return isChinese(m.lang, m.content)
-      ? `忘记这条来自“${m.source.name}”的记忆？“${m.content}”`
-      : `Forget this memory from ${m.source.name}? "${m.content}"`;
+      ? `忘记这条来自“${source}”的记忆？“${m.content}”`
+      : `Forget this memory from ${source}? "${m.content}"`;
   }
 
   /** The normal result for a proposal that is waiting in the queue. */
@@ -512,8 +523,8 @@ export class PaiNode {
       // A cancelled question is over; its request state cannot be used for a later yes.
       if (request.question !== state.question) return waiting;
       if (answer?.action === 'accept' && answer.confirm === true) {
-        this.forgetRecord(rec, access.principal!.id, 'owner_confirmed', false);
-        return { id: m.id, status: 'forgotten', reasons: ['owner_confirmed'], message: zh ? '已在所有设备上忘记。' : 'Forgotten on every device.', devices_notified: 0 } as ForgetResult;
+        const gone = this.forgetRecord(rec, access.principal!.id, 'owner_confirmed', false);
+        return { id: m.id, status: 'forgotten', reasons: ['owner_confirmed'], message: zh ? '已在所有设备上忘记。' : 'Forgotten on every device.', devices_notified: this.store.devicesHolding(gone) } as ForgetResult;
       }
       if (answer?.action === 'decline' || answer?.action === 'accept') {
         this.store.deleteForgetRequest(request.id);
@@ -537,6 +548,17 @@ export class PaiNode {
   }
 
   // ---- reads -----------------------------------------------------------------
+
+  /**
+   * The agent view of a memory. A device or maker cloud is named by its generic
+   * category, never by model or brand (spec 3.2); if it is no longer paired, by
+   * the most general name.
+   */
+  view(m: Memory): AgentView {
+    if (m.source.kind !== 'device' && m.source.kind !== 'cloud') return agentView(m);
+    const device = this.store.getPrincipal(m.source.id)?.device;
+    return agentView(m, genericName(m.source.kind, device?.category ?? 'other'));
+  }
 
   /** Accepted, unexpired memories this caller may read through its read grants (spec 5.2.3). */
   private readable(access: Access): Memory[] {
@@ -582,7 +604,7 @@ export class PaiNode {
         header = '';
       }
     }
-    return { notice: NOTICE, summary, items: picked.map(agentView), more: pool.length > picked.length };
+    return { notice: NOTICE, summary, items: picked.map((m) => this.view(m)), more: pool.length > picked.length };
   }
 
   search(access: Access, args: { query: string; categories?: string[]; limit?: number; since?: string }): { notice: string; items: { score: number; memory: AgentView }[]; more: boolean } {
@@ -608,7 +630,7 @@ export class PaiNode {
       .map((m) => ({ score: scoreMemory(args.query, queryTokens, m), m }))
       .filter((h) => h.score > 0)
       .sort((a, b) => b.score - a.score || Date.parse(b.m.updated_at) - Date.parse(a.m.updated_at) || (a.m.id < b.m.id ? -1 : 1));
-    return { notice: NOTICE, items: hits.slice(0, limit).map((h) => ({ score: h.score, memory: agentView(h.m) })), more: hits.length > limit };
+    return { notice: NOTICE, items: hits.slice(0, limit).map((h) => ({ score: h.score, memory: this.view(h.m) })), more: hits.length > limit };
   }
 
   get(access: Access, args: { id?: string; slot?: string }): { notice: string; memory: AgentView } | { notice: string; proposal: { id: string; status: 'pending' | 'quarantined'; reasons: ProposeReason[] } } {
@@ -617,7 +639,7 @@ export class PaiNode {
     const m = rec.memory;
     if (m.status === 'accepted') {
       if (isExpired(m, this.now()) || !access.mayRead(m)) throw ToolError.notFound();
-      return { notice: NOTICE, memory: agentView(m) };
+      return { notice: NOTICE, memory: this.view(m) };
     }
     if ((m.status === 'pending' || m.status === 'quarantined') && args.id !== undefined && access.isOwnWrite(m) && access.mayPropose(m.category)) {
       return { notice: NOTICE, proposal: { id: m.id, status: m.status, reasons: rec.internal.reasons ?? [] } };
@@ -680,12 +702,15 @@ export class PaiNode {
     if (input.key !== undefined && !KEY_RE.test(input.key)) throw ToolError.invalid('key', 'Argument "key" has the wrong format.');
     const raw = input.content.normalize('NFC');
     if (CONTROL.test(raw)) throw ToolError.invalid('content', 'Argument "content" must not contain control characters.');
+    // A lone surrogate has no UTF-8 form and no canonical JSON form, so such text could never be signed for a device.
+    if (!wellFormed(raw)) throw ToolError.invalid('content', 'Argument "content" contains text that is not valid Unicode.');
     const content = raw.trim();
     const length = codePoints(content);
     if (length < 1 || length > LIMITS.contentChars) throw ToolError.invalid('content', `Argument "content" must be 1 to ${LIMITS.contentChars} characters.`);
     if (input.value !== undefined && valueDepth(input.value) > MAX_VALUE_DEPTH) {
       throw ToolError.invalid('value', `Argument "value" is nested too deeply (at most ${MAX_VALUE_DEPTH} levels).`);
     }
+    if (input.value !== undefined && !wellFormed(input.value)) throw ToolError.invalid('value', 'Argument "value" contains text that is not valid Unicode.');
     if (input.value !== undefined && utf8.encode(JSON.stringify(input.value)).length > LIMITS.valueBytes) {
       throw ToolError.invalid('value', `Argument "value" is too large (at most ${LIMITS.valueBytes} bytes of JSON).`);
     }
@@ -943,16 +968,16 @@ export class PaiNode {
 
     const direct = access.mayForgetDirectly(m);
     if (direct === 'own_memory') {
-      this.forgetRecord(rec, principal.id, 'own_memory', false);
-      return { id: m.id, status: 'forgotten', reasons: ['own_memory'], message: zh ? '已在所有设备上忘记。' : 'Forgotten on every device.', devices_notified: 0 };
+      const gone = this.forgetRecord(rec, principal.id, 'own_memory', false);
+      return { id: m.id, status: 'forgotten', reasons: ['own_memory'], message: zh ? '已在所有设备上忘记。' : 'Forgotten on every device.', devices_notified: this.store.devicesHolding(gone) };
     }
     let reasons: ForgetReason[] = ['needs_owner'];
     if (direct === 'forget_grant') {
       const recent = this.store.countForgetEvents(principal.id, this.now() - LIMITS.bulkForgetWindowMs);
       if (recent < LIMITS.bulkForgetCount) {
         this.store.recordForgetEvent(principal.id, this.now());
-        this.forgetRecord(rec, principal.id, 'forget_grant', false);
-        return { id: m.id, status: 'forgotten', reasons: ['forget_grant'], message: zh ? '已在所有设备上忘记。' : 'Forgotten on every device.', devices_notified: 0 };
+        const gone = this.forgetRecord(rec, principal.id, 'forget_grant', false);
+        return { id: m.id, status: 'forgotten', reasons: ['forget_grant'], message: zh ? '已在所有设备上忘记。' : 'Forgotten on every device.', devices_notified: this.store.devicesHolding(gone) };
       }
       reasons = ['bulk_limit'];
     }

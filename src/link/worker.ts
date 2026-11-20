@@ -1,0 +1,284 @@
+// The link worker: the one part of the node that talks to the relay.
+//
+// It runs inside the long-lived owner processes (the desktop app, `pai-node
+// ui`, `pai-node run`). The servers that AI clients start never run it. All it
+// does is move envelopes: what link.ts left in the outbox goes to the relay,
+// and what the relay holds for the node goes to link.ts. Every decision is
+// made there, in one transaction on the shared store, so a second worker that
+// starts by mistake repeats network requests but cannot corrupt a stream. The
+// lease keeps that from happening in the first place.
+import { b64u, randomBytes } from '../crypto.ts';
+import type { PaiNode } from '../node.ts';
+import { parseDevMap, RelayClient, RelayError } from '../wire/relay-client.ts';
+import { type Link, LinkError } from './link.ts';
+
+export interface WorkerOptions {
+  /** PAI_RELAY_DEV_MAP-style mapping for a relay under test. */
+  devMap?: Map<string, string>;
+  fetch?: typeof fetch;
+  /** Wall clock for the lease and relay request signatures. Defaults to the node's clock. */
+  now?: () => number;
+  log?: (line: string) => void;
+  /** How often the node inbox is fetched when no "new" event asked for it. Tests pass 0 to fetch on every pass. */
+  pollEveryMs?: number;
+}
+
+export interface TickReport {
+  /** False when the link is off or another process holds the lease. */
+  active: boolean;
+  received: number;
+  queued: number;
+  delivered: number;
+  pairingRequests: number;
+  /** Set when the relay could not be reached or refused; the next tick tries again. */
+  problem?: string;
+}
+
+const UPLINK_PAGES_PER_TICK = 10;
+const POISON_ATTEMPTS = 3;
+
+export class LinkWorker {
+  private readonly link: Link;
+  private readonly node: PaiNode;
+  private readonly opts: WorkerOptions;
+  private readonly holder = `worker_${b64u(randomBytes(9))}`;
+  private client: RelayClient | undefined;
+  private inboxReady = false;
+  private readonly failures = new Map<string, number>();
+  private running: Promise<TickReport> | undefined;
+  private timer: NodeJS.Timeout | undefined;
+  private listenAbort: AbortController | undefined;
+  private wantFetch = true;
+  private wantSync = true;
+  private lastFetchMs = 0;
+  private lastSyncMs = 0;
+  private lastPruneMs = 0;
+  private lastDataVersion = -1;
+  private lastGeneration = -1;
+  private status: TickReport = { active: false, received: 0, queued: 0, delivered: 0, pairingRequests: 0 };
+
+  constructor(link: Link, node: PaiNode, opts: WorkerOptions = {}) {
+    this.link = link;
+    this.node = node;
+    this.opts = opts;
+  }
+
+  private now(): number {
+    return (this.opts.now ?? (() => this.node.now()))();
+  }
+
+  private relay(): RelayClient {
+    const config = this.link.config()!;
+    if (!this.client || this.client.url !== config.relay) {
+      this.client = new RelayClient(config.relay, { fetch: this.opts.fetch, now: () => this.now(), devMap: this.opts.devMap ?? parseDevMap(process.env.PAI_RELAY_DEV_MAP) });
+      this.inboxReady = false;
+    }
+    return this.client;
+  }
+
+  /** Something changed that devices may need to hear about. The next tick syncs. */
+  nudge(): void {
+    this.wantSync = true;
+  }
+
+  lastReport(): TickReport {
+    return this.status;
+  }
+
+  /** Runs one pass. Calls never overlap: a call made while a pass is running waits for that pass. */
+  tick(): Promise<TickReport> {
+    if (this.running) return this.running;
+    this.running = this.pass().finally(() => { this.running = undefined; });
+    return this.running;
+  }
+
+  private async pass(): Promise<TickReport> {
+    const report: TickReport = { active: false, received: 0, queued: 0, delivered: 0, pairingRequests: 0 };
+    try {
+      if (!this.link.config() || !this.link.acquireLease(this.holder, this.now())) return (this.status = report);
+      report.active = true;
+      const relay = this.relay();
+      const config = this.link.config()!;
+      const key = this.link.signingKey();
+      if (!this.inboxReady) {
+        await relay.createInbox(config.inbox, key);
+        this.inboxReady = true;
+      }
+      report.pairingRequests = await this.invitations(relay);
+      report.received = await this.uplink(relay);
+      this.link.acquireLease(this.holder, this.now());
+
+      const now = this.now();
+      const version = (this.node.store.db.prepare('PRAGMA data_version').get() as { data_version: number }).data_version;
+      // Sync when something may have changed: here (the store counts its own writes), in another
+      // process (SQLite's data_version), through an uplink message, or simply with time (expiry).
+      const generation = this.node.store.generation;
+      if (this.wantSync || report.received > 0 || version !== this.lastDataVersion || generation !== this.lastGeneration || now - this.lastSyncMs >= 30_000) {
+        this.lastDataVersion = version;
+        this.lastGeneration = generation;
+        this.wantSync = false;
+        this.lastSyncMs = now;
+        this.link.skipStaleGaps();
+        report.queued = this.link.sync();
+      }
+      if (now - this.lastPruneMs >= 3_600_000) {
+        this.lastPruneMs = now;
+        this.link.prune();
+      }
+      report.delivered = await this.flush(relay);
+    } catch (err) {
+      // A relay that is down or slow is normal. Everything is still in the store and the next pass tries again.
+      report.problem = err instanceof RelayError ? (err.status === 0 ? 'unreachable' : `relay_${err.status}`) : err instanceof LinkError ? err.message : 'internal';
+      if (err instanceof RelayError && err.status === 404) this.inboxReady = false;
+      if (!(err instanceof RelayError)) this.opts.log?.(`link: ${err instanceof Error ? err.message : 'error'}`);
+    }
+    return (this.status = report);
+  }
+
+  /** Publishes new invitations, collects pairing requests for open ones, and clears expired ones. */
+  private async invitations(relay: RelayClient): Promise<number> {
+    const key = this.link.signingKey();
+    let requests = 0;
+    for (const invite of this.link.listInvites()) {
+      if (invite.state === 'new') {
+        await relay.createInbox(invite.inbox, key);
+        if (invite.mode === 'code') {
+          const drop = this.link.drop(invite);
+          await relay.putDrop(drop.lookup_id, drop.body);
+        }
+        this.link.markPublished(invite.id);
+      } else if (invite.state === 'open') {
+        const { messages } = await relay.fetchMessages(invite.inbox, key.privateKey, { limit: 20 });
+        let accepted = false;
+        for (const m of messages) accepted = this.link.receivePairRequest(invite.id, m.envelope) || accepted;
+        if (accepted) {
+          // The invitation is used up: its inbox goes, so nothing more can be sent to it.
+          requests++;
+          await relay.deleteInbox(invite.inbox, key.privateKey);
+        } else if (messages.length > 0) {
+          await relay.ack(invite.inbox, key.privateKey, messages.map((m) => m.msg_id));
+        }
+      }
+    }
+    for (const inbox of this.link.expireInvites()) await relay.deleteInbox(inbox, key.privateKey).catch(() => undefined);
+    return requests;
+  }
+
+  /**
+   * Publishes one invitation right away and reports a failure to the caller,
+   * so the owner is not shown a code that no device can use.
+   */
+  async publish(inviteId: string): Promise<void> {
+    await this.tick();
+    const invite = this.link.getInvite(inviteId);
+    if (invite?.state === 'new') {
+      this.link.cancelInvite(inviteId);
+      throw new LinkError(this.status.active ? 'The relay could not be reached. Check the connection and try again.' : 'Another PAI window on this computer is handling devices. Use that one, or close it.');
+    }
+  }
+
+  private async uplink(relay: RelayClient): Promise<number> {
+    const now = this.now();
+    if (!this.wantFetch && now - this.lastFetchMs < (this.opts.pollEveryMs ?? 15_000)) return 0;
+    this.wantFetch = false;
+    this.lastFetchMs = now;
+    const config = this.link.config()!;
+    const key = this.link.signingKey();
+    const dropped: Record<string, number> = {};
+    let handled = 0;
+    for (let page = 0; page < UPLINK_PAGES_PER_TICK; page++) {
+      const { messages } = await relay.fetchMessages(config.inbox, key.privateKey, { limit: 20 });
+      if (messages.length === 0) break;
+      const done: string[] = [];
+      for (const m of messages) {
+        let outcome: string;
+        try {
+          outcome = this.link.receive(m.envelope);
+          this.failures.delete(m.msg_id);
+        } catch {
+          // The store refused (for example it was busy). Leave the message on the relay and try again,
+          // but not forever: a message that keeps failing is dropped so it cannot block the ones behind it.
+          const attempts = (this.failures.get(m.msg_id) ?? 0) + 1;
+          this.failures.set(m.msg_id, attempts);
+          if (attempts < POISON_ATTEMPTS) continue;
+          this.failures.delete(m.msg_id);
+          outcome = 'failed';
+        }
+        done.push(m.msg_id);
+        if (outcome === 'processed' || outcome === 'duplicate' || outcome === 'buffered') handled++;
+        else dropped[outcome] = (dropped[outcome] ?? 0) + 1;
+      }
+      if (done.length > 0) await relay.ack(config.inbox, key.privateKey, done);
+      if (done.length < messages.length) break;
+      // More may be waiting: fetch again on the next pass even without a "new" event.
+      this.wantFetch = messages.length === 20;
+    }
+    // One line for everything that was dropped, so junk sent to the inbox cannot flood the log (spec 8.4: "dropped and logged").
+    if (Object.keys(dropped).length > 0) this.node.audit('anonymous', 'inbox.dropped', [], 'dropped', dropped);
+    return handled;
+  }
+
+  /** Hands queued envelopes to the relay, keeping the order within each inbox. */
+  private async flush(relay: RelayClient): Promise<number> {
+    let delivered = 0;
+    const blocked = new Set<string>();
+    for (const row of this.link.outbox()) {
+      if (blocked.has(row.inbox)) continue;
+      try {
+        await relay.deliver(row.inbox, row.envelope);
+      } catch (err) {
+        // A missing or full inbox holds back only that device. Anything else is trouble with the relay itself.
+        if (err instanceof RelayError && (err.status === 404 || err.status === 507)) {
+          blocked.add(row.inbox);
+          continue;
+        }
+        throw err;
+      }
+      this.link.delivered(row.id);
+      delivered++;
+    }
+    return delivered;
+  }
+
+  // ---- running continuously ---------------------------------------------------------
+
+  /** Starts ticking, and keeps a `listen` stream open so uplink messages are fetched as they arrive (spec 8.5). */
+  start(intervalMs = 2000): void {
+    if (this.timer) return;
+    this.timer = setInterval(() => void this.tick(), intervalMs);
+    this.timer.unref();
+    this.listenAbort = new AbortController();
+    void this.listenLoop(this.listenAbort.signal);
+    void this.tick();
+  }
+
+  private async listenLoop(signal: AbortSignal): Promise<void> {
+    let wait = 2000;
+    while (!signal.aborted) {
+      try {
+        if (this.link.config() && this.status.active && this.inboxReady) {
+          const config = this.link.config()!;
+          await this.relay().listen(config.inbox, this.link.signingKey().privateKey, () => { this.wantFetch = true; wait = 2000; }, signal);
+        }
+      } catch { /* reconnect below */ }
+      if (signal.aborted) return;
+      await new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, wait);
+        t.unref();
+        signal.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+      });
+      wait = Math.min(wait * 2, 60_000);
+    }
+  }
+
+  async stop(): Promise<void> {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = undefined;
+    this.listenAbort?.abort();
+    this.listenAbort = undefined;
+    await this.running?.catch(() => undefined);
+    try {
+      this.link.releaseLease(this.holder);
+    } catch { /* the store may already be closed */ }
+  }
+}

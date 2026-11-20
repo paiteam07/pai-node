@@ -57,6 +57,16 @@ CREATE TABLE IF NOT EXISTS audit (
   sealed BLOB NOT NULL
 );
 CREATE INDEX IF NOT EXISTS audit_at ON audit (at_ms);
+-- The link to devices (spec 7.4, 8). Envelopes in the outbox are already sealed to their recipient.
+CREATE TABLE IF NOT EXISTS link_invites (id TEXT PRIMARY KEY, exp_ms INTEGER NOT NULL, sealed BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS link_streams (device TEXT PRIMARY KEY, sealed BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS link_sent (device TEXT NOT NULL, memory_id TEXT NOT NULL, stamp TEXT NOT NULL, PRIMARY KEY (device, memory_id));
+CREATE INDEX IF NOT EXISTS link_sent_memory ON link_sent (memory_id);
+CREATE TABLE IF NOT EXISTS link_tombstones (device TEXT NOT NULL, memory_id TEXT NOT NULL, seq INTEGER NOT NULL, acked INTEGER NOT NULL DEFAULT 0, at_ms INTEGER NOT NULL, PRIMARY KEY (device, memory_id));
+CREATE INDEX IF NOT EXISTS link_tombstones_memory ON link_tombstones (memory_id);
+CREATE TABLE IF NOT EXISTS link_outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, inbox TEXT NOT NULL, device TEXT, created_ms INTEGER NOT NULL, envelope BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS link_results (device TEXT NOT NULL, ref TEXT NOT NULL, at_ms INTEGER NOT NULL, sealed BLOB NOT NULL, PRIMARY KEY (device, ref));
+CREATE TABLE IF NOT EXISTS link_buffer (device TEXT NOT NULL, seq INTEGER NOT NULL, received_ms INTEGER NOT NULL, sealed BLOB NOT NULL, PRIMARY KEY (device, seq));
 `;
 
 interface MemoryRow {
@@ -152,6 +162,14 @@ export class Store {
     this.db.close();
   }
 
+  /**
+   * Counts the writes made through this object that can change what a paired
+   * device should hold: principals, grants and memories. The link worker
+   * compares it to know when to bring devices up to date. Writes by other
+   * processes show up in SQLite's own data_version instead.
+   */
+  generation = 0;
+
   private txDepth = 0;
 
   /**
@@ -173,6 +191,22 @@ export class Store {
     } finally {
       this.txDepth = 0;
     }
+  }
+
+  /** Seals a value under the store key, bound to `aad`. For records kept in tables this class does not model itself. */
+  sealValue(aad: string, value: unknown): Uint8Array {
+    return seal(this.keys.record, aad, value);
+  }
+
+  openValue<T>(aad: string, blob: Uint8Array): T {
+    return open<T>(this.keys.record, aad, blob);
+  }
+
+  /** How many paired devices were sent any of these memories and have not yet been told to delete them. */
+  devicesHolding(memoryIds: string[]): number {
+    if (memoryIds.length === 0) return 0;
+    const marks = memoryIds.map(() => '?').join(',');
+    return (this.db.prepare(`SELECT COUNT(DISTINCT device) AS n FROM link_sent WHERE memory_id IN (${marks})`).get(...memoryIds) as { n: number }).n;
   }
 
   /** A MAC under a node key (keyed BLAKE2b-256). The key never leaves the store. */
@@ -223,6 +257,7 @@ export class Store {
 
   /** Writes a principal. `keyHash` sets or (with null) removes the client key hash; leave it out to keep the current one. */
   putPrincipal(p: Principal, keyHash?: Uint8Array | null): void {
+    this.generation++;
     const { id, has_key: _hasKey, ...rest } = p;
     const hash = keyHash !== undefined ? keyHash : ((this.db.prepare('SELECT key_hash FROM principals WHERE id = ?').get(id) as { key_hash: Uint8Array | null } | undefined)?.key_hash ?? null);
     const sealed = seal(this.keys.record, `principals:${id}`, { ...rest, key_hash: hash === null ? null : b64u(hash) });
@@ -250,13 +285,19 @@ export class Store {
   }
 
   deletePrincipal(id: string): void {
+    this.generation++;
     this.db.prepare('DELETE FROM grants WHERE principal = ?').run(id);
     this.db.prepare('DELETE FROM principals WHERE id = ?').run(id);
+    // Everything the link kept for a device goes with it. Envelopes already in the outbox stay: they are how it is told.
+    for (const table of ['link_streams', 'link_sent', 'link_tombstones', 'link_results', 'link_buffer']) {
+      this.db.prepare(`DELETE FROM ${table} WHERE device = ?`).run(id);
+    }
   }
 
   // ---- grants -------------------------------------------------------------
 
   putGrant(g: Grant): void {
+    this.generation++;
     this.db.prepare('INSERT INTO grants (id, principal, sealed) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET sealed = excluded.sealed')
       .run(g.id, g.principal, seal(this.keys.record, `grants:${g.id}`, g));
   }
@@ -281,6 +322,7 @@ export class Store {
   }
 
   deleteGrant(id: string): boolean {
+    this.generation++;
     return this.db.prepare('DELETE FROM grants WHERE id = ?').run(id).changes > 0;
   }
 
@@ -302,6 +344,7 @@ export class Store {
   }
 
   putMemory(rec: MemoryRecord): void {
+    this.generation++;
     const m = rec.memory;
     // Only the slot's current accepted memory carries the slot index.
     const slotIdx = m.status === 'accepted' && m.key !== undefined ? this.slotIndex(m.category, m.key) : null;
@@ -314,12 +357,14 @@ export class Store {
 
   /** Replaces a memory with its tombstone: every caller-supplied field is erased (spec 3.5). */
   putTombstone(t: Tombstone, lineage: string): void {
+    this.generation++;
     this.db.prepare('UPDATE memories SET status = ?, source_id = NULL, slot_idx = NULL, updated_at_ms = ?, sealed = ?, lineage = ? WHERE id = ?')
       .run('forgotten', Date.parse(t.updated_at), seal(this.keys.record, `memories:${t.id}`, { tombstone: t, lineage }), lineage, t.id);
   }
 
   /** Inserts a tombstone that has no live row here yet. Used when restoring a backup. */
   insertTombstone(t: Tombstone, lineage: string): void {
+    this.generation++;
     this.db.prepare('INSERT INTO memories (id, status, lineage, source_id, slot_idx, updated_at_ms, sealed) VALUES (?, ?, ?, NULL, NULL, ?, ?)')
       .run(t.id, 'forgotten', lineage, Date.parse(t.updated_at), seal(this.keys.record, `memories:${t.id}`, { tombstone: t, lineage }));
   }
@@ -366,6 +411,7 @@ export class Store {
 
   /** Deletes a row outright. Only for proposals that never reached anyone (spec 3.3). */
   deleteMemory(id: string): void {
+    this.generation++;
     this.db.prepare('DELETE FROM memories WHERE id = ?').run(id);
   }
 

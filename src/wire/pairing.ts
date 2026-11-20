@@ -5,7 +5,8 @@ import { fingerprintOf } from '../identity.ts';
 import { base32Encode, normalizeTyped, randomBase32 } from './base32.ts';
 import { matches, parseAs, WireFormatError } from './schema.ts';
 import { coveredBytes, publicKeyFrom, signBytes, signObject, verifyBytes, verifyObject } from './signed.ts';
-import { type GrantedAccess, type NodeCert, type PairConfirm, type PairDecline, type PairInvite, type PairRequest, WIRE_VERSION } from './types.ts';
+import { filterCovers } from '../taxonomy.ts';
+import { type GrantedAccess, type NodeCert, type PairConfirm, type PairDecline, type PairInvite, type PairRequest, type RequestedAccess, WIRE_VERSION } from './types.ts';
 
 export const INVITE_LIFETIME_MS = 10 * 60 * 1000;
 export const INVITE_PREFIX = 'pai-pair:';
@@ -141,6 +142,15 @@ export function openDrop(body: Uint8Array, derived: CodeDerived, nowMs: number):
   const invite = checkInvitation(json, nowMs);
   if (invite.secret !== b64u(derived.secret)) throw new PairingError('The invitation does not belong to this code.');
   return invite;
+}
+
+/**
+ * Whether everything in `granted` was asked for in `requested`: the owner
+ * approves all, some or none of a request (spec 6.4), never more. A device
+ * refuses a confirmation that goes beyond what it asked for (SPEC-QUESTIONS H7).
+ */
+export function accessWithin(granted: { category: string; actions: string[] }[], requested: RequestedAccess[]): boolean {
+  return granted.every((g) => g.actions.every((action) => requested.some((r) => (r.actions as string[]).includes(action) && filterCovers(r.category, g.category))));
 }
 
 // ---- request, confirmation, decline (spec 7.4) -------------------------------------
