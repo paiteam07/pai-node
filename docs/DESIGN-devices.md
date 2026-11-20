@@ -1,6 +1,6 @@
 # Connecting AI to a home node: design for local apps and AI hardware
 
-**Status:** proposal, 2026-11-20. Nothing in this document is built yet.
+**Status:** accepted by the project owner on 2026-11-20. Steps 1 to 5 of §7 are built: the relay, the node side of pairing and the inbox, the device SDK with a simulated device, the Devices page, and the run-through (`npm run demo:devices`). The spec questions of §6 were answered in protocol commit `b60ffbf`, in several places more strictly than proposed here; the code follows the spec, and `SPEC-QUESTIONS.md` section H lists the differences. Not built: the device bridge (§8.1), SDKs for phones and microcontrollers, and a public relay.
 **Written against:** PAI Protocol 0.1, `pai-protocol` commit `3c19fa9`. Section numbers (§) refer to `spec/pai-spec-0.1.md`.
 **Spec questions** raised here are written out in [`SPEC-QUESTIONS.md`](../SPEC-QUESTIONS.md), section H. This document does not change the spec.
 

@@ -2,7 +2,7 @@
 
 A reference **PAI home node**: an MCP server that holds one person's memory on their own machine and lets the AI clients they choose read it and propose to it, under the grants they give.
 
-It implements the local-MCP part of the **Core node** profile of [PAI Protocol 0.1](https://github.com/paiteam07/pai-protocol) (draft, 2026-11-18). It is a first version: see [What is not implemented](#what-is-not-implemented).
+It implements most of the **Core node** profile of [PAI Protocol 0.1](https://github.com/paiteam07/pai-protocol) (draft; this version follows protocol commit `b60ffbf`): local MCP for AI apps on the same computer, and pairing and the encrypted inbox for AI hardware and maker clouds. The repository also holds a reference **relay** and a **device SDK** with a simulated device. It is a first version: see [What is not implemented](#what-is-not-implemented).
 
 - Six standard tools over MCP stdio: `memory_profile`, `memory_search`, `memory_get`, `memory_propose`, `memory_forget`, `memory_categories`.
 - Every write is a proposal. The node checks it and accepts it, holds it for the owner, or quarantines it.
@@ -12,6 +12,7 @@ It implements the local-MCP part of the **Core node** profile of [PAI Protocol 0
 - A recovery key and daily encrypted backups, so the memory survives losing the machine.
 - An interface in the browser, served to this computer only, for the owner's everyday tasks, in English and Chinese.
 - A desktop app that wraps all of it, so the owner installs one thing: the interface in a window, a menu bar item, notifications, and the runtime that assistants start the node with.
+- Devices and maker clouds pair by QR code or by a typed code, and exchange sealed, signed messages with the node through a relay that sees only ciphertext. Forgetting reaches them, and the node shows on how many it is confirmed.
 - An owner command line for everything the protocol gives only to the owner.
 
 **Status:** pre-release, private. License: Apache-2.0.
@@ -154,6 +155,43 @@ npm run package
 
 `npm run package` writes `desktop/build/out/PAI-<platform>-<arch>/` and, on a Mac, a zip next to it. The Mac build is signed ad hoc, which lets it run on the machine that built it; to give it to someone else it must be signed with a Developer ID and notarized, which is not set up. `npm test` in `desktop/` starts the real app with its window hidden; `PAI_DESKTOP_APP=/path/to/binary npm test` runs the same tests against a packaged app. Only macOS on Apple silicon has been built and run.
 
+## Devices, the relay and the device SDK
+
+AI hardware does not connect over the home network. The node and each device have an inbox on a **relay**, and both sides only make outgoing HTTPS requests (spec chapter 8). The design, and where a maker should put the PAI end point (its cloud, its phone app, or the hardware), is in [docs/DESIGN-devices.md](docs/DESIGN-devices.md).
+
+Three parts are in this repository:
+
+| Part | Where | Run it |
+|---|---|---|
+| Node side: node keys and certificate, pairing, streams, the Devices page | `src/link/` | Part of the node. Devices sync while the interface, the desktop app or `pai-node run` is running. |
+| Relay | `src/relay/` | `pai-relay --data relay.db --port 4725`. It speaks plain HTTP; put a TLS terminator in front. |
+| Device SDK and a simulated device | `src/device/` | `pai-device-sim --state ring.json pair --qr "pai-pair:…" --ask "schedule.*:read,propose"` |
+
+**See all of it work on this computer**, with nothing leaving it:
+
+```bash
+npm run build
+npm run demo:devices
+```
+
+That starts a relay on a loopback port, creates a node in a throwaway folder, connects an AI app over stdio, pairs a wearable's phone app by QR code and a maker's cloud by typed code, and then shows a memory travelling between them, a sensitive proposal waiting for the owner, forgetting confirmed on both devices, a revoked grant and an unpairing. It checks what it shows and fails otherwise.
+
+**By hand**, with a relay on this computer:
+
+```bash
+pai-relay --data /tmp/relay.db --port 4725 &
+export PAI_RELAY_DEV_MAP="https://relay.pai.test=http://127.0.0.1:4725"   # test only: see below
+pai-node relay set https://relay.pai.test
+pai-node device invite            # prints the pairing text and waits
+pai-device-sim --state ring.json pair --qr "pai-pair:…" --ask "preference.*:read"
+pai-node device approve <invite-id>
+pai-device-sim --state ring.json wait
+```
+
+A relay address is always `https`. `PAI_RELAY_DEV_MAP` maps such an address to plain HTTP on a loopback address for a relay under test, and to nothing else.
+
+**There is no public relay yet.** The spec puts pairing-code drops on the PAI default relay; until one exists, the drop goes to the node's own relay (or to `PAI_DEFAULT_RELAY`), and a device pairing by code has to be given that address.
+
 ## What the owner can do
 
 Run `node dist/cli.js --help` for the full list. In short:
@@ -200,7 +238,7 @@ Things worth knowing:
 | §3 Memory object | All fields; ids; `observed_at` clamp; `derived_from` inheritance; slots, superseding, conflicts, stale writes; owner and agent views; tombstones; history |
 | §4 Categories and sensitivity | The 12 core categories and `x.<maker>.*`; floors; restricted categories; the 7 registered slots, validated against the protocol's own schemas |
 | §5 MCP interface | The six tools over stdio, with the protocol's tool definitions served as given; per-credential listing; strict arguments; results with `structuredContent` and a text block; the six error codes; limits and rate limiting; in-conversation confirmation through elicitation, with a MAC'd request state bound to the principal and the arguments that expires after 10 minutes; the three `pai://` resources and two prompts |
-| §6 Grants | Agents with client keys; the grant object; access evaluation as a union; expiry; revocation on the next request; presets; the audit log |
+| §6 Grants | Agents with client keys, and devices and maker clouds with signing keys; the grant object; access evaluation as a union; expiry; revocation on the next request; presets; the audit log |
 | §9 Write validation | The four checks; baseline risk rules in English and Chinese; a sensitivity classifier for health, finance and identity; the pending queue and the quarantine with 30-day expiry |
 | §10 Export and import | Plaintext export (JSON plus a Markdown copy); passphrase-sealed export; import of a PAI export, trusted or not; the text export of the manual bridge |
 | §11 Versioning | Announces `{"version": "0.1", "profiles": []}` under the spec's placeholder `_meta` key |
@@ -208,19 +246,28 @@ Things worth knowing:
 | §10.3 Backups | The backup file (header plus secretstream); daily backups to the owner's folder; rotation after 30 days; restore with the recovery key |
 | §6.4, §9.6 The node's own interface | A command line, and an interface in the browser served to the loopback address only |
 | §2.2, §13.3 | Encryption at rest; the key in the platform key store; no content in logs |
+| §7.1, §7.3 Node keys and certificate | Node signing and encryption keys; the certificate signed by the identity key; after a restore, new keys, a new inbox and the next certificate, sent to every device with a snapshot |
+| §7.4 Pairing | Invitations by QR text and by 12-character code (Argon2id drop); a pairing inbox with its own key per invitation; requests checked by MAC and signature and by arrival time; one request per invitation; approval within what was asked; confirmation bound to the request; decline with a MAC; expiry |
+| §8 Inbox, node side | Envelopes in four lengths; signed stream messages; downlink (`snapshot` in parts, `upsert`, `tombstone`, `grant_update` with `purge`, `result`, `unpaired`); uplink (`propose`, `forget`, `ack`, `resync`) with ordering, buffering, the 24-hour gap rule and stored results; acknowledgement tracking |
+| §8.2 Relay profile | The eight requests, signed requests, the four envelope lengths, retention, drops handed out once, rate limits, `listen` as server-sent events |
+| §2.4, §12.1 Device profile | The SDK: pairing by all three paths, streams, starting streams again under a new node key, the cache rules, and what the product must delete from its own copies |
 
 ## What is not implemented
 
 Stated plainly, so nobody assumes otherwise. This node does **not** yet pass Core node conformance, and it announces no conformance profile.
 
-- **Devices: none of it.** No relay, no encrypted inbox, no pairing, no device or maker-cloud principals, no downlink (upserts, tombstone delivery, grant updates), no acknowledgement tracking. `devices_notified` is always 0. (§7.4, §8) The design for this part is in [docs/DESIGN-devices.md](docs/DESIGN-devices.md).
-- **Node certificate and node keys.** The identity key exists but signs nothing yet: there are no node signing or encryption keys, no node certificate, and a restore does not send any device the new certificate and a snapshot. Backups therefore carry `node_cert: null` and no stream state. (§7.1, §7.3 steps 3 to 5)
+- **Not a conformance claim.** The behaviour tests here cover the Access, Forgetting, Inbox, Pairing and Portability areas of §12.2, but the protocol's own suite does not exist yet, so nothing has been checked against a second implementation. The node announces no conformance profile.
+- **Key and relay changes.** A device's `key_update` is not accepted, the node cannot rotate its own keys, and the relay cannot be changed while devices are paired. (§7.6, §8.7)
+- **Device Passport.** The field is carried and ignored: no device is shown as verified. (§7.4)
+- **The device bridge** for AI apps on a second computer. (§5.11)
+- **A public relay.** None is operated yet. See the section on devices for what that means for pairing by code.
+- **SDKs for phones and microcontrollers.** The device SDK is TypeScript only.
 - **Identity key rotation.** A leaked recovery key cannot be replaced; the spec has no way to do it either. (§7.6)
 - **Remote MCP** (the Full profile): no Streamable HTTP, tunnel or OAuth. (§6.8)
 - **Change notifications.** No `notifications/tools/list_changed` and no resource subscriptions. Grant changes still apply on the next request. (§5.2.1, §5.9)
 - **Manual bridge, import side.** Importing another assistant's memory export (splitting text into statements and suggesting categories) is not built. (§10.4)
 - **Near-duplicate detection** across wording or languages. Only exact repeats are recognised. (§3.4)
-- **In the interface:** exports, imports, the bridge text and housekeeping are in the command line only. Outside the desktop app there are no notifications, and the interface is up only while the `pai-node ui` command runs.
+- **In the interface:** exports, imports, the bridge text and housekeeping are in the command line only. On the Devices page, a forgotten memory's "deleted on n of m devices" is shown per device as a count, not per memory. Outside the desktop app there are no notifications, and the interface is up only while the `pai-node ui` command runs.
 - **Desktop app distribution.** No Developer ID signature, notarization, installer or automatic updates; no Windows or Linux build has been made or tried.
 - **Windows** is untested. The keychain key store is macOS only.
 
@@ -267,6 +314,11 @@ The tests need no build: Node runs the TypeScript sources directly.
 | `test/store.test.ts` | Encryption at rest, the key stores, the locked node |
 | `test/backup.test.ts` | The recovery key and its derivations; the backup file and what it holds; damaged files; daily backups and rotation; restore |
 | `test/vectors.test.ts` | The protocol's test vectors: the recovery key derivation, a sealed export, a backup file; the archive against the protocol's schema |
+| `test/wire.test.ts` | Canonical JSON against RFC 8785, base32, envelopes, signatures, relay request signing, relay addresses, the protocol's pairing vectors, pairing objects and what makes each fail |
+| `test/relay.test.ts` | The relay over real HTTP: who may do what, envelope lengths, `listen`, drops, retention, limits |
+| `test/link.test.ts` | Pairing end to end with a node, a relay and SDK devices: both paths, one request per invitation, late requests, approval within what was asked, unanswered requests, one worker at a time |
+| `test/streams.test.ts` | Downlink, superseded versions, restricted categories, generic source names, multi-part snapshots; forgetting with confirmations; uplink ordering, gaps and bad input; lost messages in both directions; grants and unpairing; replayed and forged messages from a relay |
+| `test/restore-link.test.ts` | Restoring on a new machine: devices follow the new certificate without pairing again; certificates for another identity are not taken over |
 | `test/mcp.test.ts` | End to end over stdio with the official MCP client, on 2026-07-28 and through the 2025 handshake, including elicitation on both |
 | `test/cli.test.ts` | The owner command line |
 | `desktop/test/app.test.mjs` (run in `desktop/`) | The desktop app, started for real: the setup screen in a page without Node access, the launch configuration as a working MCP server, the count and the notification when something starts to wait |

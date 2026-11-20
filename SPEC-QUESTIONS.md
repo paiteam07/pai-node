@@ -308,7 +308,23 @@ Already open in OPEN-QUESTIONS ("Content classifier"). Two things the corpus cou
 
 ## H. Devices, pairing and the inbox
 
-Found on 2026-11-20 while designing the device side ([`docs/DESIGN-devices.md`](docs/DESIGN-devices.md)), against commit `3c19fa9`. This node implements none of chapters 7.4 and 8 yet, so "This node" below means the reading the design builds on. None of these blocks a first build.
+Found on 2026-11-20 while designing the device side ([`docs/DESIGN-devices.md`](docs/DESIGN-devices.md)), against commit `3c19fa9`.
+
+**Status.** Protocol commit `b60ffbf` (2026-11-20) answered H1 to H12 and H15 to H17 in the spec, and the node, the relay and the device SDK in this repository now follow that commit. Where the spec went further than the reading below, the code follows the spec:
+
+| Item | What the spec now says, and the code does |
+|---|---|
+| H5 | A request must reach the pairing inbox before `exp`, by the relay's `received_at`. The node also refuses anything it fetches more than a minute after `exp` by its own clock. One request per invitation; the owner has 24 hours. |
+| H6 | `pair_decline` is `{type, v, request, issued_at, mac}`, with a MAC under the invitation secret and no signature. |
+| H7 | `pair_confirm` carries `request`, the hash of the request it answers. The SDK still also refuses grants beyond what it asked for. |
+| H8 | Every pairing inbox has its own owner key. The three pairing-code values come from an Argon2id root. |
+| H9 | Streams belong to the node signing key. Under a new one both start again at 1; the device applies nothing until a snapshot arrives and resends unanswered requests with new seqs. |
+| H10, H11 | `listen` is server-sent events, closed by the relay after 24 hours. A party that does not listen fetches at least every 24 hours. |
+| H16, H17 | The device bridge is spec §5.11. It is not built here yet. |
+
+H13 (saving silently on a device) and H14 (canonical JSON on small devices) are open in the protocol repository. H18 to H23 below are new, found while building.
+
+The items H1 to H17 are kept as they were written, for the record.
 
 ### H1. May a device pass what it reads to its maker's AI service?
 - **Spec:** §2.8 "Memory sent down to a device is encrypted to that device's key, so the maker cloud cannot read it." §13.2 lists the device downlink as something that leaves the node, with no word on what the device may do next.
@@ -411,3 +427,38 @@ Found on 2026-11-20 while designing the device side ([`docs/DESIGN-devices.md`](
 - **Problem:** a bridge has to give `memory_propose` and `memory_forget` an answer even when the node cannot be reached, and the result shapes have no status for "queued, not yet checked". It is also not said whether search over a cache must rank as the node would, or whether the results must tell the agent how fresh the cache is.
 - **This node:** reads come from the cache. A save waits up to 10 seconds for the node's `result`; after that the tool answers `pending` with a reason saying the proposal is queued for the node, and the real outcome reaches the node's review queue or the cache. Nothing is asked inside the conversation.
 - **Suggested fix:** a reason code for "queued for the node", and a field giving the time of the last sync.
+
+### H18. The default relay has no address
+- **Spec:** "Drops always live on the PAI default relay (§2.6), whichever relay the node uses for everything else." §2.6: "PAI operates a default relay."
+- **Problem:** no relay is operated yet and the spec names no address, so neither side knows where a drop goes.
+- **This node:** drops go to the relay named in `PAI_DEFAULT_RELAY`, and without it to the node's own relay. The device SDK takes the drop relay as an option, and a pairing by code has to be given it. The interface shows the relay address next to the code for that reason.
+- **Suggested fix:** name the address in the spec once it exists, and say what a node does when it cannot reach it.
+
+### H19. `unpaired` and the order of the stream
+- **Spec:** §8.5 orders every stream message by `seq`; only a `snapshot` may skip ahead.
+- **Problem:** if an earlier downlink message is lost, an `unpaired` behind it is buffered. The device then asks for a resync, which the node no longer answers, because it has deleted the device. The device keeps its cache.
+- **This node:** queues `unpaired` behind whatever is still waiting, so it normally arrives in order. The SDK acts on a correctly signed `unpaired` wherever it falls in the stream: deleting is always the safe direction.
+- **Suggested fix:** say that `unpaired`, like a snapshot, is processed out of order.
+
+### H20. Removing one memory from a cache when it was not forgotten
+- **Spec:** §8.6 sends `tombstone` when a memory "is forgotten, or expires and is deleted", and `grant_update` with `purge` when a grant narrows.
+- **Problem:** three cases fit neither: a version replaced by a newer one (the agent view has no `supersedes`, so a device cannot tell), a grant whose ceiling was lowered on the same filter, and a memory whose sensitivity was raised above the device's ceiling. `purge` works by category filter and would delete too much or nothing.
+- **This node:** sends the id in a `tombstone` message in all three cases, after the `upsert` of the new version if there is one. Only real forgetting counts toward "deleted on n of m devices". The SDK reports all of these to the product as "deleted".
+- **Suggested fix:** say that `tombstone` means "delete these ids from the cache", whatever the reason.
+
+### H21. An invitation can point a maker's cloud at its own network
+- **Spec:** the invitation names the relay; the device connects to it.
+- **Problem:** a maker's cloud takes invitations from its users. A crafted invitation naming an internal host makes that cloud send requests into its own network.
+- **This node:** the SDK refuses relay addresses given as numbers, single-label names and common internal suffixes unless the maker supplies its own rule, follows no redirects, and accepts `https` only.
+- **Suggested fix:** a sentence in §7.4 or §13.1 that a service which accepts invitations from others must restrict the relay addresses it will connect to.
+
+### H22. A device cannot tell the node it has left
+- **Spec:** the uplink types are `propose`, `forget`, `ack` and `resync`. Unpairing is the node's message.
+- **Problem:** a device that is reset or whose app is removed stays paired on the node until the owner removes it. The node keeps sealing updates to it for up to 30 days.
+- **This node:** shows when each device was last heard from, so the owner can tell. Nothing is removed automatically.
+- **Suggested fix:** an uplink `leave` message, or a rule for when a node may drop a silent device.
+
+### H23. What a node does with an inbox that is gone
+- **Spec:** a relay MAY delete an inbox nobody fetched from for 90 days.
+- **Problem:** the node then gets `404` for every delivery to that device, with no rule for how long to keep trying.
+- **This node:** keeps the envelopes for 30 days, as a relay would have, then drops them and marks the device for a snapshot. Other devices are not held back.
