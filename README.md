@@ -10,6 +10,7 @@ It implements the local-MCP part of the **Core node** profile of [PAI Protocol 0
 - Grants per client, a sensitivity ceiling per grant, and an audit log without content.
 - Memory is encrypted at rest. Forgetting erases every version and leaves a tombstone.
 - A recovery key and daily encrypted backups, so the memory survives losing the machine.
+- An interface in the browser, served to this computer only, for the owner's everyday tasks, in English and Chinese.
 - An owner command line for everything the protocol gives only to the owner.
 
 **Status:** pre-release, private. License: Apache-2.0.
@@ -29,6 +30,14 @@ npm install && npm run build
 ```
 
 **2. Create your node**
+
+Either in the browser:
+
+```bash
+node dist/cli.js ui
+```
+
+This opens the node's interface, which walks you through the same steps as below: creating the node, writing down the recovery key, picking a backup folder and adding an assistant. See [The interface](#the-interface). Or in the terminal:
 
 ```bash
 node dist/cli.js init
@@ -86,6 +95,36 @@ node dist/cli.js audit
 
 To teach the agent when and how to use memory, install the standard Skill from the protocol repo (`skill/pai-memory/SKILL.md`) in clients that support Skills. Without it, the tool descriptions carry the two most important rules.
 
+## The interface
+
+```bash
+node dist/cli.js ui
+```
+
+starts a small web server on this computer and opens it in your browser. It stays up until you press Ctrl-C. Pages:
+
+| Page | What you do there |
+|---|---|
+| Setup (first run) | Create the node and write down the recovery key, which you then check by typing two of its groups; or restore a backup with your recovery key |
+| Overview | How many memories, what waits for you, what to do next, recent activity |
+| Review | Approve or reject proposals that wait for you, file one under the suggested category, discard or keep quarantined items, answer requests to forget |
+| Memories | Search and read your memories with their history, add one, mark one confirmed, forget one |
+| Assistants | Add an assistant from a preset and copy its client key and launch configuration (shown once), add and revoke grants, replace or revoke its key, the two per-assistant switches |
+| Activity | The audit log, for everyone or one assistant |
+| Backups | Pick the backup folder, back up now, see the backups on disk, check the recovery key you wrote down |
+
+The page notices by itself when an assistant proposes something. Exports, imports and the bridge text are in the command line only, for now.
+
+How it is kept to you:
+
+- **This computer only.** The server listens on `127.0.0.1`. It answers only requests that name it (`127.0.0.1` or `localhost` with its port) in the `Host` header, so a web page that points its own domain at your machine gets nothing.
+- **A key that changes every start.** The address the command prints ends in `#token=…`. That part of an address is never sent to a server; the page reads it, removes it from the address bar and sends it in the `Authorization` header. Without it the API answers nothing. To open the browser, the command hands it a file only you can read, so the key does not appear in a process list.
+- **No cookies and no CORS.** Another site cannot use your session, send the header, or read an answer. Requests that say they come from another site are refused.
+- **Content is text.** What assistants wrote is only ever shown as text. The page has no inline scripts, loads nothing from the network, and is served with a content security policy that forbids both.
+- **Nothing leaves.** The page talks only to the node on your computer. PAI runs no server for it.
+
+The default port is 4724, or any free port if that one is taken; `--port N` picks one, `--no-open` only prints the address.
+
 ## What the owner can do
 
 Run `node dist/cli.js --help` for the full list. In short:
@@ -138,6 +177,7 @@ Things worth knowing:
 | §11 Versioning | Announces `{"version": "0.1", "profiles": []}` under the spec's placeholder `_meta` key |
 | §7.1–7.2 Identity and recovery | The recovery key; derivation of the identity key and the backup key; the identity fingerprint and user id |
 | §10.3 Backups | The backup file (header plus secretstream); daily backups to the owner's folder; rotation after 30 days; restore with the recovery key |
+| §6.4, §9.6 The node's own interface | A command line, and an interface in the browser served to the loopback address only |
 | §2.2, §13.3 | Encryption at rest; the key in the platform key store; no content in logs |
 
 ## What is not implemented
@@ -151,7 +191,7 @@ Stated plainly, so nobody assumes otherwise. This node does **not** yet pass Cor
 - **Change notifications.** No `notifications/tools/list_changed` and no resource subscriptions. Grant changes still apply on the next request. (§5.2.1, §5.9)
 - **Manual bridge, import side.** Importing another assistant's memory export (splitting text into statements and suggesting categories) is not built. (§10.4)
 - **Near-duplicate detection** across wording or languages. Only exact repeats are recognised. (§3.4)
-- **A graphical interface.** The owner's interface is the command line.
+- **In the interface:** exports, imports, the bridge text and housekeeping are in the command line only. There is no packaged desktop app and there are no notifications: the interface is up only while the `pai-node ui` command runs.
 - **Windows** is untested. The keychain key store is macOS only.
 
 ## How it works
@@ -199,10 +239,11 @@ The tests need no build: Node runs the TypeScript sources directly.
 | `test/vectors.test.ts` | The protocol's test vectors: the recovery key derivation, a sealed export, a backup file; the archive against the protocol's schema |
 | `test/mcp.test.ts` | End to end over stdio with the official MCP client, on 2026-07-28 and through the 2025 handshake, including elicitation on both |
 | `test/cli.test.ts` | The owner command line |
+| `test/ui.test.ts` | The interface: the token, the `Host` and origin checks, no CORS and no cookies, the page's content security policy; then every owner task through its API, next to an agent process on the same home |
 
 Every tool result and error in the tests is validated against that tool's own output schema.
 
-Layout: `src/node.ts` holds the protocol rules, `src/owner.ts` the owner-only operations, `src/server.ts` the MCP wiring, `src/store.ts` and `src/keystore.ts` storage and keys, `src/identity.ts` and `src/backup.ts` the recovery key and backups, `src/cli.ts` the command line.
+Layout: `src/node.ts` holds the protocol rules, `src/owner.ts` the owner-only operations, `src/server.ts` the MCP wiring, `src/store.ts` and `src/keystore.ts` storage and keys, `src/identity.ts` and `src/backup.ts` the recovery key and backups, `src/cli.ts` the command line, `src/ui.ts` the interface's server and API. The page itself is `ui/` (plain HTML, CSS and JavaScript modules, no build step).
 
 ## License
 
