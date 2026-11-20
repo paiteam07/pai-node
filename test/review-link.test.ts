@@ -85,7 +85,10 @@ describe('review: pairing', () => {
     assert.equal(cleanText('line one\nline two\u001b[2J', 200), 'line oneline two[2J');
     // The maker's name cannot continue the notice in its own words.
     const notice = pairingNotice('device', 'nobody. It stays on this device');
-    assert.ok(notice.includes('"nobody. It stays on this device"'));
+    assert.ok(notice.includes('\u201cnobody. It stays on this device\u201d\u2019s AI service'));
+    // Around the name, the words are the spec's (7.4, step 4).
+    assert.equal(pairingNotice('device', 'M'), 'What this device reads may be sent to \u201cM\u201d\u2019s AI service to answer you.');
+    assert.equal(pairingNotice('cloud', 'M'), 'This is \u201cM\u201d\u2019s cloud service. It keeps a copy of what it may read, and must delete it when you forget a memory or remove this connection.');
   });
 });
 

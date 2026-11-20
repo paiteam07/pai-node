@@ -1016,6 +1016,16 @@ function requestedText(requested) {
   return requested.length === 0 ? t('devices.request.nothing') : requested.map((r) => `${r.category}: ${r.actions.map((a) => label('action', a)).join(t('grant.and'))}`).join(' · ');
 }
 
+/**
+ * The fixed notice about where memory goes, with the maker's name set apart
+ * in quotation marks and bold: it is what the device says about itself, and
+ * must not read as part of the notice.
+ */
+function noticeWithMaker(key, maker) {
+  const [before, after = ''] = t(key, { maker: '\u0000' }).split('\u0000');
+  return h('p', { class: 'notice' }, before, h('strong', {}, `\u201c${maker}\u201d`), after);
+}
+
 /** The owner's answer to a pairing request: all, some or none of what was asked, never more. */
 function approveDialog(invite) {
   const r = invite.request;
@@ -1034,7 +1044,7 @@ function approveDialog(invite) {
     wide: true,
     body: h('div', { class: 'stack' },
       h('p', {}, h('strong', {}, r.name), ` · ${r.generic_name} · ${r.maker} ${r.model}`),
-      h('p', { class: 'notice' }, t(r.kind === 'cloud' ? 'devices.notice.cloud' : 'devices.notice.device', { maker: r.maker })),
+      noticeWithMaker(r.kind === 'cloud' ? 'devices.notice.cloud' : 'devices.notice.device', r.maker),
       field(t('devices.approve.name'), name, t('devices.approve.name.hint')),
       h('h3', {}, t('devices.approve.asks')),
       rows.length === 0

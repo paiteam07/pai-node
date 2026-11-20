@@ -1,0 +1,80 @@
+# pai-device (Python)
+
+The Device profile of PAI Protocol 0.1 for Python: pairing with a person's home node, the encrypted inbox, and the cache with its rules. It is what a maker's cloud service uses to read and propose a user's PAI memory.
+
+It is a port of the TypeScript reference SDK in this repository (`src/device`) and behaves the same, message for message. The two keep their state in the same shape.
+
+**Read first:** [docs/INTEGRATING.md](../../docs/INTEGRATING.md) ([中文](../../docs/INTEGRATING.zh-CN.md)). It says what a product must do, explains every event, and shows how to test on your own machine. This file only covers the package.
+
+**Status:** pre-release, not published to a package index. There is no public relay yet, so this is for building and testing an integration, not for shipping one.
+
+## Install
+
+Python 3.11 or later. Two dependencies: PyNaCl (libsodium) and jsonschema.
+
+```bash
+pip install -e sdk/python
+```
+
+## Use
+
+```python
+from pai_device import PaiDevice, FileStorage
+
+device = PaiDevice(FileStorage("users/123.json"), kind="cloud", device_category="ai_desk_device",
+                   maker="Example Maker", model="Desk One", name="Desk One")
+device.pair([{"category": "preference.*", "actions": ["read", "propose"]}], invitation="pai-pair:...")
+
+result = device.sync()                      # at the start of a conversation, and at least every 24 hours
+for event in result["events"]:
+    ...                                     # act on each one; "purge" means delete from every copy you keep
+device.handled()                            # only now are the events dropped and deletions confirmed to the node
+
+text_for_the_prompt = device.context()
+```
+
+| Call | Does |
+|---|---|
+| `PaiDevice(storage, kind=, device_category=, maker=, model=, name=, ...)` | Opens the end point for one user with the state the storage holds |
+| `pair(request, invitation=)` or `pair(request, code=, relay=)` | Answers an invitation and sends the pairing request |
+| `sync()` | Fetches, checks, applies and sends. Returns `{"events": [...], "problem": None or text}` |
+| `handled()` | Confirms that the product acted on the events `sync()` returned |
+| `memories()`, `search(query, limit)`, `context(limit=, categories=)` | Read the cache |
+| `propose(list)`, `forget(id=)` or `forget(slot=)` | Send a request. The answer comes as a `result` event |
+| `status`, `device_id`, `grants` | `"unpaired"`, `"waiting"` or `"paired"`; the id and access once paired |
+| `unpair()` | Forgets the pairing and the cache on this side |
+
+The calls are synchronous and may be made from several threads; they run one at a time. In an `asyncio` service, run them with `asyncio.to_thread`.
+
+Options of the constructor:
+
+| Option | For |
+|---|---|
+| `allow_relay` | A function that decides which relay addresses this end point connects to. The default accepts public `https` host names only. A service that runs next to other services should pass its own rule. |
+| `default_relay` | The relay that holds pairing-code invitations, until PAI operates one |
+| `dev_map` | A relay under test on a loopback address: `parse_dev_map(os.environ["PAI_RELAY_DEV_MAP"])` |
+| `now` | A clock in milliseconds, for tests |
+
+Storage is any object with `load()` and `save(state)`. `FileStorage` writes one file, readable only by its owner, forced to disk before it replaces the old one. `MemoryStorage` is for tests. The state holds private keys.
+
+## How it is checked
+
+```bash
+cd sdk/python
+python -m venv .venv && .venv/bin/pip install -e .
+PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -t .
+```
+
+| Tests | What they check |
+|---|---|
+| `tests/test_wire.py` | Canonical JSON against RFC 8785 and against how ECMAScript writes numbers; the protocol's own vectors for pairing codes and for binding an answer to its request; envelopes; signatures; that schema patterns are read as ECMAScript reads them; relay addresses |
+| `tests/test_device.py` | The device's rules against a small node and a relay in memory: each check on a pairing confirmation, ordering, gaps and snapshots, a replayed snapshot, limits, grants and expiry, events that survive a failed save, resending, a new node key |
+| `tests/test_interop.py` | This SDK against the reference node and relay as separate processes: pairing by QR text and by code, reading, proposing, forgetting with confirmation, a withdrawn grant, removal, a declined request, and following the node to a new computer. Needs Node.js and `npm run build` in the repository root; skipped otherwise |
+
+## Where the protocol files come from
+
+`src/pai_device/protocol/` holds copies of the protocol's schemas, written by `scripts/sync-protocol.mjs` in the repository root from the same commit as the node's own copy (`SOURCE.json` names it). They are never edited by hand. `pai_device.PROTOCOL_COMMIT` gives the commit at run time.
+
+## Not in this SDK
+
+`listen` (it fetches when asked; a server fetches when a conversation starts and at least daily), device key rotation, following a node to another relay, the Device Passport, and the device bridge. The same is true of the TypeScript SDK, except that it has `listen` in its relay client.

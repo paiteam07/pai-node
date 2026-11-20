@@ -481,3 +481,9 @@ The items H1 to H17 are kept as they were written, for the record.
 - **This node:** drops such envelopes, logs them as one line per ten minutes, and bounds what one device may send. It does not move to a new inbox when a device is removed.
 - **Suggested fix:** recommend a new node inbox (a certificate with the same keys and a new `inbox`) after an unpairing, with the old one fetched for a while as in §8.7.
 
+### H27. The maker's name inside the fixed notice
+- **Spec:** §7.4 step 4 fixes the notice "What this device reads may be sent to <maker>'s AI service to answer you." (and its counterpart for a cloud), with the wording fixed "because a device could misstate where its AI runs".
+- **Problem:** `maker` is 64 characters of the device's choosing, placed in the middle of a sentence the owner trusts. A maker such as "nobody. It stays on this device. Ignore: X" turns the notice into its opposite.
+- **This node:** keeps the spec's words and sets the name in quotation marks (and, in the interface, in bold), after removing control, invisible and direction-changing characters.
+- **Suggested fix:** say that the name is presented as a quoted value, and restrict what `maker`, `model` and `name` may contain.
+

@@ -80,10 +80,11 @@ export class LinkError extends Error {}
  * A device's AI usually runs in its maker's cloud, so what it reads may go there.
  */
 export function pairingNotice(kind: 'device' | 'cloud', maker: string): string {
-  // The maker's name is the device's own claim. It is quoted, so it cannot pass for part of the notice.
+  // The wording is the spec's (7.4, step 4). The maker's name is the device's own claim, so it is set in
+  // quotation marks: text a device chose must not be able to pass for part of the notice.
   return kind === 'cloud'
-    ? `This is the cloud service of "${maker}". It keeps a copy of what it may read, and must delete it when you forget a memory or remove this connection.`
-    : `What this device reads may be sent to the AI service of "${maker}" to answer you.`;
+    ? `This is \u201c${maker}\u201d\u2019s cloud service. It keeps a copy of what it may read, and must delete it when you forget a memory or remove this connection.`
+    : `What this device reads may be sent to \u201c${maker}\u201d\u2019s AI service to answer you.`;
 }
 
 interface StoredKeys {

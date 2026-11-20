@@ -2,7 +2,7 @@
 
 A reference **PAI home node**: an MCP server that holds one person's memory on their own machine and lets the AI clients they choose read it and propose to it, under the grants they give.
 
-It implements most of the **Core node** profile of [PAI Protocol 0.1](https://github.com/paiteam07/pai-protocol) (draft; this version follows protocol commit `b60ffbf`): local MCP for AI apps on the same computer, and pairing and the encrypted inbox for AI hardware and maker clouds. The repository also holds a reference **relay** and a **device SDK** with a simulated device. It is a first version: see [What is not implemented](#what-is-not-implemented).
+It implements most of the **Core node** profile of [PAI Protocol 0.1](https://github.com/paiteam07/pai-protocol) (draft; this version follows protocol commit `b60ffbf`): local MCP for AI apps on the same computer, and pairing and the encrypted inbox for AI hardware and maker clouds. The repository also holds a reference **relay** and **device SDKs** in TypeScript and Python, with a simulated device. It is a first version: see [What is not implemented](#what-is-not-implemented).
 
 - Six standard tools over MCP stdio: `memory_profile`, `memory_search`, `memory_get`, `memory_propose`, `memory_forget`, `memory_categories`.
 - Every write is a proposal. The node checks it and accepts it, holds it for the owner, or quarantines it.
@@ -159,13 +159,16 @@ npm run package
 
 AI hardware does not connect over the home network. The node and each device have an inbox on a **relay**, and both sides only make outgoing HTTPS requests (spec chapter 8). The design, and where a maker should put the PAI end point (its cloud, its phone app, or the hardware), is in [docs/DESIGN-devices.md](docs/DESIGN-devices.md).
 
-Three parts are in this repository:
+**For makers:** how to connect a product is in [docs/INTEGRATING.md](docs/INTEGRATING.md) ([中文](docs/INTEGRATING.zh-CN.md)).
+
+These parts are in this repository:
 
 | Part | Where | Run it |
 |---|---|---|
 | Node side: node keys and certificate, pairing, streams, the Devices page | `src/link/` | Part of the node. Devices sync while the interface, the desktop app or `pai-node run` is running. |
 | Relay | `src/relay/` | `pai-relay --data relay.db --port 4725`. It speaks plain HTTP; put a TLS terminator in front. |
-| Device SDK and a simulated device | `src/device/` | `pai-device-sim --state ring.json pair --qr "pai-pair:…" --ask "schedule.*:read,propose"` |
+| Device SDK (TypeScript) and a simulated device | `src/device/` | `pai-device-sim --state ring.json pair --qr "pai-pair:…" --ask "schedule.*:read,propose"` |
+| Device SDK (Python) | `sdk/python/` | `pip install -e sdk/python`; see its [README](sdk/python/README.md) |
 
 **See all of it work on this computer**, with nothing leaving it:
 
@@ -265,7 +268,7 @@ Stated plainly, so nobody assumes otherwise. This node does **not** yet pass Cor
 - **The SDK's relay check is by name.** A maker's cloud that accepts invitations from users should pass its own rule (`allowRelay`) or resolve and check addresses itself.
 - **The device bridge** for AI apps on a second computer. (§5.11)
 - **A public relay.** None is operated yet. See the section on devices for what that means for pairing by code.
-- **SDKs for phones and microcontrollers.** The device SDK is TypeScript only.
+- **SDKs for phone apps and microcontrollers.** The device SDKs are TypeScript and Python, both for a service on a server.
 - **Identity key rotation.** A leaked recovery key cannot be replaced; the spec has no way to do it either. (§7.6)
 - **Remote MCP** (the Full profile): no Streamable HTTP, tunnel or OAuth. (§6.8)
 - **Change notifications.** No `notifications/tools/list_changed` and no resource subscriptions. Grant changes still apply on the next request. (§5.2.1, §5.9)
@@ -323,6 +326,7 @@ The tests need no build: Node runs the TypeScript sources directly.
 | `test/link.test.ts` | Pairing end to end with a node, a relay and SDK devices: both paths, one request per invitation, late requests, approval within what was asked, unanswered requests, one worker at a time |
 | `test/streams.test.ts` | Downlink, superseded versions, restricted categories, generic source names, multi-part snapshots; forgetting with confirmations; uplink ordering, gaps and bad input; lost messages in both directions; grants and unpairing; replayed and forged messages from a relay |
 | `test/review-link.test.ts` | Regression tests for the defects an independent review of this part found: a pairing key that cannot be sealed to, one inbox holding back all others, lost revocations, deletions reported to the product at most once, content traces and edits in the record of what was sent, unbounded tables and logs, unanswered requests, device-supplied text |
+| `sdk/python/tests/` (run there, see its README) | The Python SDK: the protocol's vectors, the device's rules, and three runs against this node and relay as separate processes |
 | `test/restore-link.test.ts` | Restoring on a new machine: devices follow the new certificate without pairing again; certificates for another identity are not taken over |
 | `test/mcp.test.ts` | End to end over stdio with the official MCP client, on 2026-07-28 and through the 2025 handshake, including elicitation on both |
 | `test/cli.test.ts` | The owner command line |
