@@ -16,6 +16,8 @@ It implements the local-MCP part of the **Core node** profile of [PAI Protocol 0
 
 **Status:** pre-release, private. License: Apache-2.0.
 
+**Using it:** the step-by-step guide for owners is [docs/GUIDE.md](docs/GUIDE.md) ([中文](docs/GUIDE.zh-CN.md)). This README is the technical overview.
+
 ## Quickstart (about five minutes)
 
 You need Node.js 24 or later. There are no native dependencies to compile.
