@@ -159,7 +159,7 @@ describe('relay addresses', () => {
     assert.equal(normalizeRelayUrl('https://relay.example/'), 'https://relay.example');
     assert.equal(normalizeRelayUrl('https://relay.example/pai/'), 'https://relay.example/pai');
     for (const bad of ['http://relay.example', 'https://user:pw@relay.example', 'https://relay.example/?a=1', 'https://relay.example/#x', 'ftp://relay.example', 'relay.example', '', 'https://']) {
-      assert.throws(() => normalizeRelayUrl(bad), undefined, bad);
+      assert.throws(() => normalizeRelayUrl(bad), Error, bad);
     }
   });
 
@@ -174,7 +174,7 @@ describe('relay addresses', () => {
     assert.equal(parseDevMap('https://relay.pai.test=http://127.0.0.1:4725').get('https://relay.pai.test'), 'http://127.0.0.1:4725');
     assert.equal(parseDevMap(undefined).size, 0);
     for (const bad of ['https://relay.pai.test=http://10.0.0.1:80', 'https://relay.pai.test=https://127.0.0.1:1', 'https://relay.pai.test=http://127.0.0.1:1/path', 'http://relay.pai.test=http://127.0.0.1:1', 'nonsense']) {
-      assert.throws(() => parseDevMap(bad), undefined, bad);
+      assert.throws(() => parseDevMap(bad), Error, bad);
     }
   });
 });
@@ -213,6 +213,11 @@ describe('pairing code and drop (spec 8.2)', () => {
   });
 });
 
+// The verifiers are type predicates. Called through these, a failed check does not narrow the test's own values.
+const requestOk = (request: unknown, secret: Uint8Array): boolean => verifyPairRequest(request, secret);
+const confirmOk = (confirm: unknown, fp: string): boolean => verifyPairConfirm(confirm, fp);
+const certOk = (cert: unknown): boolean => verifyNodeCert(cert);
+
 describe('pairing objects (spec 7.3, 7.4)', () => {
   const identity = deriveIdentity(randomBytes(20));
   const identitySk = sodium.crypto_sign_seed_keypair(fromB64u(identity.identity_seed)).privateKey;
@@ -234,16 +239,16 @@ describe('pairing objects (spec 7.3, 7.4)', () => {
 
   it('a node certificate verifies only when the identity key signed it and it names that identity', () => {
     assert.ok(matches('nodeCert', cert));
-    assert.ok(verifyNodeCert(cert));
-    assert.ok(!verifyNodeCert({ ...cert, seq: 2 }));
-    assert.ok(!verifyNodeCert({ ...cert, node_sign_pk: b64u(newSigningKeyPair().publicKey) }));
+    assert.ok(certOk(cert));
+    assert.ok(!certOk({ ...cert, seq: 2 }));
+    assert.ok(!certOk({ ...cert, node_sign_pk: b64u(newSigningKeyPair().publicKey) }));
     // Signed by some other key that puts its own public key in the certificate, but keeps the victim's user id.
     const other = deriveIdentity(randomBytes(20));
     const otherSk = sodium.crypto_sign_seed_keypair(fromB64u(other.identity_seed)).privateKey;
     const { sig: _sig, type: _type, v: _v, ...fields } = cert;
-    assert.ok(!verifyNodeCert(buildNodeCert({ ...fields, identity_pk: other.identity_pk }, otherSk)));
-    assert.ok(!verifyNodeCert(null));
-    assert.ok(!verifyNodeCert({}));
+    assert.ok(!certOk(buildNodeCert({ ...fields, identity_pk: other.identity_pk }, otherSk)));
+    assert.ok(!certOk(null));
+    assert.ok(!certOk({}));
   });
 
   it('an invitation survives the QR text, and is refused when expired or damaged', () => {
@@ -260,37 +265,37 @@ describe('pairing objects (spec 7.3, 7.4)', () => {
   it('a request passes only with the invitation secret and the key it names', () => {
     const r = request();
     assert.ok(matches('pairRequest', r));
-    assert.ok(verifyPairRequest(r, secret));
-    assert.ok(!verifyPairRequest(r, randomBytes(32)), 'another secret');
+    assert.ok(requestOk(r, secret));
+    assert.ok(!requestOk(r, randomBytes(32)), 'another secret');
     // A relay that swaps in its own keys cannot make the MAC (spec 13.1, pairing interception).
     const thief = newSigningKeyPair();
-    assert.ok(!verifyPairRequest({ ...r, sign_pk: b64u(thief.publicKey) }, secret));
-    assert.ok(!verifyPairRequest({ ...r, enc_pk: b64u(newEncryptionKeyPair().publicKey) }, secret));
-    assert.ok(!verifyPairRequest({ ...r, inbox: newInboxId() }, secret));
-    assert.ok(!verifyPairRequest({ ...r, requested: [{ category: '*', actions: ['read'] }] }, secret));
+    assert.ok(!requestOk({ ...r, sign_pk: b64u(thief.publicKey) }, secret));
+    assert.ok(!requestOk({ ...r, enc_pk: b64u(newEncryptionKeyPair().publicKey) }, secret));
+    assert.ok(!requestOk({ ...r, inbox: newInboxId() }, secret));
+    assert.ok(!requestOk({ ...r, requested: [{ category: '*', actions: ['read'] }] }, secret));
     // Someone who knows the secret but not the device's signing key: the MAC holds, the signature does not.
     const forged = buildPairRequest({ ...r, sign_pk: b64u(deviceSign.publicKey) } as never, thief.privateKey, secret);
-    assert.ok(!verifyPairRequest(forged, secret));
-    assert.ok(!verifyPairRequest({ ...r, mac: 'A'.repeat(43) }, secret));
-    assert.ok(!verifyPairRequest(undefined, secret));
+    assert.ok(!requestOk(forged, secret));
+    assert.ok(!requestOk({ ...r, mac: 'A'.repeat(43) }, secret));
+    assert.ok(!requestOk(undefined, secret));
   });
 
   it('a confirmation passes the three checks of step 5, and nothing less', () => {
     const confirm = buildPairConfirm({ device_id: 'dev_01JD8JZ4M2P6Q8R0S2T4V6W8X0', node_cert: cert, grants: [{ category: 'schedule.*', actions: ['read'], max_sensitivity: 'medium' }], issued_at: '2026-12-01T00:01:00Z' }, nodeSign.privateKey);
     assert.ok(matches('pairConfirm', confirm));
-    assert.ok(verifyPairConfirm(confirm, invite.fp));
-    assert.ok(!verifyPairConfirm(confirm, deriveIdentity(randomBytes(20)).fingerprint), 'another identity than the invitation named');
-    assert.ok(!verifyPairConfirm({ ...confirm, grants: [{ category: '*', actions: ['read'], max_sensitivity: 'high' }] }, invite.fp), 'changed grants');
+    assert.ok(confirmOk(confirm, invite.fp));
+    assert.ok(!confirmOk(confirm, deriveIdentity(randomBytes(20)).fingerprint), 'another identity than the invitation named');
+    assert.ok(!confirmOk({ ...confirm, grants: [{ category: '*', actions: ['read'], max_sensitivity: 'high' }] }, invite.fp), 'changed grants');
     // Signed by a key that is not the certificate's node key.
     const { sig: _s, type: _t, v: _v, ...fields } = confirm;
-    assert.ok(!verifyPairConfirm(buildPairConfirm(fields, newSigningKeyPair().privateKey), invite.fp));
+    assert.ok(!confirmOk(buildPairConfirm(fields, newSigningKeyPair().privateKey), invite.fp));
     // A certificate from another identity that claims the invited fingerprint cannot be built: the fingerprint is computed from the key.
     const other = deriveIdentity(randomBytes(20));
     const otherSk = sodium.crypto_sign_seed_keypair(fromB64u(other.identity_seed)).privateKey;
     const { sig: _cs, type: _ct, v: _cv, ...certFields } = cert;
     const otherCert = buildNodeCert({ ...certFields, user_id: other.user_id, identity_pk: other.identity_pk }, otherSk);
-    assert.ok(verifyNodeCert(otherCert));
-    assert.ok(!verifyPairConfirm(buildPairConfirm({ ...fields, node_cert: otherCert }, nodeSign.privateKey), invite.fp));
+    assert.ok(certOk(otherCert));
+    assert.ok(!confirmOk(buildPairConfirm({ ...fields, node_cert: otherCert }, nodeSign.privateKey), invite.fp));
   });
 
   it('stream messages are signed by their sender and placed by seq', () => {
