@@ -13,7 +13,7 @@ import { filterMatches, isRestrictedCategory, rank } from '../taxonomy.ts';
 import { newInboxId } from '../wire/base32.ts';
 import { openEnvelope, sealEnvelope } from '../wire/envelope.ts';
 import { buildMessage, placeInStream, verifyMessage } from '../wire/message.ts';
-import { accessWithin, buildPairRequest, decodeInvitation, deriveFromCode, openDrop, parsePairingCode, requestHash, verifyNodeCert, verifyPairConfirm, verifyPairDecline } from '../wire/pairing.ts';
+import { accessWithin, buildPairRequest, decodeInvitation, deriveFromCode, openDrop, PairingError, parsePairingCode, requestHash, verifyNodeCert, verifyPairConfirm, verifyPairDecline } from '../wire/pairing.ts';
 import { isPublicRelayHost, normalizeRelayUrl, RelayClient, RelayError } from '../wire/relay-client.ts';
 import { matches } from '../wire/schema.ts';
 import { newEncryptionKeyPair, newSigningKeyPair } from '../wire/signed.ts';
@@ -170,6 +170,15 @@ export interface ProposalInput {
   replaces?: string;
 }
 
+/** A relay address the person or an invitation gave, checked. A bad one is the caller's to show, not a network failure. */
+function relayAddress(url: string): string {
+  try {
+    return normalizeRelayUrl(url);
+  } catch {
+    throw new DeviceError('The relay address is not valid. It must start with https://');
+  }
+}
+
 /** Whether two relay addresses are the same usable https address. An address this end point would not connect to is never the same as anything. */
 function sameRelay(a: string, b: string): boolean {
   try {
@@ -300,22 +309,28 @@ export class PaiDevice {
       if (this.state.paired) throw new DeviceError('This device is already paired. Unpair it first.');
       const now = this.now();
       let invite: PairInvite;
-      if (opts.invitation !== undefined) {
-        invite = decodeInvitation(opts.invitation, now);
-      } else if (opts.code !== undefined) {
-        const dropRelay = opts.relay ?? this.opts.defaultRelay;
-        if (dropRelay === undefined) throw new DeviceError('Pairing with a code needs the address of the relay that holds the invitation.');
-        const dropUrl = normalizeRelayUrl(dropRelay);
-        if (!this.relayAllowed(dropUrl)) throw new DeviceError('This relay address is not allowed.');
-        const derived = deriveFromCode(parsePairingCode(opts.code));
-        const body = await this.relay(dropUrl).getDrop(derived.lookup_id);
-        if (!body) throw new DeviceError('No invitation was found for this code. Check it, or ask for a new one.');
-        // The invitation inside names the node's own relay, which need not be the one that held the drop.
-        invite = openDrop(body, derived, now);
-      } else {
-        throw new DeviceError('Give either the scanned invitation or a pairing code.');
+      try {
+        if (opts.invitation !== undefined) {
+          invite = decodeInvitation(opts.invitation, now);
+        } else if (opts.code !== undefined) {
+          const dropRelay = opts.relay ?? this.opts.defaultRelay;
+          if (dropRelay === undefined) throw new DeviceError('Pairing with a code needs the address of the relay that holds the invitation.');
+          const dropUrl = relayAddress(dropRelay);
+          if (!this.relayAllowed(dropUrl)) throw new DeviceError('This relay address is not allowed.');
+          const derived = deriveFromCode(parsePairingCode(opts.code));
+          const body = await this.relay(dropUrl).getDrop(derived.lookup_id);
+          if (!body) throw new DeviceError('No invitation was found for this code. Check it, or ask for a new one.');
+          // The invitation inside names the node's own relay, which need not be the one that held the drop.
+          invite = openDrop(body, derived, now);
+        } else {
+          throw new DeviceError('Give either the scanned invitation or a pairing code.');
+        }
+      } catch (err) {
+        // Whatever is wrong with what the person scanned or typed is reported the same way, for the product to show.
+        if (err instanceof PairingError) throw new DeviceError(err.message);
+        throw err;
       }
-      const relayUrl = normalizeRelayUrl(invite.relay);
+      const relayUrl = relayAddress(invite.relay);
       if (!this.relayAllowed(relayUrl)) throw new DeviceError('The invitation names a relay address that is not allowed.');
 
       // Fresh keys and a fresh inbox for every pairing: nothing links this pairing to an earlier one.

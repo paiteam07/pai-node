@@ -1,8 +1,8 @@
 # Questions for the PAI Protocol 0.1 spec
 
-Found while building this node against `pai-protocol` commit `a572425` (spec v0.1 draft, 2026-11-18). The node now follows commit `3c19fa9` (2026-11-20), which settled A1, D1, F1, F2 and F3; those items are kept below, marked **Resolved**, with what changed in the node.
+Found while building this node against `pai-protocol` commit `a572425` (spec v0.1 draft, 2026-11-18). Commit `3c19fa9` (2026-11-20) settled A1, D1, F1, F2 and F3; those items are kept below, marked **Resolved**, with what changed in the node. The node now follows commit `b60ffbf` (2026-11-20), which answered most of section H.
 
-Each item says what the spec says, why it is a problem, what this node does today (always the most conservative reading we could find), and what would settle it. Nothing in the protocol repo was changed. Section numbers refer to `spec/pai-spec-0.1.md`. Section H was added on 2026-11-20 from the design of the device side, which is not built yet.
+Each item says what the spec says, why it is a problem, what this node does today (always the most conservative reading we could find), and what would settle it. Nothing in the protocol repo was changed. Section numbers refer to `spec/pai-spec-0.1.md`. Section H was added on 2026-11-20 from the design of the device side, and extended while that side was built: its status table says where each item stands.
 
 Items marked **(blocks interop)** change what another implementation would put on the wire or in a file. Of the six, D2 is the one still open. The rest are behavior a second implementation could reasonably do differently.
 
@@ -322,7 +322,7 @@ Found on 2026-11-20 while designing the device side ([`docs/DESIGN-devices.md`](
 | H10, H11 | `listen` is server-sent events, closed by the relay after 24 hours. A party that does not listen fetches at least every 24 hours. |
 | H16, H17 | The device bridge is spec §5.11. It is not built here yet. |
 
-H13 (saving silently on a device) and H14 (canonical JSON on small devices) are open in the protocol repository. H18 to H23 below are new, found while building.
+H13 (saving silently on a device) and H14 (canonical JSON on small devices) are open in the protocol repository. H18 to H27 below are new, found while building and reviewing.
 
 The items H1 to H17 are kept as they were written, for the record.
 
@@ -347,7 +347,7 @@ The items H1 to H17 are kept as they were written, for the record.
 ### H4. Keys and inboxes of a maker cloud that serves many users
 - **Spec:** §7.1 "Device private keys are generated where they are used". A maker cloud "pairs the same way" (§7.4).
 - **Problem:** nothing stops a cloud from using one key pair, or one inbox, for all its users. The relay stores each inbox's owner key (§8.2), so it could then tell which inboxes belong to the same maker, and one leaked key would expose every user's downlink.
-- **This node:** the device SDK derives a separate key pair and inbox for every user.
+- **This node:** the device SDKs generate a new key pair and a new inbox, at random, for every pairing. A cloud keeps one state per user.
 - **Suggested fix:** "A maker cloud MUST use a separate key pair and inbox for each user."
 
 ### H5. What the invitation's lifetime bounds
@@ -384,13 +384,13 @@ The items H1 to H17 are kept as they were written, for the record.
 ### H10. `listen`: WebSocket, server-sent events, or both
 - **Spec:** "A WebSocket or server-sent-events stream."
 - **Problem:** it is not said which a relay must offer and which a client must speak.
-- **This node:** the relay offers server-sent events; the node and the SDK use them.
+- **This node:** the relay offers server-sent events, and the node listens on them. The device SDKs do not listen: they fetch when the product calls `sync()`.
 - **Suggested fix:** name one as required.
 
 ### H11. A maker cloud or a phone app cannot keep `listen` open
 - **Spec:** "A party that is online SHOULD keep `listen` open" (§8.5).
 - **Problem:** a cloud paired for a million users would need a million connections. A phone app in the background gets none. Without `listen`, nothing bounds how long a tombstone waits unread.
-- **This node:** the SDK fetches when a conversation starts and at least once every 24 hours.
+- **This node:** the SDKs have no timer of their own. The maker's guide requires the product to call `sync()` when a conversation starts and at least once every 24 hours.
 - **Suggested fix:** a SHOULD on the longest interval between fetches. Later, a wake hook: the inbox owner registers a URL that the relay calls, with no content, when a message arrives. That serves large clouds and phone push alike; the price is that the relay learns which maker an inbox belongs to, so it must be opt-in.
 
 ### H12. No rule for how a device's AI treats memory
@@ -413,7 +413,7 @@ The items H1 to H17 are kept as they were written, for the record.
 ### H15. Relay numbers, and a relay under test
 - **Spec:** a relay "MUST rate-limit deliveries per inbox and per client address" and drop lookups per address; "All requests use HTTPS".
 - **Problem:** no numbers, so two relays can behave very differently toward the same device. And a relay on a developer's machine has no certificate.
-- **This node:** first values of 120 deliveries a minute per inbox, 600 requests a minute per address, 10 drop lookups a minute per address and 5,000 stored messages per inbox. The reference relay accepts plain HTTP on the loopback address only, behind a flag, and the node accepts an `http://127.0.0.1` relay only with the matching flag.
+- **This node:** first values of 120 deliveries a minute per inbox, 600 requests a minute per address, 10 drop lookups a minute per address and 5,000 stored messages per inbox. The reference relay speaks plain HTTP and is meant to sit behind a TLS terminator; by default it listens on the loopback address only. The node and the SDKs accept `https` relay addresses only. For a relay under test, `PAI_RELAY_DEV_MAP` maps such an address to plain HTTP on a loopback address, and to nothing else.
 - **Suggested fix:** recommended minimums in §8.2, and the response a limited client gets (status and `Retry-After`).
 
 ### H16. No path for an agent on a computer other than the node's
@@ -443,7 +443,7 @@ The items H1 to H17 are kept as they were written, for the record.
 ### H20. Removing one memory from a cache when it was not forgotten
 - **Spec:** §8.6 sends `tombstone` when a memory "is forgotten, or expires and is deleted", and `grant_update` with `purge` when a grant narrows.
 - **Problem:** three cases fit neither: a version replaced by a newer one (the agent view has no `supersedes`, so a device cannot tell), a grant whose ceiling was lowered on the same filter, and a memory whose sensitivity was raised above the device's ceiling. `purge` works by category filter and would delete too much or nothing.
-- **This node:** sends the id in a `tombstone` message in all three cases, after the `upsert` of the new version if there is one. Only real forgetting counts toward "deleted on n of m devices". The SDK reports all of these to the product as "deleted".
+- **This node:** sends the id in a `tombstone` message in all three cases, after the `upsert` of the new version if there is one. Every such instruction is recorded as outstanding until the device acknowledges it, and the owner sees, for each device, how many are not yet confirmed. The SDKs report all of these to the product as "deleted".
 - **Suggested fix:** say that `tombstone` means "delete these ids from the cache", whatever the reason.
 
 ### H21. An invitation can point a maker's cloud at its own network

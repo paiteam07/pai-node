@@ -12,7 +12,7 @@ It implements most of the **Core node** profile of [PAI Protocol 0.1](https://gi
 - A recovery key and daily encrypted backups, so the memory survives losing the machine.
 - An interface in the browser, served to this computer only, for the owner's everyday tasks, in English and Chinese.
 - A desktop app that wraps all of it, so the owner installs one thing: the interface in a window, a menu bar item, notifications, and the runtime that assistants start the node with.
-- Devices and maker clouds pair by QR code or by a typed code, and exchange sealed, signed messages with the node through a relay that sees only ciphertext. Forgetting reaches them, and the node shows on how many it is confirmed.
+- Devices and maker clouds pair by QR code or by a typed code, and exchange sealed, signed messages with the node through a relay that sees only ciphertext. Forgetting reaches them, and the node shows, for each device, how many deletions it has not confirmed yet.
 - An owner command line for everything the protocol gives only to the owner.
 
 **Status:** pre-release, private. License: Apache-2.0.
@@ -115,6 +115,7 @@ starts a small web server on this computer and opens it in your browser. It stay
 | Memories | Search and read your memories with their history, add one, mark one confirmed, forget one |
 | Assistants | Add an assistant from a preset and copy its client key and launch configuration (shown once), add and revoke grants, replace or revoke its key, the two per-assistant switches |
 | Activity | The audit log, for everyone or one assistant |
+| Devices | Choose the relay, add a device by QR code or typed code, answer pairing requests, see each device's grants and what it has not confirmed deleting, remove a device |
 | Backups | Pick the backup folder, back up now, see the backups on disk, check the recovery key you wrote down |
 
 The page notices by itself when an assistant proposes something. Exports, imports and the bridge text are in the command line only, for now.
@@ -165,9 +166,9 @@ These parts are in this repository:
 
 | Part | Where | Run it |
 |---|---|---|
-| Node side: node keys and certificate, pairing, streams, the Devices page | `src/link/` | Part of the node. Devices sync while the interface, the desktop app or `pai-node run` is running. |
-| Relay | `src/relay/` | `pai-relay --data relay.db --port 4725`. It speaks plain HTTP; put a TLS terminator in front. |
-| Device SDK (TypeScript) and a simulated device | `src/device/` | `pai-device-sim --state ring.json pair --qr "pai-pair:…" --ask "schedule.*:read,propose"` |
+| Node side: node keys and certificate, pairing, streams, the Devices page | `src/link/` | Part of the node. Devices sync while the interface, the desktop app or `node dist/cli.js run` is running. |
+| Relay | `src/relay/` | `node dist/relay/cli.js --data relay.db --port 4725`. It speaks plain HTTP; put a TLS terminator in front. |
+| Device SDK (TypeScript) and a simulated device | `src/device/` | `node dist/device/sim.js --state ring.json pair --qr "pai-pair:…" --ask "schedule.*:read,propose"` |
 | Device SDK (Python) | `sdk/python/` | `pip install -e sdk/python`; see its [README](sdk/python/README.md) |
 
 **See all of it work on this computer**, with nothing leaving it:
@@ -179,16 +180,33 @@ npm run demo:devices
 
 That starts a relay on a loopback port, creates a node in a throwaway folder, connects an AI app over stdio, pairs a wearable's phone app by QR code and a maker's cloud by typed code, and then shows a memory travelling between them, a sensitive proposal waiting for the owner, forgetting confirmed on both devices, a revoked grant and an unpairing. It checks what it shows and fails otherwise.
 
-**By hand**, with a relay on this computer:
+**By hand**, with a relay on this computer. It takes three terminals; set the two variables in each. The commands below use the built files; `pai-node`, `pai-relay` and `pai-device-sim` are the same programs once the package is linked or installed.
 
 ```bash
-pai-relay --data /tmp/relay.db --port 4725 &
 export PAI_RELAY_DEV_MAP="https://relay.pai.test=http://127.0.0.1:4725"   # test only: see below
-pai-node relay set https://relay.pai.test
-pai-node device invite            # prints the pairing text and waits
-pai-device-sim --state ring.json pair --qr "pai-pair:…" --ask "preference.*:read"
-pai-node device approve <invite-id>
-pai-device-sim --state ring.json wait
+export PAI_NODE_HOME=/tmp/pai-node-home                                   # a throwaway node
+```
+
+Terminal 1, the relay:
+
+```bash
+node dist/relay/cli.js --data /tmp/pai-relay.db --port 4725
+```
+
+Terminal 2, the node, kept running so that devices stay in sync:
+
+```bash
+node dist/cli.js init --key-store file && node dist/cli.js relay set https://relay.pai.test && node dist/cli.js run
+```
+
+Terminal 3, the owner and the device in turn:
+
+```bash
+node dist/cli.js device invite --no-wait        # prints the pairing text and the invitation id
+node dist/device/sim.js --state /tmp/ring.json pair --qr "pai-pair:…" --ask "preference.*:read"
+node dist/cli.js device requests                # the request, once the node has fetched it
+node dist/cli.js device approve <invite-id> --yes
+node dist/device/sim.js --state /tmp/ring.json wait
 ```
 
 A relay address is always `https`. `PAI_RELAY_DEV_MAP` maps such an address to plain HTTP on a loopback address for a relay under test, and to nothing else.
@@ -229,7 +247,7 @@ Things worth knowing:
 ## Recovery key and backups
 
 - **The recovery key is the root of your identity.** It is shown once, at `init`, and the node does not keep it. From it the node derives your identity key and the key that encrypts backups, and keeps those two sealed in its store. Anyone who has the recovery key can read your backups; without it, nobody can restore one, including you. `recovery verify` checks what you wrote down against the node.
-- **Backups are written by themselves,** once a day, whenever a server process starts or has been running for a while, to the folder you picked. Each is one file, `pai-backup-<time>.paibak`: a one-line header and an encrypted stream. It holds every memory with its history and tombstones, the waiting proposals and forget requests, your agents and their grants, the audit log and the node's settings. It holds none of the node's keys and no client keys.
+- **Backups are written by themselves,** once a day, whenever a server process starts or has been running for a while, to the folder you picked. Each is one file, `pai-backup-<time>.paibak`: a one-line header and an encrypted stream. It holds every memory with its history and tombstones, the waiting proposals and forget requests, your agents and their grants, the audit log and the node's settings. It also holds the paired devices with their public keys and inbox ids, the stream positions and the node certificate, which is what lets devices stay paired after a restore. It holds no private keys of any kind, not the recovery key, and no client keys.
 - **Backups older than 30 days are deleted,** always keeping the newest, so anything you forget is gone from every backup within 30 days.
 - **To restore,** install the node on the new machine and run `restore FILE --home NEW_HOME`. It asks for the recovery key, checks it against the backup before decrypting anything (which also catches typos), and builds a new node. Your agents come back with their grants but without their client keys: give each a new one with `agent rotate-key` and paste it into that client's configuration. Then pick a backup folder again.
 - A node created before this feature has no identity: run `recovery setup` once to get its recovery key.
@@ -253,13 +271,13 @@ Things worth knowing:
 | §7.4 Pairing | Invitations by QR text and by 12-character code (Argon2id drop); a pairing inbox with its own key per invitation; requests checked by MAC and signature and by arrival time; one request per invitation; approval within what was asked; confirmation bound to the request; decline with a MAC; expiry |
 | §8 Inbox, node side | Envelopes in four lengths; signed stream messages; downlink (`snapshot` in parts, `upsert`, `tombstone`, `grant_update` with `purge`, `result`, `unpaired`); uplink (`propose`, `forget`, `ack`, `resync`) with ordering, buffering, the 24-hour gap rule and stored results; acknowledgement tracking |
 | §8.2 Relay profile | The eight requests, signed requests, the four envelope lengths, retention, drops handed out once, rate limits, `listen` as server-sent events |
-| §2.4, §12.1 Device profile | The SDK: pairing by all three paths, streams, starting streams again under a new node key, the cache rules, and what the product must delete from its own copies |
+| §2.4, §12.1 Device profile | The SDKs (TypeScript and Python): pairing by QR text, whether the device or its maker's app scans it, and by typed code; streams, starting streams again under a new node key, the cache rules, and what the product must delete from its own copies |
 
 ## What is not implemented
 
 Stated plainly, so nobody assumes otherwise. This node does **not** yet pass Core node conformance, and it announces no conformance profile.
 
-- **Not a conformance claim.** The behaviour tests here cover the Access, Forgetting, Inbox, Pairing and Portability areas of §12.2, but the protocol's own suite does not exist yet, so nothing has been checked against a second implementation. The node announces no conformance profile.
+- **Not a conformance claim.** The behaviour tests here cover the Access, Forgetting, Inbox, Pairing and Portability areas of §12.2, but the protocol's own suite does not exist yet. The node and the relay have not been checked against a second implementation of either. The Device profile has two here, in TypeScript and in Python, and they are checked against each other. The node announces no conformance profile.
 - **Key and relay changes.** A device's `key_update` is not accepted, the node cannot rotate its own keys, and the relay cannot be changed while devices are paired. (§7.6, §8.7)
 - **Device Passport.** The field is carried and ignored: no device is shown as verified. (§7.4)
 - **Limits of what the node can know about a device.** A copy counts as outstanding until the device acknowledges the message that withdrew it, and an unacknowledged state is sent again after 6 hours, a day, then every 3 days. A relay that withholds everything from a device, or a device that ignores the protocol, cannot be detected this way; and `unpaired` is sent once. (`SPEC-QUESTIONS.md` H24)

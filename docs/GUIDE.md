@@ -116,7 +116,7 @@ From then on:
 
 - **One backup a day, by itself.** Whenever the desktop app is open or an assistant is using the node, it checks and writes one if needed.
 - **Thirty days are kept.** Older backups are deleted, always keeping the newest. So anything you forget is gone from every backup within 30 days.
-- **Only the recovery key opens them.** A backup holds every memory with its history, your assistants and grants and the activity log, and no keys of any kind.
+- **Only the recovery key opens them.** A backup holds every memory with its history, your assistants and grants and the activity log, and, if you paired devices, what is needed to stay paired with them. It holds no private keys of any kind.
 
 At the bottom of the Backups page you can **check your recovery key**: type what you wrote down to make sure it is right. Do it once after creating the node. Capitals, hyphens and spaces do not matter; the letter O is read as zero, and the letters I and L as one.
 

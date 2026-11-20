@@ -2,7 +2,7 @@
 
 **What this is:** the design for how AI products connect to a PAI home node, as it stands now. It was proposed on 2026-11-20, accepted by the project owner the same day, and has since been built in part. Where the build or the spec changed the proposal, this document was changed with it: it describes what is, not what was first suggested.
 
-**Follows:** PAI Protocol 0.1, `pai-protocol` commit `b60ffbf`. Section numbers (§) refer to `spec/pai-spec-0.1.md`. The spec is the authority. Where this document and the spec disagree, the spec is right and this document has a mistake.
+**Follows:** PAI Protocol 0.1, `pai-protocol` commit `b60ffbf`. A section number written with § refers to `spec/pai-spec-0.1.md`. This document's own sections are called "section 3" and so on. The spec is the authority. Where this document and the spec disagree, the spec is right and this document has a mistake.
 
 **Related:** [`INTEGRATING.md`](INTEGRATING.md) is the guide for makers. [`SPEC-QUESTIONS.md`](../SPEC-QUESTIONS.md) section H holds the questions this work raised for the spec, and their status.
 
@@ -11,8 +11,8 @@
 - The home node runs on the owner's PC or Mac. Three kinds of AI connect to it: apps on the same computer (class A), hardware that reaches the internet through its maker's phone app (class D), and hardware that talks straight to its maker's cloud (class E).
 - Class A uses local MCP over stdio.
 - Classes D and E use the **encrypted inbox** (§8): the node and each device have an inbox on a relay, and both sides only make outgoing HTTPS requests. No path across the home network is needed, and nothing has to be opened on the home router.
-- The spec says how a device pairs and talks. It does not say where, inside a maker's product, the PAI end point lives. Since almost all AI hardware runs its AI in the maker's cloud, that is the main design choice. There are three placements (§3); the maker's cloud is the default for products whose AI is in the cloud.
-- An AI app on a second computer connects through the same inbox, by way of a local bridge (§7). It is not built yet.
+- The spec says how a device pairs and talks. It does not say where, inside a maker's product, the PAI end point lives. Since almost all AI hardware runs its AI in the maker's cloud, that is the main design choice. There are three placements (section 3); the maker's cloud is the default for products whose AI is in the cloud.
+- An AI app on a second computer connects through the same inbox, by way of a local bridge (section 7). It is not built yet.
 
 **What exists** (all in this repository):
 
@@ -99,7 +99,7 @@ The flows below use the cloud placement. The app and hardware placements are the
 1. In the PAI app the owner chooses "Add a device". The node creates an invitation with its own one-time pairing inbox and shows a QR code, valid for 10 minutes. On request it shows a 12-character code instead, as a second, separate invitation.
 2. In the maker's app the owner, signed in to their maker account, scans the QR code or types the code. The app hands it to the maker's cloud.
 3. The cloud generates a key pair and an inbox for this user alone, and posts a `pair_request` to the pairing inbox. The request lists the access it asks for, and is bound to the invitation by a MAC under the invitation's secret.
-4. The node takes the first valid request and deletes the pairing inbox: an invitation is good for one request. The PAI app shows the owner the name, maker and model, the access asked for, and the notice of §3.2.
+4. The node takes the first valid request and deletes the pairing inbox: an invitation is good for one request. The PAI app shows the owner the name, maker and model, the access asked for, and the notice of section 3.2.
 5. The owner approves all, some or none of what was asked, never more. The node posts `pair_confirm`, which names the request it answers, followed by a `snapshot` of what the cloud may read. If the owner declines, or does not answer within 24 hours, the node posts `pair_decline`.
 6. The cloud checks the confirmation: the identity key signed the node certificate, the identity is the one the invitation named, the node key signed the confirmation, and it answers this request. It stores the user's identity key. From here on it trusts that key, not the machine.
 
@@ -107,7 +107,7 @@ The flows below use the cloud placement. The app and hardware placements are the
 
 **Writing.** When the maker's model decides something is worth keeping, the cloud posts a `propose` message. The node runs the same write validation as for an agent and answers with a `result`: accepted, pending or quarantined, or an error. Pending items wait in the node's review queue, because a device cannot ask the owner in the conversation.
 
-**Forgetting.** When the owner forgets a memory, the node sends a `tombstone`. The cloud deletes every copy it keeps and acknowledges. The node counts a copy as outstanding until that acknowledgement arrives, and shows the owner on how many devices a deletion is confirmed.
+**Forgetting.** When the owner forgets a memory, the node sends a `tombstone`. The cloud deletes every copy it keeps and acknowledges. The node counts a copy as outstanding until that acknowledgement arrives, and shows the owner, for each device, how many deletions it has not confirmed yet.
 
 **When something is lost.** A device that has not acknowledged what it was sent gets the whole state again as a snapshot, after 6 hours, then a day, then every 3 days. This covers a message the relay lost when nothing followed it. It does not cover a relay that withholds everything (H24).
 
@@ -189,6 +189,6 @@ These are also in the README, with the spec questions they belong to.
 
 ## 10. Decisions
 
-Taken by the project owner on 2026-11-20: the three placements with the cloud as default; the rules of §3.1; the notice of §3.2; building steps 1 to 5; passing the spec questions to the protocol's maintainers. On 2026-11-21: the order Python SDK, then phone SDKs, then the C SDK.
+Taken by the project owner on 2026-11-20: the three placements with the cloud as default; the rules of section 3.1; the notice of section 3.2; building steps 1 to 5; passing the spec questions to the protocol's maintainers. On 2026-11-21: the order Python SDK, then phone SDKs, then the C SDK.
 
-Open with the project owner: saving without saying so on devices (§3.3, H13); who operates the default relay, on which host and domain.
+Open with the project owner: saving without saying so on devices (section 3.3, H13); who operates the default relay, on which host and domain.
