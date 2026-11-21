@@ -7,12 +7,24 @@ contract described on DeviceStorage.
 """
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 from typing import Any
 
 from .device import StaleStateError
+
+try:  # POSIX
+    import fcntl
+
+    def _lock(fd: int) -> None:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+
+except ImportError:  # Windows
+    import msvcrt
+
+    def _lock(fd: int) -> None:
+        # Blocks, retrying for about ten seconds, then raises OSError.
+        msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
 
 
 class FileStorage:
@@ -40,7 +52,7 @@ class FileStorage:
         text = json.dumps(state, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         lock = os.open(f"{self._path}.lock", os.O_WRONLY | os.O_CREAT, 0o600)
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            _lock(lock)
             stored = self.load()
             if stored is not None and state.get("rev", 0) != stored.get("rev", 0) + 1:
                 raise StaleStateError()
@@ -57,10 +69,15 @@ class FileStorage:
                 os.close(fd)
             os.chmod(temp, 0o600)
             os.replace(temp, self._path)
-            # The rename itself is made durable too.
-            directory = os.open(folder, os.O_RDONLY)
+            # The rename itself is made durable too, where the system lets a folder be synced.
+            try:
+                directory = os.open(folder, os.O_RDONLY)
+            except OSError:
+                return
             try:
                 os.fsync(directory)
+            except OSError:
+                pass
             finally:
                 os.close(directory)
         finally:

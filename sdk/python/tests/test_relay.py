@@ -89,6 +89,32 @@ class Misbehaviour(unittest.TestCase):
         self.assertEqual(error.status, 0)
         self.assertLess(time.monotonic() - started, 3.0, "each byte did not start the clock again")
 
+    def test_the_time_spent_connecting_counts_against_the_same_deadline(self):
+        def trickle(connection, _):
+            connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n")
+            for _ in range(100):
+                connection.sendall(b" ")
+                time.sleep(0.1)
+
+        client = self.client(trickle, timeout=0.5)
+        connect = client._connect
+
+        def slow_connect(deadline):
+            time.sleep(0.8)  # as when the first address a name resolves to does not answer
+            return connect(time.monotonic() + 5)
+
+        client._connect = slow_connect
+        started = time.monotonic()
+        self.assertEqual(self.failure(lambda: client.fetch_messages(INBOX, self.key())).status, 0)
+        self.assertLess(time.monotonic() - started, 2.5)
+
+    def test_answers_nobody_reads_may_be_of_any_size(self):
+        client = self.client(lambda connection, _: connection.sendall(http(200, b"x" * 100_000)))
+        client.ack(INBOX, self.key(), ["m1"])
+        pk, sk = crypto.new_signing_key()
+        client = self.client(lambda connection, _: connection.sendall(http(201, b"x" * 100_000)))
+        client.create_inbox(INBOX, pk, sk)
+
     def test_a_server_that_never_answers(self):
         client = self.client(lambda connection, _: time.sleep(5), timeout=0.5)
         started = time.monotonic()

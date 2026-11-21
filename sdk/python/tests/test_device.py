@@ -132,14 +132,67 @@ class Pairing(Bench):
 
     def test_keeps_its_keys_when_it_cannot_tell_whether_the_request_arrived(self):
         invitation = self.node.invite()
-        self.relay.down = True
+        # The request reaches the relay, and the relay's answer does not reach the device.
+        self.relay.failing = {"deliver_lost_answer": 0}
         with self.assertRaises(RelayError):
-            self.device.pair([], invitation=invitation)
+            self.device.pair([{"category": "goal.*", "actions": ["read"]}], invitation=invitation)
+        self.relay.failing = {}
         self.assertEqual(self.device.status, "waiting")
         self.assertIsNotNone(self.storage.load().get("keys"))
-        self.relay.down = False
+        # It did arrive: the owner approves, and the device, which kept its keys, can read the answer.
+        self.node.take_request()
+        self.node.confirm([{"category": "goal.fitness", "actions": ["read"], "max_sensitivity": "low"}])
+        self.assertEqual(self.types(self.sync()), ["paired"])
+
+    def test_a_request_that_was_never_sent_leaves_nothing_waiting(self):
+        invitation = self.node.invite()
+        for failing in ({"create_inbox": 0}, {"create_inbox": 503}):
+            self.relay.failing = failing
+            with self.assertRaises(RelayError):
+                self.device.pair([], invitation=invitation)
+            self.assertEqual(self.device.status, "unpaired", failing)
+            self.assertIsNone(self.storage.load().get("keys"), failing)
+        self.relay.failing = {}
+        self.assertEqual(self.relay.inboxes[self.node.pair_inbox], [], "nothing reached the node")
+        self.device.pair([], invitation=invitation)
+        self.assertEqual(self.device.status, "waiting")
+
+    def test_an_answer_that_waited_longer_than_a_day_is_still_found(self):
+        self.device.pair([{"category": "goal.*", "actions": ["read"]}], invitation=self.node.invite())
+        self.node.take_request()
+        self.node.confirm([{"category": "goal.fitness", "actions": ["read"], "max_sensitivity": "low"}])
+        # The owner approved within the hour. The service next syncs a day later.
         self.clock += DAY + MINUTE
-        self.assertIn({"type": "declined", "reason": "timeout"}, self.sync())
+        self.assertEqual(self.types(self.sync()), ["paired"])
+        self.assertEqual(self.device.status, "paired")
+
+    def test_gives_up_after_a_day_only_once_the_inbox_was_read_and_held_no_answer(self):
+        self.device.pair([], invitation=self.node.invite())
+        inbox = self.storage.load()["inbox"]
+        self.clock += DAY + MINUTE
+        # The relay cannot be reached: nothing can be said about an answer, so the wait goes on.
+        self.relay.down = True
+        result = self.device.sync()
+        self.assertEqual((result["problem"], result["events"], self.device.status), ("unreachable", [], "waiting"))
+        self.relay.down = False
+        self.assertEqual(self.sync(), [{"type": "declined", "reason": "timeout"}])
+        self.assertEqual(self.device.status, "unpaired")
+        self.assertIsNone(self.storage.load().get("keys"))
+        self.assertNotIn(inbox, self.relay.inboxes, "the inbox nobody will read again is removed")
+
+    def test_unpair_returns_what_is_left_to_handle(self):
+        # Waiting for an answer: there is nothing from this user to delete.
+        self.device.pair([], invitation=self.node.invite())
+        result = self.device.unpair()
+        self.assertEqual((result["events"], result["problem"], self.device.status), ([], None, "unpaired"))
+        # Paired: the instruction to delete everything is the last thing the product is given.
+        self.pair(memories=[memory(M1, "goal.fitness", "Runs.")])
+        result = self.device.unpair()
+        self.assertEqual(result["events"], [{"type": "purge", "ids": "all", "reason": "unpaired"}, {"type": "unpaired"}])
+        self.assertEqual(self.device.memories(), [])
+        self.assertIsNone(self.storage.load().get("keys"))
+        self.device.handled(result["token"])
+        self.assertEqual(self.device.sync()["events"], [])
         self.assertEqual(self.device.status, "unpaired")
 
     def test_refuses_an_expired_or_damaged_invitation_and_a_relay_inside_a_network(self):
@@ -323,7 +376,34 @@ class EventsAndRequests(Bench):
         self.assertEqual(result["problem"], "unreachable")
         self.assertEqual(result["events"], [{"type": "purge", "ids": [M1], "reason": "grant"}])
 
-    def test_reading_the_cache_does_not_wait_for_the_relay(self):
+    def test_a_memory_that_ran_out_is_not_handed_out_as_new_when_the_sync_stops_half_way(self):
+        self.pair()
+        self.node.send("upsert", {"memories": [memory(M1, "goal.fitness", "Runs.", valid_until="2026-11-01T00:00:00Z"), memory(M2, "goal.other", "Reads.")]})
+        # The message is fetched and applied, and then the relay stops answering.
+        self.relay.failing = {"ack": 429}
+        result = self.device.sync()
+        self.assertEqual(result["problem"], "relay_429")
+        upserts = [e for e in result["events"] if e["type"] == "upsert"]
+        self.assertEqual([[m["id"] for m in e["memories"]] for e in upserts], [[M2]], "the expired one is not among them")
+        self.assertEqual([m["id"] for m in self.device.memories()], [M2])
+
+    def test_stops_fetching_while_too_much_waits_to_be_handled(self):
+        self.pair()
+        ids = [f"mem_{i:026d}" for i in range(1800)]
+        for _ in range(112):
+            self.node.send("tombstone", {"ids": ids})
+        first = self.device.sync()
+        self.assertIsNone(first["problem"])
+        waiting = len(self.relay.inboxes[self.storage.load()["inbox"]])
+        self.node.send("upsert", {"memories": [memory(M1, "goal.fitness", "Runs.")]})
+        second = self.device.sync()
+        self.assertEqual(second["problem"], "events_not_handled")
+        self.assertEqual(len(self.relay.inboxes[self.storage.load()["inbox"]]), waiting + 1, "nothing more was fetched")
+        self.assertEqual(self.device.memories(), [])
+        self.device.handled(second["token"])
+        self.assertEqual(self.types(self.sync()), ["upsert"])
+
+    def test_reading_the_cache_does_not_wait_for_the_relay_or_the_storage(self):
         self.pair(memories=[memory(M1, "goal.fitness", "Runs.")])
         entered, release = threading.Event(), threading.Event()
         fetch = self.relay.fetch_messages
@@ -342,6 +422,27 @@ class EventsAndRequests(Bench):
         self.assertIn("Runs.", self.device.context())
         self.assertEqual(self.device.status, "paired")
         self.assertLess(time.monotonic() - started, 1.0, "reads returned while the relay call was still open")
+        release.set()
+        worker.join(10)
+        self.assertFalse(worker.is_alive())
+        # The same while the storage is slow: a storage may be a database on the network.
+        self.relay.fetch_messages = fetch
+        entered.clear()
+        release.clear()
+        save = self.storage.save
+
+        def slow_save(state):
+            entered.set()
+            release.wait(10)
+            save(state)
+
+        self.storage.save = slow_save
+        worker = threading.Thread(target=self.device.sync)
+        worker.start()
+        self.assertTrue(entered.wait(5))
+        started = time.monotonic()
+        self.assertEqual(len(self.device.memories()), 1)
+        self.assertLess(time.monotonic() - started, 1.0, "reads returned while the save was still under way")
         release.set()
         worker.join(10)
         self.assertFalse(worker.is_alive())

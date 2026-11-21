@@ -46,6 +46,8 @@ export const DEVICE_LIMITS = {
   snapshotParts: 512,
   /** With this many events waiting for the product to confirm, sync() fetches nothing more until it has. */
   pendingEvents: 20_000,
+  /** The same, counted in memory ids those events name: one event can name many. */
+  pendingIds: 200_000,
 } as const;
 
 export class DeviceError extends Error {}
@@ -457,14 +459,20 @@ export class PaiDevice {
         if (!(err instanceof DeviceError)) this.state = before;
         throw err;
       }
+      this.inboxReady = false;
+      let sent = false;
       try {
         await client.createInbox(inbox, sign);
+        this.inboxReady = true;
+        sent = true;
         await client.deliver(invite.inbox, sealEnvelope(JSON.stringify(request), fromB64u(invite.node_enc_pk)));
       } catch (err) {
-        // The relay refused: nothing was accepted, so go back to how things were. If it merely could
-        // not be reached, the request may still have arrived; the device then stays in the waiting
-        // state, and a later sync() finds the answer or gives up after a day.
-        if (err instanceof RelayError && err.status >= 400 && err.status < 500) {
+        // Go back to how things were if nothing can have been accepted: the relay refused, or the request
+        // was never sent because the inbox could not be made. If the request went out and the relay merely
+        // did not answer, it may have arrived; the device then stays in the waiting state, and a later
+        // sync() finds the answer or gives up after a day.
+        if (err instanceof RelayError && ((err.status >= 400 && err.status < 500) || !sent)) {
+          this.inboxReady = false;
           // What was there before becomes the next revision after the one just stored.
           before.rev = this.state.rev;
           this.state = before;
@@ -474,7 +482,6 @@ export class PaiDevice {
         }
         throw err;
       }
-      this.inboxReady = true;
     });
   }
 
@@ -496,7 +503,15 @@ export class PaiDevice {
     this.inboxReady = false;
   }
 
-  /** The stored events as the product receives them. A received memory that has since been deleted again is left out. */
+  private tooManyPending(): boolean {
+    const events = this.state.events;
+    if (events.length >= DEVICE_LIMITS.pendingEvents) return true;
+    let ids = 0;
+    for (const e of events) if ('ids' in e && Array.isArray(e.ids)) ids += e.ids.length;
+    return ids >= DEVICE_LIMITS.pendingIds;
+  }
+
+  /** The stored events as the product receives them. */
   private pending(problem?: string): SyncResult {
     const events: DeviceEvent[] = [];
     for (const e of this.state.events) {
@@ -504,7 +519,11 @@ export class PaiDevice {
         events.push(structuredClone(e));
         continue;
       }
-      const memories = e.ids.map((id) => this.state.cache[id]).filter((m) => m !== undefined).map((m) => structuredClone(m));
+      // A received memory that has since been deleted again is left out, and so is one that may no longer
+      // be used: the purge for it follows, and the product must not store it in between.
+      const now = this.now();
+      const grants = this.state.paired?.grants ?? [];
+      const memories = e.ids.map((id) => this.state.cache[id]).filter((m) => m !== undefined && !isExpired(m, now) && this.mayCache(m, grants)).map((m) => structuredClone(m));
       if (memories.length > 0) events.push({ type: 'upsert', memories });
     }
     return { events, token: (this.state.events_done ?? 0) + this.state.events.length, ...(problem !== undefined && { problem }) };
@@ -618,7 +637,7 @@ export class PaiDevice {
       await this.save();
       if (!this.state.keys) return this.pending();
       // A product that does not confirm events gets no new ones: nothing is fetched, so nothing piles up here.
-      if (this.state.events.length >= DEVICE_LIMITS.pendingEvents) return this.pending('events_not_handled');
+      if (this.tooManyPending()) return this.pending('events_not_handled');
       const client = this.relay(normalizeRelayUrl(relayUrl));
       const sign = { publicKey: fromB64u(keys.sign_pk), privateKey: fromB64u(keys.sign_sk) };
       try {
@@ -627,9 +646,13 @@ export class PaiDevice {
           await client.createInbox(inbox, sign);
           this.inboxReady = true;
         }
+        let drained = false;
         for (let page = 0; page < DEVICE_LIMITS.pagesPerSync; page++) {
           const { messages } = await client.fetchMessages(inbox, sign.privateKey, { limit: 20 });
-          if (messages.length === 0) break;
+          if (messages.length === 0) {
+            drained = true;
+            break;
+          }
           for (const m of messages) {
             try {
               this.handle(m.envelope);
@@ -646,7 +669,20 @@ export class PaiDevice {
             return this.pending();
           }
           await client.ack(inbox, sign.privateKey, messages.map((m) => m.msg_id));
-          if (messages.length < 20) break;
+          if (messages.length < 20) {
+            drained = true;
+            break;
+          }
+        }
+        // Only now, with the inbox read to its end, can it be said that no answer came (spec 7.4).
+        const pairing = this.state.pairing;
+        if (drained && pairing && this.now() - pairing.started_ms > DEVICE_LIMITS.pairingWaitMs) {
+          this.state.events.push({ type: 'declined', reason: 'timeout' });
+          this.state = this.blank();
+          this.inboxReady = false;
+          await this.save();
+          await client.deleteInbox(inbox, sign.privateKey).catch(ignoreRelayTrouble);
+          return this.pending();
         }
         this.housekeeping();
         await this.save();
@@ -663,17 +699,11 @@ export class PaiDevice {
     });
   }
 
-  /** Drops what time has ended: a pairing nobody answered, memories past their valid_until, memories under a grant that ran out. */
+  /** Drops what time has ended: memories past their valid_until, and memories under a grant that ran out. */
   private expire(): void {
     const now = this.now();
     const st = this.state;
     const events = st.events;
-    if (st.pairing && now - st.pairing.started_ms > DEVICE_LIMITS.pairingWaitMs) {
-      events.push({ type: 'declined', reason: 'timeout' });
-      this.state = this.blank();
-      this.inboxReady = false;
-      return;
-    }
     if (!st.paired) return;
     // Rule 2: a memory past its valid_until is not used, and is removed here.
     const expired = Object.values(st.cache).filter((m) => isExpired(m, now)).map((m) => m.id);

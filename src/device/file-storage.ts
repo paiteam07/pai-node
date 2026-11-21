@@ -1,8 +1,45 @@
 // Device state in one file, for the simulated device and for trying things out.
 // The file holds private keys. A product keeps them in its own key store.
-import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { type DeviceState, type DeviceStorage, StaleStateError } from './device.ts';
+
+const LOCK_WAIT_MS = 10_000;
+/** A lock file older than this was left by a process that died while saving. */
+const LOCK_STALE_MS = 30_000;
+
+function sleep(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
+ * Runs `fn` as the only process saving this file: a lock file beside it is created, which fails if it
+ * is already there. Without it two processes could both read revision n and both write n + 1.
+ */
+function locked<T>(path: string, fn: () => T): T {
+  const lock = `${path}.lock`;
+  const started = Date.now();
+  for (;;) {
+    try {
+      closeSync(openSync(lock, 'wx', 0o600));
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      try {
+        if (Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS) unlinkSync(lock);
+      } catch { /* the other process has just finished */ }
+      if (Date.now() - started > LOCK_WAIT_MS) throw new Error('The device state file is locked by another process.');
+      sleep(5);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      unlinkSync(lock);
+    } catch { /* already gone */ }
+  }
+}
 
 export class FileStorage implements DeviceStorage {
   private readonly path: string;
@@ -19,6 +56,10 @@ export class FileStorage implements DeviceStorage {
   async save(state: DeviceState): Promise<void> {
     // The folder is made if it is not there, for the owner of the process only.
     mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
+    locked(this.path, () => this.write(state));
+  }
+
+  private write(state: DeviceState): void {
     // Only the next revision may replace what is stored: an instance working from an older copy is refused.
     if (existsSync(this.path)) {
       const stored = JSON.parse(readFileSync(this.path, 'utf8')) as DeviceState;
@@ -36,5 +77,14 @@ export class FileStorage implements DeviceStorage {
     }
     chmodSync(temp, 0o600);
     renameSync(temp, this.path);
+    // The rename itself is made durable too, where the system lets a folder be synced.
+    try {
+      const dir = openSync(dirname(this.path), 'r');
+      try {
+        fsyncSync(dir);
+      } finally {
+        closeSync(dir);
+      }
+    } catch { /* not on this system */ }
   }
 }

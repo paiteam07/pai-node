@@ -37,12 +37,12 @@ text_for_the_prompt = device.context()
 |---|---|
 | `PaiDevice(storage, kind=, device_category=, maker=, model=, name=, ...)` | Opens the end point for one user with the state the storage holds |
 | `pair(request, invitation=)` or `pair(request, code=, relay=)` | Answers an invitation and sends the pairing request |
-| `sync()` | Fetches, checks, applies and sends. Returns `{"events": [...], "token": n, "problem": None or text}` |
+| `sync()` | Fetches, checks, applies and sends. Returns `{"events": [...], "token": n, "problem": None or text}` (the key `problem` is always there; the TypeScript SDK leaves it out when there is none) |
 | `handled(token)` | Confirms that the product acted on the events of the result that carried this token, and on no others |
 | `memories()`, `search(query, limit)`, `context(limit=, categories=)` | Read the cache |
 | `propose(list)`, `forget(id=)` or `forget(slot=)` | Send a request. The answer comes as a `result` event |
 | `status`, `device_id`, `grants` | `"unpaired"`, `"waiting"` or `"paired"`; the id and access once paired |
-| `unpair()` | Forgets the pairing, the keys and the cache on this side. Returns what `sync()` returns, ending with the instruction to delete everything |
+| `unpair()` | Forgets the pairing, the keys and the cache on this side. Returns what `sync()` returns; if the end point was paired, the events end with the instruction to delete everything |
 
 The calls are synchronous and may be made from several threads. Calls that talk to the relay run one at a time; `memories()`, `search()`, `context()` and the properties do not wait for them. In an `asyncio` service, run the calls with `asyncio.to_thread`.
 
@@ -57,7 +57,7 @@ Options of the constructor:
 | `dev_map` | A relay under test on a loopback address: `parse_dev_map(os.environ["PAI_RELAY_DEV_MAP"])` |
 | `now` | A clock in milliseconds, for tests |
 
-Storage is any object with `load()` and `save(state)`. `save` must be durable when it returns, and must raise `StaleStateError` unless `state["rev"]` is exactly one above the `rev` of what is stored: there is one live instance per stored state, and this check is what stops a second one from writing an old cache back. The guide's section 9 explains both rules. `FileStorage` writes one file, readable only by its owner, forced to disk before it replaces the old one, and checks the revision under a file lock (POSIX only). `MemoryStorage` is for tests. The state holds private keys.
+Storage is any object with `load()` and `save(state)`. `save` must be durable when it returns, and must raise `StaleStateError` unless `state["rev"]` is exactly one above the `rev` of what is stored: there is one live instance per stored state, and this check is what stops a second one from writing an old cache back. The guide's section 9 explains both rules. `FileStorage` writes one file, readable only by its owner, forced to disk before it replaces the old one, and checks the revision under a file lock (`flock`; on Windows a byte-range lock, which has not been tested). `MemoryStorage` is for tests. The state holds private keys.
 
 ## How it is checked
 

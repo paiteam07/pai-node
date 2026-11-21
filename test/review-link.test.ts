@@ -1,9 +1,14 @@
 // Regression tests for what an independent review of the link, the relay and the device SDK found (2026-11-20).
 // Each test names the defect it guards against.
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { existsSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { b64u, blake2b, fromB64u, randomBytes } from '../src/crypto.ts';
 import { type DeviceState, type DeviceStorage, MemoryStorage, PaiDevice } from '../src/device/device.ts';
+import { FileStorage } from '../src/device/file-storage.ts';
 import { cleanLabel, cleanText, LINK_LIMITS, pairingNotice } from '../src/link/link.ts';
 import { addressKey } from '../src/relay/server.ts';
 import { newInboxId } from '../src/wire/base32.ts';
@@ -15,6 +20,8 @@ import { isPublicRelayHost, normalizeRelayUrl, RelayClient, RelayError } from '.
 import { newEncryptionKeyPair, newSigningKeyPair, signObject, usableEncryptionKey, verifyObject } from '../src/wire/signed.ts';
 import { DAY, HOUR, MINUTE, rw } from './helpers.ts';
 import { eventsOf, GLASSES, linkBench, type LinkBench, type TestDevice } from './link-helpers.ts';
+
+const BLANK: DeviceState = { format: 'pai-device-state', v: 1, down_last: 0, down_buffer: [], acked: 0, up_seq: 0, queue: [], cache: {}, events: [] };
 
 async function stateOf(d: TestDevice): Promise<DeviceState> {
   return (await d.storage.load()) as DeviceState;
@@ -417,6 +424,37 @@ describe('review: relay client', () => {
   });
 });
 
+describe('review: file storage', () => {
+  it('of several processes saving at once, exactly one wins each revision', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pai-fs-'));
+    try {
+      const path = join(dir, 'deep', 'state.json');
+      const storage = new FileStorage(path);
+      await storage.save({ ...BLANK, rev: 1 });
+      const script = `import { FileStorage } from ${JSON.stringify(new URL('../src/device/file-storage.ts', import.meta.url).href)};
+        const [path, rev, name] = process.argv.slice(-3);
+        const state = { format: 'pai-device-state', v: 1, down_last: 0, down_buffer: [], acked: 0, up_seq: 0, queue: [], cache: {}, events: [], rev: Number(rev), by: name };
+        await new FileStorage(path).save(state).then(() => process.stdout.write('won'), (e) => process.stdout.write(e.constructor.name));`;
+      for (let rev = 2; rev < 6; rev++) {
+        const runs = await Promise.all([0, 1, 2, 3].map((i) => new Promise<string>((resolve) => {
+          execFile(process.execPath, ['--input-type=module', '-e', script, path, String(rev), `w${i}`], (_err, stdout) => resolve(stdout));
+        })));
+        assert.deepEqual(runs.filter((r) => r === 'won').length, 1, `revision ${rev}: ${runs.join(',')}`);
+        assert.ok(runs.every((r) => r === 'won' || r === 'StaleStateError'), runs.join(','));
+        assert.equal((await storage.load())?.rev, rev);
+      }
+      assert.equal(existsSync(`${path}.lock`), false);
+      // A lock left by a process that died is cleared, not waited for forever.
+      writeFileSync(`${path}.lock`, '');
+      utimesSync(`${path}.lock`, new Date(Date.now() - 60_000), new Date(Date.now() - 60_000));
+      await storage.save({ ...BLANK, rev: 6 });
+      assert.equal((await storage.load())?.rev, 6);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('review: both device SDKs', () => {
   let b: LinkBench;
   before(async () => { b = await linkBench(); });
@@ -458,6 +496,73 @@ describe('review: both device SDKs', () => {
     assert.equal(late.device.status, 'waiting');
     b.link.decline(invite.id);
     b.link.decline(again.id);
+    await b.tick();
+  });
+
+  it('an answer that waited longer than a day is still found', async () => {
+    const d = await b.newDevice();
+    const invite = b.link.createInvite('qr');
+    await b.tick();
+    await d.device.pair({ invitation: b.link.presentation(b.link.getInvite(invite.id)!).qr!, request: [{ category: 'goal.*', actions: ['read'] }] });
+    await b.tick();
+    const principal = b.link.approve(invite.id, { grants: [{ category: 'goal.*', actions: ['read'] }] });
+    await b.tick();
+    // The owner approved at once. The service next syncs more than a day later.
+    b.t.advance(24 * 3600_000 + 60_000);
+    assert.deepEqual((await d.sync()).map((e) => e.type).slice(0, 1), ['paired']);
+    assert.equal(d.device.status, 'paired');
+    b.link.unpair(principal.id);
+    await b.tick();
+  });
+
+  it('gives up on a pairing only once the inbox was read and held no answer', async () => {
+    const d = await b.newDevice();
+    const invite = b.link.createInvite('qr');
+    await b.tick();
+    await d.device.pair({ invitation: b.link.presentation(b.link.getInvite(invite.id)!).qr!, request: [] });
+    b.t.advance(24 * 3600_000 + 60_000);
+    b.net.down = true;
+    const blind = await d.device.sync();
+    b.net.down = false;
+    assert.deepEqual([blind.problem, blind.events, d.device.status], ['unreachable', [], 'waiting']);
+    assert.deepEqual(await d.sync(), [{ type: 'declined', reason: 'timeout' }]);
+    assert.equal(d.device.status, 'unpaired');
+    assert.equal(((await d.storage.load()) as DeviceState).keys, undefined);
+    await b.tick();
+  });
+
+  it('a request that was never sent leaves nothing waiting', async () => {
+    const d = await b.newDevice();
+    const invite = b.link.createInvite('qr');
+    await b.tick();
+    b.net.down = true;
+    await assert.rejects(d.device.pair({ invitation: b.link.presentation(b.link.getInvite(invite.id)!).qr!, request: [] }), RelayError);
+    b.net.down = false;
+    assert.equal(d.device.status, 'unpaired');
+    assert.equal(((await d.storage.load()) as DeviceState).keys, undefined);
+    b.link.cancelInvite(invite.id);
+    await b.tick();
+  });
+
+  it('a memory that ran out is not handed out as new', async () => {
+    const d = await b.pair([{ category: 'interest.*', actions: ['read'] }]);
+    const soon = new Date(b.t.now() + 60_000).toISOString();
+    const brief = b.t.owner.addMemory({ category: 'interest.today', content: 'Wants ramen tonight.', valid_until: soon });
+    const lasting = b.t.owner.addMemory({ category: 'interest.food', content: 'Likes ramen.' });
+    await b.tick();
+    // It reaches the device while still good, and the product does not confirm it before it runs out.
+    const first = await d.device.sync();
+    assert.equal(first.events.filter((e) => e.type === 'upsert').flatMap((e) => (e.type === 'upsert' ? e.memories : [])).length, 2);
+    b.t.advance(120_000);
+    b.net.down = true;
+    const later = await d.device.sync();
+    b.net.down = false;
+    const handedOut = later.events.flatMap((e) => (e.type === 'upsert' ? e.memories.map((m) => m.id) : []));
+    assert.deepEqual(handedOut, [lasting.id]);
+    assert.ok(later.events.some((e) => e.type === 'purge' && e.reason === 'expired' && e.ids.includes(brief.id)));
+    await d.device.handled(later.token);
+    b.t.owner.forget(lasting.id);
+    b.link.unpair(d.principal.id);
     await b.tick();
   });
 

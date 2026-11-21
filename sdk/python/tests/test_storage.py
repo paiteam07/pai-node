@@ -34,6 +34,40 @@ class Files(unittest.TestCase):
         second.save({"rev": 3})
         self.assertEqual(first.load(), {"rev": 3})
 
+    def test_of_two_writers_at_once_exactly_one_wins_each_revision(self):
+        import threading
+        FileStorage(self.path).save({"rev": 1, "by": "start"})
+        for rev in range(2, 42):
+            outcomes = []
+            barrier = threading.Barrier(4)
+
+            def write(name, rev=rev, outcomes=outcomes, barrier=barrier):
+                barrier.wait()
+                try:
+                    FileStorage(self.path).save({"rev": rev, "by": name})
+                    outcomes.append(name)
+                except StaleStateError:
+                    pass
+
+            threads = [threading.Thread(target=write, args=(f"w{i}",)) for i in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(len(outcomes), 1, f"revision {rev}")
+            self.assertEqual(FileStorage(self.path).load(), {"rev": rev, "by": outcomes[0]})
+
+    def test_a_save_that_fails_while_writing_leaves_the_old_state_whole(self):
+        from unittest import mock
+        storage = FileStorage(self.path)
+        storage.save({"rev": 1, "keep": True})
+        for broken in ("os.fsync", "os.replace"):
+            with mock.patch(broken, side_effect=OSError("disk full")), self.assertRaises(OSError):
+                storage.save({"rev": 2})
+            self.assertEqual(storage.load(), {"rev": 1, "keep": True}, broken)
+        storage.save({"rev": 2})
+        self.assertEqual(storage.load(), {"rev": 2})
+
     def test_a_refused_or_failed_save_leaves_the_old_state_whole(self):
         storage = FileStorage(self.path)
         storage.save({"rev": 1, "keep": True})

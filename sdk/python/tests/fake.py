@@ -24,13 +24,18 @@ class FakeRelay:
         self.counter = 0
         self.down = False
         self.drops = {}
+        #: Calls that fail although the relay is up: a name such as "deliver" mapped to an HTTP status (0: no answer).
+        self.failing = {}
 
-    def _check(self):
+    def _check(self, call=None):
         if self.down:
             raise RelayError(0, "The relay could not be reached.")
+        if call in self.failing:
+            status = self.failing[call]
+            raise RelayError(status, "The relay could not be reached." if status == 0 else f"The relay answered {status}.")
 
     def create_inbox(self, inbox_id, sign_pk, sign_sk):
-        self._check()
+        self._check("create_inbox")
         self.inboxes.setdefault(inbox_id, [])
 
     def delete_inbox(self, inbox_id, sign_sk):
@@ -38,10 +43,15 @@ class FakeRelay:
         self.inboxes.pop(inbox_id, None)
 
     def deliver(self, inbox_id, envelope):
-        self._check()
-        if inbox_id not in self.inboxes:
+        if inbox_id not in self.inboxes and not self.down:
             raise RelayError(404, "The relay answered 404.")
         self.counter += 1
+        if "deliver_lost_answer" in self.failing:
+            # The envelope arrives, and the answer to the sender does not.
+            self.inboxes[inbox_id].append((f"rm_{self.counter}", envelope))
+        self._check("deliver")
+        if "deliver_lost_answer" in self.failing:
+            raise RelayError(0, "The relay could not be reached.")
         self.inboxes[inbox_id].append((f"rm_{self.counter}", envelope))
         return f"rm_{self.counter}"
 
@@ -52,7 +62,7 @@ class FakeRelay:
         return list(self.inboxes[inbox_id][:limit])
 
     def ack(self, inbox_id, sign_sk, msg_ids):
-        self._check()
+        self._check("ack")
         self.inboxes[inbox_id] = [m for m in self.inboxes.get(inbox_id, []) if m[0] not in msg_ids]
 
     def get_drop(self, lookup_id):

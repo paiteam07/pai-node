@@ -146,7 +146,7 @@ For the typed code the SDK has to know which relay holds the invitation. The pro
 |---|---|
 | `paired` | Approved. The event carries your id and the grants you were given. The first memories arrive in the same or the next sync. |
 | `declined`, reason `owner` | The node declined: the person said no, or did not answer within 24 hours. |
-| `declined`, reason `timeout` | Nothing came back from the node within 24 hours, not even a decline. |
+| `declined`, reason `timeout` | 24 hours have passed and your inbox, read to its end, held neither a confirmation nor a decline. While the relay cannot be reached the end point stays `waiting`: an answer may be there. |
 
 **Errors from `pair`**, to show the person:
 
@@ -176,7 +176,7 @@ The token is what makes this safe when two parts of your service sync the same u
 | `unreachable` | The relay could not be reached, answered too slowly, or sent something unusable. | Call `sync()` again later. |
 | `relay_429` | The relay asked you to slow down. | Call `sync()` again later, less often. |
 | `relay_` and another status, for example `relay_503` | The relay answered with that HTTP status. | Call `sync()` again later. |
-| `events_not_handled` | 20,000 events are waiting for `handled(token)`. Nothing new is fetched until you confirm them. | Act on the events and call `handled(token)`. |
+| `events_not_handled` | Too much is waiting for `handled(token)`: 20,000 events, or events that name 200,000 memory ids. Nothing new is fetched until you confirm them. | Act on the events and call `handled(token)`. |
 
 | Event | Fields | What to do |
 |---|---|---|
@@ -247,14 +247,14 @@ The storage is any object with `load()` and `save(state)`. The state is one JSON
 - Never put two users in one state, and never restore an old copy of a state over a newer one: sequence numbers would repeat, and deleted memories would return.
 - The state has the same shape in both SDKs.
 
-**The two rules of `save`.** Both storages in the SDKs keep them; yours must too.
+**The two rules of `save`.** The storages in the SDKs keep them (`FileStorage` with a lock beside the file, so also between processes); yours must too.
 
 1. **Durable when it returns.** The SDK acknowledges messages to the relay right after `save`, and the relay then deletes them.
 2. **Only the next revision.** The state carries a number, `rev`, that the SDK raises by one for every save. `save` must store the state only if its `rev` is exactly one above the `rev` of what is stored (or nothing is stored yet), and otherwise raise `StaleStateError` without storing anything. Check and write must be one atomic step. In SQL that is one statement: `UPDATE ... SET state = :new WHERE user = :user AND rev = :new_rev - 1`, and an error when no row changed.
 
 **One live instance per state.** The SDK object holds the state in memory between calls. If two objects work on the same user's state at once (two servers, two processes, a retry that overlaps), the second would otherwise write its older copy back, and a memory the person had forgotten would return. Rule 2 is what prevents that: the second object's save is refused, it reloads what is stored, and the call that was under way raises `DeviceError` ("Another instance is working with this stored state"). Nothing is lost; call again. To avoid the error altogether, open the object for the length of one request, or hold a lock per user around it.
 
-The object can be used from several threads (Python) or overlapping calls (TypeScript). Calls that talk to the relay run one at a time; reads of the cache do not wait for them.
+The object can be used from several threads (Python) or overlapping calls (TypeScript). Calls that talk to the relay run one at a time; reads of the cache do not wait for them, nor for your storage.
 
 **Limits.** An end point holds at most 50,000 memories and 64 MiB of them, and no single memory above 32 KiB. What a node sends beyond that is not stored.
 
@@ -269,11 +269,11 @@ The object can be used from several threads (Python) or overlapping calls (TypeS
 | A message from the node was lost | The SDK sees the gap, asks for a snapshot after an hour, and replaces its cache. The node also sends the state again when it gets no acknowledgement. | Act on the `purge` and `upsert` events as usual. |
 | The person moves to a new computer | `node_moved`, then a snapshot. | Nothing. |
 | The person removes your product | `purge` with `"all"`, then `unpaired`. | Delete everything from this user. To connect again, pair again. |
-| Your user deletes their account with you | `unpair()` drops keys, pairing and cache, and returns what `sync()` returns: the events still open, ending with a `purge` of `"all"` and `unpaired`. | Call `unpair()`, act on the events, call `handled(token)`, then delete the state. Ask the user to remove the device on their node: the protocol has no message yet for a device to say it has left. |
+| Your user deletes their account with you | `unpair()` drops keys, pairing and cache, and returns what `sync()` returns: the events still open. If the end point was paired they end with a `purge` of `"all"` and `unpaired`; if it was only waiting for an answer, nothing is added. | Call `unpair()`, act on the events, call `handled(token)`, then delete the state. Ask the user to remove the device on their node: the protocol has no message yet for a device to say it has left. |
 
 ## 11. Security checklist
 
-- **Restrict the relays you connect to.** An invitation names its relay, and invitations come from your users. A relay address is `https://`, a host name of plain ASCII labels, optionally a port, and optionally a path of plain segments; anything else is refused in both SDKs (no user names, queries, `..`, percent escapes or international names), so that an address always names the same relay everywhere. By default the SDK also wants a public host name and refuses numbers in any notation, single-label names and internal names. It follows no redirects, uses no proxy settings from the environment, and gives every request one deadline. That check looks at the name only. If your service runs inside a network with other services, pass your own rule (`allow_relay` in Python, `allowRelay` in TypeScript): a list of relays you accept, or a check of what the name resolves to.
+- **Restrict the relays you connect to.** An invitation names its relay, and invitations come from your users. A relay address is `https://`, a host name of plain ASCII labels, optionally a port, and optionally a path of plain segments; anything else is refused in both SDKs (no user names, queries, `..`, percent escapes or international names), so that an address always names the same relay everywhere. By default the SDK also wants a public host name and refuses numbers in any notation, single-label names and internal names. It follows no redirects and gives every request one deadline. The Python SDK uses no proxy settings from the environment; the TypeScript SDK uses Node's `fetch`, which uses them only when Node is told to (`NODE_USE_ENV_PROXY`). That check looks at the name only. If your service runs inside a network with other services, pass your own rule (`allow_relay` in Python, `allowRelay` in TypeScript): a list of relays you accept, or a check of what the name resolves to.
 - **The node you pair with belongs to your user, not to you.** The SDK bounds what a node can make you hold (cache entries, snapshot size) and ignores anything that does not check out. Keep your own limits on storage per user as well.
 - **Protect the state** (section 9). Whoever has it can read that user's granted memory and speak as your product to their node.
 - **Do not log memory content,** keys or envelopes.

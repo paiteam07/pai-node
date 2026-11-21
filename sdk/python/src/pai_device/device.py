@@ -59,12 +59,13 @@ CACHE_BYTES = 64 * 1024 * 1024
 SNAPSHOT_PARTS = 512
 #: With this many events waiting for the product to confirm, sync() fetches nothing more until it has.
 PENDING_EVENTS = 20_000
+#: The same, counted in memory ids those events name: one event can name many.
+PENDING_IDS = 200_000
 
 # One Han character, or a run of letters and digits.
 _WORD_RE = re.compile("[\\u2e80-\\u2fdf\\u3005\\u3007\\u3021-\\u3029\\u3038-\\u303b\\u3400-\\u4dbf\\u4e00-\\u9fff\\uf900-\\ufaff\\U00020000-\\U000323af]|[^\\W_]+")
 _LINE_ENDS_RE = re.compile("[\\u0085\\u2028\\u2029]")
 # What can go wrong while applying a message that passed its checks: all of it means "ignore this message".
-_BAD_MESSAGE = (ValueError, KeyError, TypeError, IndexError, AttributeError, RecursionError)
 
 
 class DeviceError(Exception):
@@ -258,9 +259,13 @@ class PaiDevice:
         st = self._state
         previous = st.get("rev", 0)
         st["rev"] = previous + 1
+        # A copy goes to the storage: one that keeps the object must not see later changes made in place.
+        snapshot = copy.deepcopy(st)
         try:
-            # A copy goes to the storage: one that keeps the object must not see later changes made in place.
-            self._storage.save(copy.deepcopy(st))
+            # The state is released while the storage works, as for a relay call: a storage may be a database
+            # on the network, and readers do not wait for it. Nothing else can change the state meanwhile,
+            # because every call that changes it is the one operation in progress.
+            self._net(self._storage.save, snapshot)
         except StaleStateError:
             self._state = self._loaded()
             self._inbox_ready = False
@@ -421,7 +426,8 @@ class PaiDevice:
                 drop_url = _relay_address(drop_relay)
                 if not self._relay_allowed(drop_url):
                     raise DeviceError("This relay address is not allowed.")
-                lookup_id, drop_key, secret = derive_from_code(parse_pairing_code(code))
+                # The derivation is slow on purpose. Readers do not wait for it.
+                lookup_id, drop_key, secret = self._net(derive_from_code, parse_pairing_code(code))
                 body = self._net(self._relay(drop_url).get_drop, lookup_id)
                 if body is None:
                     raise DeviceError("No invitation was found for this code. Check it, or ask for a new one.")
@@ -470,14 +476,20 @@ class PaiDevice:
             # Nothing was stored and nothing was sent: this pairing never began.
             self._state = before
             raise
+        self._inbox_ready = False
+        sent = False
         try:
             self._net(client.create_inbox, inbox, sign_pk, sign_sk)
+            self._inbox_ready = True
+            sent = True
             self._net(client.deliver, invite["inbox"], envelope)
         except RelayError as err:
-            # The relay refused: nothing was accepted, so go back to how things were. If it merely could
-            # not be reached, the request may still have arrived; the device then stays in the waiting
-            # state, and a later sync() finds the answer or gives up after a day.
-            if 400 <= err.status < 500:
+            # Go back to how things were if nothing can have been accepted: the relay refused, or the
+            # request was never sent because the inbox could not be made. If the request went out and the
+            # relay merely did not answer, it may have arrived; the device then stays in the waiting state,
+            # and a later sync() finds the answer or gives up after a day.
+            if 400 <= err.status < 500 or not sent:
+                self._inbox_ready = False
                 before["rev"] = self._state["rev"]
                 self._state = before
                 self._save()
@@ -485,7 +497,6 @@ class PaiDevice:
                 if err.status == 404:
                     raise DeviceError("This invitation was already used or has run out. Ask for a new one.") from None
             raise
-        self._inbox_ready = True
 
     @_operation
     def unpair(self) -> dict[str, Any]:
@@ -517,11 +528,20 @@ class PaiDevice:
             if event["type"] != "upsert":
                 events.append(copy.deepcopy(event))
                 continue
-            # A received memory that has since been deleted again is left out.
-            memories = [copy.deepcopy(cache[i]) for i in event["ids"] if i in cache]
+            # A received memory that has since been deleted again is left out, and so is one that may no
+            # longer be used: the purge for it follows, and the product must not store it in between.
+            now = self._now()
+            grants = (st.get("paired") or {}).get("grants", [])
+            memories = [copy.deepcopy(cache[i]) for i in event["ids"] if i in cache and not _is_expired(cache[i], now) and self._may_cache(cache[i], grants)]
             if memories:
                 events.append({"type": "upsert", "memories": memories})
         return {"events": events, "token": st.get("events_done", 0) + len(st["events"]), "problem": problem}
+
+    def _too_many_pending(self) -> bool:
+        events = self._state["events"]
+        if len(events) >= PENDING_EVENTS:
+            return True
+        return sum(len(e["ids"]) for e in events if isinstance(e.get("ids"), list)) >= PENDING_IDS
 
     @_operation
     def handled(self, token: int) -> None:
@@ -664,7 +684,7 @@ class PaiDevice:
         if not self._state.get("keys"):
             return self._pending()
         # A product that does not confirm events gets no new ones: nothing is fetched, so nothing piles up here.
-        if len(self._state["events"]) >= PENDING_EVENTS:
+        if self._too_many_pending():
             return self._pending("events_not_handled")
         try:
             client = self._relay(normalize_relay_url(relay_url))
@@ -673,15 +693,18 @@ class PaiDevice:
                 # Creating an inbox again changes nothing, and brings it back if the relay removed it for being idle.
                 self._net(client.create_inbox, inbox, sign_pk, sign_sk)
                 self._inbox_ready = True
+            drained = False
             for _ in range(PAGES_PER_SYNC):
                 messages = self._net(client.fetch_messages, inbox, sign_sk, limit=20)
                 if not messages:
+                    drained = True
                     break
                 for _, envelope in messages:
                     try:
                         self._handle(envelope)
-                    except _BAD_MESSAGE:
-                        # A message that cannot be handled is ignored like any other that does not check out. It must not stop the rest.
+                    except Exception:  # noqa: BLE001
+                        # A message that cannot be handled is ignored like any other that does not check out. It must not
+                        # stop the rest, whatever went wrong: it would otherwise be fetched and fail again on every sync.
                         pass
                     # An `unpaired` wiped the keys: nothing after it in this inbox is for us.
                     if not self._state.get("keys"):
@@ -696,7 +719,20 @@ class PaiDevice:
                     return self._pending()
                 self._net(client.ack, inbox, sign_sk, [msg_id for msg_id, _ in messages])
                 if len(messages) < 20:
+                    drained = True
                     break
+            # Only now, with the inbox read to its end, can it be said that no answer came (spec 7.4).
+            pairing = self._state.get("pairing")
+            if drained and pairing and self._now() - pairing["started_ms"] > PAIRING_WAIT_MS:
+                self._state["events"].append({"type": "declined", "reason": "timeout"})
+                self._state = self._blank()
+                self._inbox_ready = False
+                self._save()
+                try:
+                    self._net(client.delete_inbox, inbox, sign_sk)
+                except RelayError:
+                    pass
+                return self._pending()
             self._housekeeping()
             self._save()
             self._flush()
@@ -718,16 +754,10 @@ class PaiDevice:
         return self._pending()
 
     def _expire(self) -> None:
-        """Drops what time has ended: a pairing nobody answered, memories past their valid_until, memories under a grant that ran out."""
+        """Drops what time has ended: memories past their valid_until, and memories under a grant that ran out."""
         now = self._now()
         st = self._state
         events = st["events"]
-        pairing = st.get("pairing")
-        if pairing and now - pairing["started_ms"] > PAIRING_WAIT_MS:
-            events.append({"type": "declined", "reason": "timeout"})
-            self._state = self._blank()
-            self._inbox_ready = False
-            return
         paired = st.get("paired")
         if not paired:
             return

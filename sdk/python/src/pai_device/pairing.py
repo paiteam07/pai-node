@@ -13,7 +13,7 @@ from .signed import covered_bytes, public_key_from, verify_object
 from .taxonomy import filter_covers
 
 INVITE_PREFIX = "pai-pair:"
-_CODE_RE = re.compile(r"^[0-9A-HJKMNP-TV-Z]{12}$")
+_CODE_RE = re.compile(r"^[0-9A-HJKMNP-TV-Z]{12}\Z")
 _REQUEST_UNSIGNED = ("mac", "sig")
 _DECLINE_UNSIGNED = ("mac",)
 _NONCE_BYTES = 24

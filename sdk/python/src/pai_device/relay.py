@@ -152,19 +152,37 @@ class RelayClient:
         self._now = now or (lambda: int(time.time() * 1000))
         self._timeout = timeout
 
-    def _request(self, method: str, path: str, *, body: bytes | None = None, sign_sk: bytes | None = None, content_type: str | None = None, cap: int = 1024) -> tuple[int, bytes, int | None]:
+    def _connect(self, deadline: float) -> socket.socket:
+        """Opens the connection, trying each address the name resolves to, all within the one deadline."""
+        last: Exception = OSError("no address")
+        for family, kind, proto, _, address in socket.getaddrinfo(self._host, self._port, type=socket.SOCK_STREAM):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            sock = socket.socket(family, kind, proto)
+            try:
+                sock.settimeout(left)
+                sock.connect(address)
+                if self._tls:
+                    sock = ssl.create_default_context().wrap_socket(sock, server_hostname=self._host)
+                return sock
+            except (OSError, ValueError) as err:
+                last = err
+                sock.close()
+        raise last
+
+    def _request(self, method: str, path: str, *, body: bytes | None = None, sign_sk: bytes | None = None, content_type: str | None = None, cap: int = 1024, discard: bool = False) -> tuple[int, bytes, int | None]:
         target = self._prefix + path
         headers: dict[str, str] = {"Accept-Encoding": "identity"}
         if sign_sk is not None:
             headers["Authorization"] = relay_auth_header(method, target, body, sign_sk, self._now())
         if body is not None and content_type:
             headers["Content-Type"] = content_type
-        if self._tls:
-            connection: http.client.HTTPConnection = http.client.HTTPSConnection(self._host, self._port, timeout=self._timeout, context=ssl.create_default_context())
-        else:
-            connection = http.client.HTTPConnection(self._host, self._port, timeout=self._timeout)
-        # One deadline for the whole exchange. The socket timeout alone starts again with every byte, so a relay
-        # that sends a byte now and then could hold a request open for as long as it liked.
+        # One deadline for the whole exchange: connecting (to every address tried), sending and reading. The
+        # socket timeout alone starts again with every byte, so a relay that sends a byte now and then could
+        # hold a request open for as long as it liked. (Looking the name up is the system's, with its own limits.)
+        deadline = time.monotonic() + self._timeout
+        connection = http.client.HTTPConnection(self._host, self._port, timeout=self._timeout)
         expired = threading.Event()
 
         def cut() -> None:
@@ -182,10 +200,18 @@ class RelayClient:
         watchdog.daemon = True
         watchdog.start()
         try:
+            # The connection is opened here, not by http.client, which would give every address its own full timeout.
+            connection.sock = self._connect(deadline)
+            if expired.is_set():
+                raise OSError("too slow")
+            connection.sock.settimeout(max(deadline - time.monotonic(), 0.001))
             connection.request(method, target, body=body, headers=headers)
             response = connection.getresponse()
             status = response.status
-            if status == 200 or status == 201:
+            if 200 <= status < 300:
+                if discard:
+                    # Nothing in the answer is needed. It is not read at all, so its size cannot matter.
+                    return status, b"", None
                 data = response.read(cap + 1)
                 if len(data) > cap:
                     raise RelayError(0, "The relay sent more than it should.")
@@ -223,12 +249,12 @@ class RelayClient:
     def create_inbox(self, inbox_id: str, sign_pk: bytes, sign_sk: bytes) -> None:
         """Creates an inbox owned by the key. Repeating the call has no further effect (spec 8.2)."""
         body = json.dumps({"owner_pk": crypto.b64u(sign_pk)}, separators=(",", ":")).encode("utf-8")
-        status, _, retry = self._request("PUT", f"/v1/inboxes/{inbox_id}", body=body, sign_sk=sign_sk, content_type="application/json")
+        status, _, retry = self._request("PUT", f"/v1/inboxes/{inbox_id}", body=body, sign_sk=sign_sk, content_type="application/json", discard=True)
         if status not in (201, 204):
             raise self._fail(status, retry)
 
     def delete_inbox(self, inbox_id: str, sign_sk: bytes) -> None:
-        status, _, retry = self._request("DELETE", f"/v1/inboxes/{inbox_id}", sign_sk=sign_sk)
+        status, _, retry = self._request("DELETE", f"/v1/inboxes/{inbox_id}", sign_sk=sign_sk, discard=True)
         if status not in (204, 404):
             raise self._fail(status, retry)
 
@@ -271,7 +297,7 @@ class RelayClient:
         """Tells the relay which messages were stored or processed. It deletes them (spec 8.2)."""
         for start in range(0, len(msg_ids), 500):
             body = json.dumps({"msg_ids": msg_ids[start:start + 500]}, separators=(",", ":")).encode("utf-8")
-            status, _, retry = self._request("POST", f"/v1/inboxes/{inbox_id}/acks", body=body, sign_sk=sign_sk, content_type="application/json")
+            status, _, retry = self._request("POST", f"/v1/inboxes/{inbox_id}/acks", body=body, sign_sk=sign_sk, content_type="application/json", discard=True)
             if status not in (200, 204):
                 raise self._fail(status, retry)
 
