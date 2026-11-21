@@ -82,6 +82,8 @@ export interface DeviceState {
   down_last: number;
   down_buffer: StreamMessage[];
   down_gap_since_ms?: number;
+  /** A message ahead of the stream was let go because the buffer was full. Only a snapshot makes the stream whole again. */
+  down_dropped?: boolean;
   /** After the node's signing key changed: nothing is applied until a snapshot arrives (spec 8.5). */
   awaiting_snapshot?: boolean;
   /** The downlink position last acknowledged to the node. */
@@ -638,9 +640,9 @@ export class PaiDevice {
       if (!this.state.keys) return this.pending();
       // A product that does not confirm events gets no new ones: nothing is fetched, so nothing piles up here.
       if (this.tooManyPending()) return this.pending('events_not_handled');
-      const client = this.relay(normalizeRelayUrl(relayUrl));
       const sign = { publicKey: fromB64u(keys.sign_pk), privateKey: fromB64u(keys.sign_sk) };
       try {
+        const client = this.relay(normalizeRelayUrl(relayUrl));
         if (!this.inboxReady) {
           // Creating an inbox again changes nothing, and brings it back if the relay removed it for being idle.
           await client.createInbox(inbox, sign);
@@ -788,6 +790,7 @@ export class PaiDevice {
         this.state.down_last = 0;
         this.state.acked = 0;
         this.state.down_buffer = [];
+        this.state.down_dropped = undefined;
         this.state.snapshot = undefined;
         this.state.awaiting_snapshot = true;
         this.state.down_gap_since_ms = this.now();
@@ -816,8 +819,11 @@ export class PaiDevice {
     const place = this.state.awaiting_snapshot ? 'ahead' : placeInStream(message.seq, this.state.down_last);
     if (place === 'duplicate') return;
     if (place === 'ahead') {
-      if (this.state.down_buffer.length < DEVICE_LIMITS.bufferedMessages && !this.state.down_buffer.some((b) => b.seq === message.seq)) {
-        this.state.down_buffer.push(message);
+      if (!this.state.down_buffer.some((b) => b.seq === message.seq)) {
+        if (this.state.down_buffer.length < DEVICE_LIMITS.bufferedMessages) this.state.down_buffer.push(message);
+        // It is let go, and the relay will be told it arrived. The gap it leaves must not be forgotten when
+        // the buffer later drains: it stays open until a snapshot, which is asked for after an hour.
+        else this.state.down_dropped = true;
       }
       this.state.down_gap_since_ms ??= this.now();
       return;
@@ -853,7 +859,7 @@ export class PaiDevice {
       this.apply(next);
       st.down_last = next.seq;
     }
-    if (st.down_buffer.length === 0) st.down_gap_since_ms = undefined;
+    if (st.down_buffer.length === 0 && !st.down_dropped) st.down_gap_since_ms = undefined;
   }
 
   /**
@@ -886,6 +892,7 @@ export class PaiDevice {
     st.paired!.grants = grants;
     st.snapshot = undefined;
     st.awaiting_snapshot = undefined;
+    st.down_dropped = undefined;
     st.down_last = base + parts;
     // Buffered messages up to here are dropped: the snapshot already reflects them. Answers to this
     // device's own requests are the exception. They are not part of the cache, so they are still delivered.

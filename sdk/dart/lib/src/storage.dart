@@ -44,21 +44,30 @@ class MemoryStorage implements DeviceStorage {
   }
 }
 
-/// Device state in one file, for trying things out, for command-line tools
-/// and for small deployments. On a phone, prefer the platform's key store for
-/// the keys; an app can implement [DeviceStorage] over whatever it uses.
+/// Device state in one file, for command-line tools, for trying things out
+/// and for small deployments.
 ///
-/// A save is refused unless it is the next revision after what the file
-/// holds. The check and the write happen under a lock on a file beside it, so
-/// two processes that open the same file by mistake cannot both win. (The
-/// lock is the operating system's, which holds it per process: use one
-/// isolate per file.) Dart cannot force a folder to disk, so after a power
-/// failure the newest save may be missing; the relay then still holds what
-/// that save had acknowledged only if the failure came before the
-/// acknowledgement. A product that needs more keeps the state in a database.
+/// What it does and does not do:
+///
+/// - A save is refused unless it is the next revision after what the file
+///   holds. The check and the write happen under a lock on a file beside it,
+///   so two processes that open the same file by mistake cannot both win.
+///   The lock is the operating system's, which holds it per process: use one
+///   isolate per file. The TypeScript SDK's file storage locks in another
+///   way, so a file is used by one SDK at a time.
+/// - The state is written beside the old file, forced to disk, and moved into
+///   place. Dart cannot force the folder to disk, so after a power failure
+///   the newest save may be missing.
+/// - It does not encrypt. On macOS and Linux the file is made readable by its
+///   owner only, with the system's `chmod`. On a phone the file is as private
+///   as the app's own folder, and no more: an app keeps the state encrypted,
+///   with the key in the Keychain or the Android Keystore, in a
+///   [DeviceStorage] of its own.
 class FileStorage implements DeviceStorage {
   FileStorage(String path) : _file = File(path).absolute;
   final File _file;
+
+  static const Duration _lockWait = Duration(seconds: 10);
 
   @override
   Future<Map<String, dynamic>?> load() async => _read();
@@ -78,12 +87,26 @@ class FileStorage implements DeviceStorage {
     final text = jsonEncode(state);
     final lock = File('${_file.path}.lock').openSync(mode: FileMode.append);
     try {
-      lock.lockSync(FileLock.blockingExclusive);
+      // Tried for a while, then given up: a process that hangs while it holds the lock must not hang this one for good.
+      final started = DateTime.now();
+      for (;;) {
+        try {
+          lock.lockSync(FileLock.exclusive);
+          break;
+        } on FileSystemException {
+          if (DateTime.now().difference(started) > _lockWait) throw const FileSystemException('The device state file is locked by another process.');
+          sleep(const Duration(milliseconds: 5));
+        }
+      }
       // From here to the rename nothing waits, so nothing else in this isolate runs in between.
       final stored = _read();
       if (stored != null && _rev(state) != _rev(stored) + 1) throw StaleStateError();
-      // Written beside the file, forced to disk, then moved into place: a crash never leaves half a
-      // state, and the state is on disk before the relay is told its messages arrived.
+      // A process that died while saving left its half-written copy, keys included. Nobody else is writing now.
+      final name = _file.uri.pathSegments.last;
+      for (final entry in folder.listSync()) {
+        final other = entry.uri.pathSegments.last;
+        if (entry is File && other.startsWith('$name.') && other.endsWith('.tmp')) entry.deleteSync();
+      }
       final temp = File('${_file.path}.$pid.tmp');
       final out = temp.openSync(mode: FileMode.write);
       try {
@@ -100,9 +123,9 @@ class FileStorage implements DeviceStorage {
     }
   }
 
-  /// Makes a path readable by the owner of the process only, where the system has such a thing.
+  /// Makes a path readable by its owner only, on the systems that have `chmod` as a program.
   static void _private(String path, String mode) {
-    if (Platform.isWindows) return;
+    if (!Platform.isMacOS && !Platform.isLinux) return;
     try {
       Process.runSync('chmod', [mode, path]);
     } on Object {

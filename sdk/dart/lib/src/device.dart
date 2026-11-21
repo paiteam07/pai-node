@@ -184,6 +184,8 @@ class PaiDevice {
   }) async {
     if (profile.kind != 'device' && profile.kind != 'cloud') throw DeviceError('kind must be "device" or "cloud"');
     await ensureCrypto();
+    // Read now, so that a schema this version cannot read stops the program here and not in the middle of a sync.
+    loadSchemas();
     final clock = now ?? () => DateTime.now().millisecondsSinceEpoch;
     final map = devMap ?? const <String, String>{};
     return PaiDevice._(storage, profile, await _loaded(storage), clock, map, defaultRelay, allowRelay ?? isPublicRelayHost, relayFactory ?? (url) => RelayClient(url, now: clock, devMap: map));
@@ -408,12 +410,18 @@ class PaiDevice {
         final sign = newSigningKey();
         final enc = newEncryptionKey();
         final inbox = newInboxId();
+        final List<dynamic> requested;
+        try {
+          requested = _clone<List<dynamic>>(request);
+        } on Object {
+          throw DeviceError('The device profile or the requested access is not valid.');
+        }
         final _Json pairRequest;
         final Uint8List envelope;
         try {
           pairRequest = buildPairRequest({
             'kind': _profile.kind, 'device_category': _profile.deviceCategory, 'maker': _profile.maker, 'model': _profile.model, 'name': _profile.name,
-            'sign_pk': b64u(sign.publicKey), 'enc_pk': b64u(enc.publicKey), 'inbox': inbox, 'requested': _clone<List<dynamic>>(request), 'passport': null,
+            'sign_pk': b64u(sign.publicKey), 'enc_pk': b64u(enc.publicKey), 'inbox': inbox, 'requested': requested, 'passport': null,
           }, sign.secretKey, fromB64u(invite['secret'] as String));
           if (!matches('pairRequest', pairRequest)) throw DeviceError('The device profile or the requested access is not valid.');
           envelope = sealEnvelope(jsonEncode(pairRequest), fromB64u(invite['node_enc_pk'] as String));
@@ -433,7 +441,7 @@ class PaiDevice {
           ..._blank(),
           'keys': {'sign_pk': b64u(sign.publicKey), 'sign_sk': b64u(sign.secretKey), 'enc_pk': b64u(enc.publicKey), 'enc_sk': b64u(enc.secretKey)},
           'inbox': inbox,
-          'pairing': {'invite': invite, 'requested': _clone<List<dynamic>>(request), 'started_ms': now, 'request_hash': requestHash(pairRequest)},
+          'pairing': {'invite': invite, 'requested': _clone(requested), 'started_ms': now, 'request_hash': requestHash(pairRequest)},
         };
         try {
           await _save();
@@ -634,8 +642,9 @@ class PaiDevice {
         final relayUrl = (_paired?['cert'] as Map?)?['relay'] ?? (_pairing?['invite'] as Map?)?['relay'];
         if (keys == null || inbox == null || relayUrl == null) return _pending();
         // What has run out is dropped first, and stored, whether or not the relay can be reached afterwards.
+        final before = _events.length;
         _expire();
-        await _save();
+        if (_events.length != before) await _save();
         // A product that does not confirm events gets no new ones: nothing is fetched, so nothing piles up here.
         if (_tooManyPending()) return _pending('events_not_handled');
         final signPk = fromB64u(keys['sign_pk'] as String);
@@ -701,6 +710,17 @@ class PaiDevice {
           await _save();
           if (err.status == 404) _inboxReady = false;
           return _pending(err.status == 0 ? 'unreachable' : 'relay_${err.status}');
+        } on DeviceError {
+          rethrow; // refused as stale: there is nothing of this instance's to store
+        } on Object {
+          // Whatever went wrong, what was applied so far is stored if it can be: its messages are not
+          // acknowledged to the relay, and the events it produced must not be lost.
+          try {
+            await _save();
+          } on Object {
+            // The first failure is the one to report.
+          }
+          rethrow;
         }
         return _pending();
       });
@@ -807,7 +827,9 @@ class PaiDevice {
         _state['down_last'] = 0;
         _state['acked'] = 0;
         _state['down_buffer'] = <dynamic>[];
-        _state.remove('snapshot');
+        _state
+          ..remove('down_dropped')
+          ..remove('snapshot');
         _state['awaiting_snapshot'] = true;
         _state['down_gap_since_ms'] = _now();
         _restartUplink();
@@ -837,7 +859,15 @@ class PaiDevice {
     if (place == 'duplicate') return;
     if (place == 'ahead') {
       final buffer = _state['down_buffer'] as List<dynamic>;
-      if (buffer.length < DeviceLimits.bufferedMessages && !buffer.any((b) => (b as Map)['seq'] == seq)) buffer.add(message);
+      if (!buffer.any((b) => (b as Map)['seq'] == seq)) {
+        if (buffer.length < DeviceLimits.bufferedMessages) {
+          buffer.add(message);
+        } else {
+          // It is let go, and the relay will be told it arrived. The gap it leaves must not be forgotten when
+          // the buffer later drains: it stays open until a snapshot, which is asked for after an hour.
+          _state['down_dropped'] = true;
+        }
+      }
       _state['down_gap_since_ms'] ??= _now();
       return;
     }
@@ -877,7 +907,7 @@ class PaiDevice {
       _state['down_last'] = last;
     }
     _state['down_buffer'] = <dynamic>[...buffer];
-    if (buffer.isEmpty) _state.remove('down_gap_since_ms');
+    if (buffer.isEmpty && _state['down_dropped'] != true) _state.remove('down_gap_since_ms');
   }
 
   /// Collects snapshot parts. A snapshot is processed even when it arrives
@@ -920,7 +950,8 @@ class PaiDevice {
     _paired!['grants'] = grants;
     _state
       ..remove('snapshot')
-      ..remove('awaiting_snapshot');
+      ..remove('awaiting_snapshot')
+      ..remove('down_dropped');
     final last = base + parts;
     _state['down_last'] = last;
     // Buffered messages up to here are dropped: the snapshot already reflects them. Answers to this

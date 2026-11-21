@@ -58,6 +58,14 @@ class FileStorage:
                 raise StaleStateError()
             # Written beside the file, forced to disk, then moved into place: a crash never leaves half a
             # state, and the state is on disk before the relay is told its messages arrived.
+            # A process that died while saving left its half-written copy, keys included. Nobody else is writing now.
+            name = os.path.basename(self._path)
+            for other in os.listdir(folder):
+                if other.startswith(name + ".") and other.endswith(".tmp"):
+                    try:
+                        os.unlink(os.path.join(folder, other))
+                    except OSError:
+                        pass
             temp = f"{self._path}.{os.getpid()}.tmp"
             fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             try:

@@ -852,6 +852,7 @@ class PaiDevice:
                 st["down_last"] = 0
                 st["acked"] = 0
                 st["down_buffer"] = []
+                st.pop("down_dropped", None)
                 st.pop("snapshot", None)
                 st["awaiting_snapshot"] = True
                 st["down_gap_since_ms"] = self._now()
@@ -880,8 +881,13 @@ class PaiDevice:
         if place == "duplicate":
             return
         if place == "ahead":
-            if len(st["down_buffer"]) < BUFFERED_MESSAGES and not any(b["seq"] == message["seq"] for b in st["down_buffer"]):
-                st["down_buffer"].append(message)
+            if not any(b["seq"] == message["seq"] for b in st["down_buffer"]):
+                if len(st["down_buffer"]) < BUFFERED_MESSAGES:
+                    st["down_buffer"].append(message)
+                else:
+                    # It is let go, and the relay will be told it arrived. The gap it leaves must not be forgotten
+                    # when the buffer later drains: it stays open until a snapshot, which is asked for after an hour.
+                    st["down_dropped"] = True
             st.setdefault("down_gap_since_ms", self._now())
             return
         self._apply(message)
@@ -913,7 +919,7 @@ class PaiDevice:
             nxt = st["down_buffer"].pop(0)
             self._apply(nxt)
             st["down_last"] = nxt["seq"]
-        if not st["down_buffer"]:
+        if not st["down_buffer"] and not st.get("down_dropped"):
             st.pop("down_gap_since_ms", None)
 
     def _snapshot_part(self, message: dict[str, Any]) -> None:
@@ -957,6 +963,7 @@ class PaiDevice:
         st["paired"]["grants"] = grants
         del st["snapshot"]
         st.pop("awaiting_snapshot", None)
+        st.pop("down_dropped", None)
         st["down_last"] = base + parts
         # Buffered messages up to here are dropped: the snapshot already reflects them. Answers to this
         # end point's own requests are the exception. They are not part of the cache, so they are still delivered.

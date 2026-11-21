@@ -65,6 +65,8 @@ Events and memories are JSON maps (`Map<String, dynamic>`) with the fields the g
 
 Calls that change state (`pair`, `sync`, `handled`, `propose`, `forget`, `unpair`) run one at a time, in the order they were made.
 
+`search()` lower-cases text with Dart's rules. For a handful of characters (the Turkish dotted capital I, for one) they differ from JavaScript's, so the same query can match in one SDK and not in another.
+
 Errors: `DeviceError` for something the caller did that cannot be done (its message can be shown to a person), `RelayError` from `pair()` when the relay cannot be reached or refuses, and `StaleStateError`, which a storage throws and a caller never sees: the device turns it into a `DeviceError`.
 
 Options of `open`:
@@ -84,7 +86,9 @@ Storage is any object that implements `DeviceStorage`: `load()` and `save(state)
 The state holds private keys. In a phone app, keep it where the platform protects it: for example the state encrypted in a file, with the encryption key in the Keychain or the Android Keystore. Two storages come with the package:
 
 - `MemoryStorage`, for tests.
-- `FileStorage(path)`, one file, written beside the old one, forced to disk and then moved into place, with the revision checked under a file lock. It is for command-line tools and for trying things out. It does not encrypt, and on a phone it does not use the platform's key store.
+- `FileStorage(path)`, for command-line tools and for trying things out. One file, written beside the old one, forced to disk and then moved into place, with the revision checked under a file lock. Its limits: it does not encrypt; the file is made readable by its owner only on macOS and Linux (on a phone it is as private as the app's own folder, and no more); Dart cannot force the folder to disk, so after a power failure the newest save may be missing; and its lock works between Dart processes only, so a file is used by one SDK at a time.
+
+**Size and speed.** Every save writes the whole state, and the SDK copies it once before handing it to the storage. A sync saves once per page of messages and once at its end. With a small cache this is not noticeable. The limits on what a node can make an end point hold are the same as in the server SDKs (50,000 memories, 64 MiB), and near them a sync takes several hundred milliseconds on a laptop and several times the cache in memory. An app keeps its cache small by asking only for the categories it uses, and calls `sync()` where a pause does no harm; running the SDK in its own isolate is the app's choice.
 
 ## On a phone
 
@@ -102,7 +106,7 @@ dart test
 
 | Tests | What they check |
 |---|---|
-| `test/wire_test.dart` | The wire layer against `test/vectors.json`: what the reference implementation computes for the same inputs. Canonical JSON (1,600 cases, including numbers as ECMAScript writes them), encodings, envelopes the reference sealed, signatures, relay addresses and request signatures, what a pairing code derives, invitations, drops, requests, confirmations, declines, certificates, stream messages, dates, and the verdict of the reference's schema validator on 7,361 changed objects |
+| `test/wire_test.dart` | The wire layer against `test/vectors.json`: what the reference implementation computes for the same inputs. Canonical JSON (more than 1,600 cases, including numbers as ECMAScript writes them), encodings, envelopes the reference sealed, signatures, relay addresses and request signatures, what a pairing code derives, invitations, drops, requests, confirmations, declines, certificates, stream messages, dates, and the verdict of the reference's schema validator on 7,361 changed objects |
 | `test/device_test.dart` | The device's rules against a small node and a relay in memory: the same tests as the Python SDK's `tests/test_device.py` |
 | `test/relay_test.dart` | The relay client against local servers that misbehave |
 | `test/storage_test.dart` | `FileStorage` |
@@ -114,8 +118,8 @@ dart test
 
 `lib/src/protocol_data.dart` holds the protocol's schemas as text, written by `scripts/sync-protocol.mjs` in the repository root from the same commit as the node's own copy. It is never edited by hand. `protocolCommit` gives the commit at run time.
 
-The schemas are read by a validator written for exactly the JSON Schema keywords those files use (`lib/src/schema.dart`). A keyword it does not know stops the program when the schemas are loaded, so a newer schema can never be half understood.
+The schemas are read by a validator written for exactly the JSON Schema keywords those files use (`lib/src/schema.dart`). A keyword it does not know stops the program when `PaiDevice.open` loads the schemas, so a newer schema can never be half understood.
 
 ## Not in this SDK
 
-`listen` (it fetches when asked), device key rotation, following a node to another relay, the Device Passport, the device bridge, and a storage that uses the platform's key store. Browsers are not supported.
+`listen` (it fetches when asked), keeping a connection to the relay open between requests (each request connects anew), device key rotation, following a node to another relay, the Device Passport, the device bridge, and a storage that uses the platform's key store. Browsers are not supported.

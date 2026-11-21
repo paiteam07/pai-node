@@ -269,6 +269,11 @@ const Map<String, String> _named = {
   'nodeCert': r'identity.schema.json#/$defs/nodeCert',
 };
 
+/// Reads the embedded schemas now. Throws [StateError] if they use anything this validator does not implement.
+void loadSchemas() {
+  if (_files.isEmpty) throw StateError('No protocol schemas are embedded');
+}
+
 /// Whether a value is valid under one of the named schemas: `inbox`,
 /// `pairInvite`, `pairRequest`, `pairConfirm`, `pairDecline`, `nodeCert`.
 bool matches(String schema, Object? value) {

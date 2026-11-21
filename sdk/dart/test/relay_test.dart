@@ -216,7 +216,6 @@ void main() {
       'JSON of the wrong shape': http(200, ascii('[1,2]')),
       'a list that is not one': http(200, ascii('{"messages":{"a":1}}')),
       'bytes that are not text': http(200, const [0xff, 0xfe]),
-      'nested beyond reading': http(200, ascii('[' * 50000 + ']' * 50000)),
     };
     for (final entry in answers.entries) {
       final relay = await client(answering(entry.value));
@@ -240,6 +239,14 @@ void main() {
     expect((await failure(relay.deliver(inbox, Uint8List(1072)))).status, 0);
   });
 
+  test('an answer nested absurdly deep does no harm', () async {
+    // Dart reads JSON without recursion, so this parses. The one entry it holds is not a message and is dropped.
+    final relay = await client(answering(http(200, ascii('{"messages":${'[' * 50000}${']' * 50000}}'))));
+    expect(await relay.fetchMessages(inbox, key()), isEmpty);
+    final other = await client(answering(http(201, ascii('{"msg_id":${'[' * 50000}${']' * 50000}}'))));
+    expect((await failure(other.deliver(inbox, Uint8List(1072)))).status, 0);
+  });
+
   test('retry-after is a small whole number or nothing', () async {
     final cases = <String, int?>{'30': 30, '0': null, '-5': null, '1e9': null, 'abc': null, '٣٠': null, '9999999999': null, ' 7 ': 7, '': null, 'Wed, 21 Oct 2026 07:28:00 GMT': null};
     for (final entry in cases.entries) {
@@ -247,6 +254,12 @@ void main() {
       final relay = await client(answering(sent.isEmpty ? http(429) : http(429, const [], ['Retry-After: $sent'])));
       final error = await failure(relay.fetchMessages(inbox, key()));
       expect([error.status, error.retryAfter], [429, entry.value], reason: '"$sent"');
+    }
+    // Sent twice, it says nothing that can be relied on, and the refusal is still the refusal it was.
+    for (final status in [429, 404]) {
+      final relay = await client(answering(http(status, const [], ['Retry-After: 5', 'Retry-After: 9'])));
+      final error = await failure(relay.fetchMessages(inbox, key()));
+      expect([error.status, error.retryAfter], [status, null]);
     }
   });
 

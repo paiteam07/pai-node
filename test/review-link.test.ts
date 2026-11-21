@@ -327,6 +327,35 @@ describe('review: the device SDK', () => {
     assert.deepEqual(eventsOf(await d.sync(), 'result'), []);
   });
 
+  it('a gap is not forgotten when messages behind it had to be let go', async () => {
+    const d = await b.pair([{ category: 'goal.*', actions: ['read'] }]);
+    const st = await stateOf(d);
+    const nodeSign = b.link.signingKey().privateKey;
+    const send = async (seq: number, type: 'upsert' | 'tombstone', body: Record<string, unknown>): Promise<void> => {
+      const message = buildMessage({ type, from: 'node', to: st.paired!.device_id, seq, body }, nodeSign, b.t.now());
+      await b.client.deliver(st.inbox!, sealEnvelope(JSON.stringify(message), fromB64u(st.keys!.enc_pk)));
+    };
+    const view = (n: number) => ({ id: `mem_${String(n).padStart(26, '0')}`, category: 'goal.x', content: `Goal ${n}.`, source: { kind: 'user', name: 'User' }, sensitivity: 'low', confirmed: true, updated_at: '2026-12-01T00:00:00Z' });
+    const first = st.down_last + 1;
+    // The first message is late. Seventy follow it: more than the buffer holds, and the last forgets a memory.
+    for (let i = 1; i <= 69; i++) await send(first + i, 'upsert', { memories: [view(i)] });
+    await send(first + 70, 'tombstone', { ids: [view(1).id] });
+    await d.sync();
+    assert.equal((await stateOf(d)).down_buffer.length, 64);
+    await send(first, 'upsert', { memories: [view(0)] });
+    await d.sync();
+    const after = await stateOf(d);
+    assert.equal(after.down_last, first + 64, 'what was buffered is applied');
+    assert.notEqual(after.down_gap_since_ms, undefined, 'the stream is still known to be broken');
+    assert.ok(d.device.memories().some((m) => m.id === view(1).id), 'the instruction to forget was among what was let go');
+    // So after an hour the device asks for the whole state again.
+    b.t.advance(HOUR + MINUTE);
+    await d.device.sync();
+    assert.ok((await stateOf(d)).last_resync_ms !== undefined, 'a snapshot was asked for');
+    b.link.unpair(d.principal.id);
+    await b.tick();
+  });
+
   it('holds no more than its limits, whatever a node sends', async () => {
     const d = await b.pair([{ category: 'goal.*', actions: ['read'] }]);
     const st = await stateOf(d);
@@ -443,10 +472,10 @@ describe('review: file storage', () => {
         assert.ok(runs.every((r) => r === 'won' || r === 'StaleStateError'), runs.join(','));
         assert.equal((await storage.load())?.rev, rev);
       }
-      assert.equal(existsSync(`${path}.lock`), false);
+      assert.equal(existsSync(`${path}.writing`), false);
       // A lock left by a process that died is cleared, not waited for forever.
-      writeFileSync(`${path}.lock`, '');
-      utimesSync(`${path}.lock`, new Date(Date.now() - 60_000), new Date(Date.now() - 60_000));
+      writeFileSync(`${path}.writing`, '');
+      utimesSync(`${path}.writing`, new Date(Date.now() - 60_000), new Date(Date.now() - 60_000));
       await storage.save({ ...BLANK, rev: 6 });
       assert.equal((await storage.load())?.rev, 6);
     } finally {

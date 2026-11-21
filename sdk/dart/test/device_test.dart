@@ -291,6 +291,14 @@ void main() {
       expect(b.device.status, 'unpaired');
     });
 
+    test('a request that is not JSON is the caller\'s mistake, reported as one', () async {
+      final invitation = b.node.invite();
+      await expectLater(b.device.pair([{'category': 'goal.*', 'actions': {'read'}}], invitation: invitation), deviceError('not valid'));
+      await expectLater(b.device.pair([{'category': 'goal.*', 'actions': ['read'], 'n': double.nan}], invitation: invitation), deviceError('not valid'));
+      expect(b.device.status, 'unpaired');
+      expect((await b.storage.load())?['keys'], isNull);
+    });
+
     test('refuses an expired or damaged invitation and a relay inside a network', () async {
       final invitation = b.node.invite();
       await expectLater(b.device.pair([], invitation: invitation.substring(0, invitation.length - 6)), deviceError('damaged'));
@@ -367,6 +375,66 @@ void main() {
       await b.sync();
       expect(ids(b.device.memories())..sort(), [m1, m2]);
       expect(b.acks().last['body'], {'up_to': 4});
+    });
+
+    test('a gap is not forgotten when messages behind it had to be let go', () async {
+      await b.pair(memories: [memory(m1, 'goal.fitness', 'Runs.')]);
+      final late = b.node.message('upsert', {'memories': [memory(m2, 'goal.b', 'Late.')]}); // delayed
+      // Seventy follow it: more than the buffer holds. The last one forgets a memory.
+      for (var i = 0; i < 69; i++) {
+        b.node.send('upsert', {'memories': [memory('mem_${'$i'.padLeft(26, '0')}', 'goal.x', 'Goal $i.')]});
+      }
+      b.node.send('tombstone', {'ids': [m1]});
+      expect(await b.sync(), isEmpty);
+      expect(((await b.stored())['down_buffer'] as List).length, 64);
+      b.node.toDevice(late);
+      await b.sync();
+      var state = await b.stored();
+      expect(state['down_last'], (late['seq'] as int) + 64, reason: 'what was buffered is applied');
+      expect(state.containsKey('down_gap_since_ms'), isTrue, reason: 'the stream is still known to be broken');
+      expect(ids(b.device.memories()), contains(m1), reason: 'the instruction to forget was among what was let go');
+      b.node.received();
+      // So after an hour the device asks for the whole state again, and the snapshot puts it right.
+      b.clock += hour + minute;
+      await b.sync();
+      expect(types(b.node.received()), contains('resync'));
+      b.node.send('snapshot', {'part': 1, 'parts': 1, 'grants': readGoals, 'memories': [memory(m2, 'goal.b', 'Late.')]});
+      final events = await b.sync();
+      expect([for (final e in events) if (e['type'] == 'purge') ...(e['ids'] as List)], contains(m1));
+      expect(ids(b.device.memories()), [m2]);
+      state = await b.stored();
+      expect(state.containsKey('down_gap_since_ms'), isFalse);
+      expect(state.containsKey('down_dropped'), isFalse);
+    });
+
+    test('a snapshot in several parts is applied only when all of it is there, also across a restart', () async {
+      await b.pair(memories: [memory(m1, 'goal.fitness', 'Runs.')]);
+      b.node.send('snapshot', {'part': 1, 'parts': 2, 'grants': readGoals, 'memories': [memory(m2, 'goal.b', 'Two.')]});
+      expect(await b.sync(), isEmpty);
+      expect(ids(b.device.memories()), [m1], reason: 'half a snapshot changes nothing');
+      b.device = await b.open();
+      b.node.send('snapshot', {'part': 2, 'parts': 2, 'grants': readGoals, 'memories': [memory(m3, 'goal.c', 'Three.')]});
+      final events = await b.sync();
+      expect(types(events), ['purge', 'grants', 'upsert']);
+      expect(ids(b.device.memories())..sort(), [m2, m3]);
+      expect((await b.stored())['down_last'], 3);
+    });
+
+    test('asks the node to forget, by id or by slot, and hears the answer', () async {
+      await b.pair(memories: [memory(m1, 'goal.fitness', 'Runs.')]);
+      b.node.received();
+      final byId = await b.device.forget(id: m1, reason: 'No longer true.');
+      final bySlot = await b.device.forget(slot: 'schedule.today#focus');
+      final sent = b.node.received();
+      expect([for (final m in sent) [m['type'], m['id'], m['body']]], [
+        ['forget', byId, {'id': m1, 'reason': 'No longer true.'}],
+        ['forget', bySlot, {'slot': 'schedule.today#focus'}],
+      ]);
+      await expectLater(b.device.forget(id: 'not an id'), throwsA(isA<DeviceError>()));
+      b.node.send('result', {'ref': byId, 'results': [{'id': m1, 'status': 'forgotten', 'reasons': ['own_memory'], 'message': 'Forgotten.', 'devices_notified': 1}]});
+      final events = await b.sync();
+      expect(events.single['ref'], byId);
+      expect(((await b.stored())['queue'] as List).map((q) => (q as Map)['id']), [bySlot], reason: 'the answered request is no longer queued');
     });
 
     test('a replayed snapshot cannot bring a deleted memory back', () async {

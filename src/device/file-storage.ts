@@ -1,7 +1,7 @@
 // Device state in one file, for the simulated device and for trying things out.
 // The file holds private keys. A product keeps them in its own key store.
-import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { type DeviceState, type DeviceStorage, StaleStateError } from './device.ts';
 
 const LOCK_WAIT_MS = 10_000;
@@ -17,7 +17,8 @@ function sleep(ms: number): void {
  * is already there. Without it two processes could both read revision n and both write n + 1.
  */
 function locked<T>(path: string, fn: () => T): T {
-  const lock = `${path}.lock`;
+  // Not ".lock": the Python and Dart SDKs keep a file of that name in place and lock it another way.
+  const lock = `${path}.writing`;
   const started = Date.now();
   for (;;) {
     try {
@@ -64,6 +65,15 @@ export class FileStorage implements DeviceStorage {
     if (existsSync(this.path)) {
       const stored = JSON.parse(readFileSync(this.path, 'utf8')) as DeviceState;
       if ((state.rev ?? 0) !== (stored.rev ?? 0) + 1) throw new StaleStateError();
+    }
+    // A process that died while saving left its half-written copy, keys included. Nobody else is writing now.
+    const name = basename(this.path);
+    for (const other of readdirSync(dirname(this.path))) {
+      if (other.startsWith(`${name}.`) && other.endsWith('.tmp')) {
+        try {
+          unlinkSync(join(dirname(this.path), other));
+        } catch { /* already gone */ }
+      }
     }
     // Written beside the file and moved into place, so a crash never leaves half a state.
     const temp = `${this.path}.${process.pid}.tmp`;

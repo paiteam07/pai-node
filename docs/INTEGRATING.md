@@ -260,12 +260,12 @@ You do not have to retry. An unanswered message is sent again by the SDK after a
 
 The storage is any object with `load()` and `save(state)`. The state is one JSON document per user: keys, the pairing, stream positions, the cache, queued messages and pending events.
 
-- `FileStorage` writes one file per user, readable only by the owner of the process. It is for development and small deployments.
+- `FileStorage` writes one file per user, readable only by the owner of the process (in Dart on macOS and Linux only; see its README). It is for development and small deployments.
 - In production, keep the state in your database, encrypted with a key from your key service.
 - Never put two users in one state, and never restore an old copy of a state over a newer one: sequence numbers would repeat, and deleted memories would return.
 - The state has the same shape in all three SDKs.
 
-**The two rules of `save`.** The storages in the SDKs keep them (`FileStorage` with a lock beside the file, so also between processes); yours must too.
+**The two rules of `save`.** The storages in the SDKs keep them (`FileStorage` with a lock beside the file, so also between processes of the same SDK; the Dart one cannot force the folder to disk, see its README); yours must too.
 
 1. **Durable when it returns.** The SDK acknowledges messages to the relay right after `save`, and the relay then deletes them.
 2. **Only the next revision.** The state carries a number, `rev`, that the SDK raises by one for every save. `save` must store the state only if its `rev` is exactly one above the `rev` of what is stored (or nothing is stored yet), and otherwise raise `StaleStateError` without storing anything. Check and write must be one atomic step. In SQL that is one statement: `UPDATE ... SET state = :new WHERE user = :user AND rev = :new_rev - 1`, and an error when no row changed.

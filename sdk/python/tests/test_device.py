@@ -261,6 +261,34 @@ class Streams(Bench):
         acks = [m for m in self.node.received() if m["type"] == "ack"]
         self.assertEqual(acks[-1]["body"], {"up_to": 4})
 
+    def test_a_gap_is_not_forgotten_when_messages_behind_it_had_to_be_let_go(self):
+        self.pair(memories=[memory(M1, "goal.fitness", "Runs.")])
+        late = self.node.message("upsert", {"memories": [memory(M2, "goal.b", "Late.")]})  # delayed
+        # Seventy follow it: more than the buffer holds. The last one forgets a memory.
+        for i in range(69):
+            self.node.send("upsert", {"memories": [memory(f"mem_{i:026d}", "goal.x", f"Goal {i}.")]})
+        self.node.send("tombstone", {"ids": [M1]})
+        self.assertEqual(self.sync(), [])
+        self.assertEqual(len(self.storage.load()["down_buffer"]), 64)
+        self.node.to_device(late)
+        self.sync()
+        state = self.storage.load()
+        self.assertEqual(state["down_last"], late["seq"] + 64, "what was buffered is applied")
+        self.assertIn("down_gap_since_ms", state, "the stream is still known to be broken")
+        self.assertIn(M1, [m["id"] for m in self.device.memories()], "the instruction to forget was among what was let go")
+        self.node.received()
+        # So after an hour the device asks for the whole state again, and the snapshot puts it right.
+        self.clock += HOUR + MINUTE
+        self.sync()
+        self.assertIn("resync", self.types(self.node.received()))
+        self.node.send("snapshot", {"part": 1, "parts": 1, "grants": READ_GOALS, "memories": [memory(M2, "goal.b", "Late.")]})
+        events = self.sync()
+        self.assertIn(M1, [i for e in events if e["type"] == "purge" for i in e["ids"]])
+        self.assertEqual([m["id"] for m in self.device.memories()], [M2])
+        state = self.storage.load()
+        self.assertNotIn("down_gap_since_ms", state)
+        self.assertNotIn("down_dropped", state)
+
     def test_a_replayed_snapshot_cannot_bring_a_deleted_memory_back(self):
         self.pair(memories=[memory(M1, "goal.fitness", "Wants to run a half marathon.")])
         old = self.node.message("snapshot", {"part": 1, "parts": 1, "grants": READ_GOALS, "memories": [memory(M1, "goal.fitness", "Wants to run a half marathon.")]}, seq=1)

@@ -233,7 +233,7 @@ void main() {
 
     test('a cloud written in dart pairs with a typed code', () async {
       final d = await device(kind: 'cloud', category: 'ai_desk_device');
-      await expectLater(d.pair([], code: 'AAAA-AAAA-AAAA', relay: relayUrl), throwsA(isA<Exception>()));
+      await expectLater(d.pair([], code: 'AAAA-AAAA-AAAA', relay: relayUrl), throwsA(isA<DeviceError>().having((e) => e.message, 'message', contains('No invitation was found'))));
       final (paired, _) = await pair(d, [
         {'category': 'interest.*', 'actions': ['read', 'propose']},
       ], code: true);

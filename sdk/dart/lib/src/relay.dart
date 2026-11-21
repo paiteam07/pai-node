@@ -200,7 +200,9 @@ class RelayClient implements RelayApi {
       }
       if (status >= 300 && status < 400) throw RelayError(0, 'The relay could not be reached.');
       // Whole seconds only, as the spec's relay sends them. Anything else is read as no advice at all.
-      final header = (response.headers.value('retry-after') ?? '').replaceAll(RegExp(r'^[ \t]+|[ \t]+$'), '');
+      // A header sent twice says nothing that can be relied on.
+      final sent = response.headers['retry-after'];
+      final header = (sent != null && sent.length == 1 ? sent.single : '').replaceAll(RegExp(r'^[ \t]+|[ \t]+$'), '');
       final retry = _retryRe.hasMatch(header) ? int.parse(header) : 0;
       return _Answer(status, Uint8List(0), retry > 0 ? retry : null);
     }
