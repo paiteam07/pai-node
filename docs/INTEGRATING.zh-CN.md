@@ -4,7 +4,7 @@
 
 依据的是 PAI 协议 0.1（`pai-protocol` 提交 `b60ffbf`）。协议规范是最终依据，本指南说明如何用本仓库的 SDK 满足规范。背后的设计见 [DESIGN-devices.md](DESIGN-devices.md)。英文版见 [INTEGRATING.md](INTEGRATING.md)，两个版本内容一致，如有出入以英文版为准。
 
-**目前的状态。** 有两个 SDK：TypeScript 和 Python，都运行在服务端。手机 app 和单片机的 SDK 还没有，公网中继也还没有人运营。今天你可以在自己的机器上把接入做完并完整测试，但还不能交付给用户。
+**目前的状态。** 有三个 SDK：TypeScript 和 Python 运行在服务端，Dart 用于 Flutter app。Dart SDK 还没有在手机上的 app 里运行过。原生手机 app（Kotlin、Swift）和单片机的 SDK 还没有，公网中继也还没有人运营。今天你可以在自己的机器上把接入做完并完整测试，但还不能交付给用户。
 
 ## 目录
 
@@ -113,7 +113,25 @@ systemPrompt += '\n\n' + device.context({ limit: 20 });
 const ref = await device.propose([{ category: 'preference.travel', content: 'Prefers window seats.' }]);
 ```
 
-两个 SDK 的行为相同，保存的状态结构也相同。Python 的调用是同步的；在 `asyncio` 服务里请用 `asyncio.to_thread` 调用。TypeScript SDK 目前直接使用本仓库的构建产物，还没有作为独立的包发布。
+Dart，用在 Flutter app 里：
+
+```dart
+final device = await PaiDevice.open(
+  storage: myStorage,
+  profile: const DeviceProfile(kind: 'device', deviceCategory: 'ai_wearable', maker: 'Example Rings', model: 'Ring 2', name: 'My ring'),
+);
+await device.pair([{'category': 'schedule.*', 'actions': ['read', 'propose']}], invitation: scannedText);
+
+final result = await device.sync();
+for (final event in result.events) {
+  if (event['type'] == 'purge') await deleteFromEverythingWeKeep(event['ids']);
+}
+await device.handled(result.token);
+
+systemPrompt += '\n\n${device.context(limit: 20)}';
+```
+
+三个 SDK 的行为相同，保存的状态结构也相同。本指南用某一种语言展示的调用，在另外两种语言里名字相同、写法随各自的习惯（`allow_relay`、`allowRelay`；`result["token"]`、`result.token`）。Python 的调用是同步的；在 `asyncio` 服务里请用 `asyncio.to_thread` 调用。TypeScript SDK 目前直接使用本仓库的构建产物，Dart SDK（`sdk/dart`，见它的 README）目前以路径依赖的方式使用；两者都还没有作为独立的包发布。Dart SDK 还没有在手机上的 app 里运行过。
 
 ## 5. 配对
 
@@ -245,7 +263,7 @@ const ref = await device.propose([{ category: 'preference.travel', content: 'Pre
 - `FileStorage` 每个用户写一个文件，只有进程所有者可读。适合开发和小规模部署。
 - 生产环境请把状态存进你的数据库，并用密钥服务里的密钥加密。
 - 绝不要把两个用户放进同一份状态，也绝不要用旧的状态副本覆盖新的：序号会重复，已删除的记忆会回来。
-- 两个 SDK 的状态结构相同。
+- 三个 SDK 的状态结构相同。
 
 **`save` 的两条规则。** SDK 自带的存储都遵守（`FileStorage` 在文件旁边加锁，所以跨进程也成立）；你自己的存储也必须遵守。
 
@@ -254,7 +272,7 @@ const ref = await device.propose([{ category: 'preference.travel', content: 'Pre
 
 **每份状态只有一个活动实例。** SDK 对象在两次调用之间把状态保存在内存里。如果两个对象同时处理同一个用户的状态（两台服务器、两个进程、重叠的重试），后一个本来会把它较旧的副本写回去，用户已经忘记的记忆就会回来。第 2 条规则防止了这一点：后一个对象的保存被拒绝，它重新加载已存的状态，正在进行的那次调用抛出 `DeviceError`（"Another instance is working with this stored state"）。不会丢任何东西，重新调用即可。要完全避免这个错误，可以让对象只存在于一次请求期间，或者对每个用户加一把锁。
 
-同一个对象可以被多个线程（Python）或重叠的调用（TypeScript）使用。与中继通信的调用一次只执行一个；读取缓存不需要等它们，也不需要等你的存储。
+同一个对象可以被多个线程（Python）或重叠的调用（TypeScript、Dart）使用。与中继通信的调用一次只执行一个；读取缓存不需要等它们，也不需要等你的存储。
 
 **上限。** 一个接入点最多保存 50,000 条记忆、合计 64 MiB，单条记忆不超过 32 KiB。节点发来的超出部分不会被保存。
 
@@ -273,7 +291,7 @@ const ref = await device.propose([{ category: 'preference.travel', content: 'Pre
 
 ## 11. 安全检查清单
 
-- **限制你会连接的中继。** 邀请里写着中继地址，而邀请来自你的用户。中继地址的形式是 `https://`、由纯 ASCII 标签组成的主机名、可选的端口、可选的由普通段组成的路径；除此之外两个 SDK 一律拒绝（不接受用户名、查询串、`..`、百分号转义和国际化域名），这样同一个地址在任何地方指的都是同一个中继。默认情况下 SDK 还要求公网主机名，拒绝任何写法的数字地址、单段名称和内网名称。它不跟随重定向，并且每个请求只有一个总时限。Python SDK 不使用环境变量里的代理设置；TypeScript SDK 使用 Node 的 `fetch`，只有在明确要求 Node 这样做时（`NODE_USE_ENV_PROXY`）才会使用。这项检查只看名称。如果你的服务和其他服务在同一个内网，请传入你自己的规则（Python 的 `allow_relay`，TypeScript 的 `allowRelay`）：一份你接受的中继名单，或者检查名称解析出的地址。
+- **限制你会连接的中继。** 邀请里写着中继地址，而邀请来自你的用户。中继地址的形式是 `https://`、由纯 ASCII 标签组成的主机名、可选的端口、可选的由普通段组成的路径；除此之外所有 SDK 一律拒绝（不接受用户名、查询串、`..`、百分号转义和国际化域名），这样同一个地址在任何地方指的都是同一个中继。默认情况下 SDK 还要求公网主机名，拒绝任何写法的数字地址、单段名称和内网名称。它不跟随重定向，并且每个请求只有一个总时限。Python 和 Dart SDK 不使用环境变量里的代理设置；TypeScript SDK 使用 Node 的 `fetch`，只有在明确要求 Node 这样做时（`NODE_USE_ENV_PROXY`）才会使用。这项检查只看名称。如果你的服务和其他服务在同一个内网，请传入你自己的规则（Python 的 `allow_relay`，TypeScript 的 `allowRelay`）：一份你接受的中继名单，或者检查名称解析出的地址。
 - **你配对的节点属于你的用户，不属于你。** SDK 限制了节点能让你保存的量（缓存条数、快照大小），并忽略一切校验不通过的内容。你自己也要对每个用户的存储设上限。
 - **保护好状态**（第 9 节）。拿到状态的人可以读到该用户授权给你的记忆，并以你的产品的身份和他的节点通信。
 - **不要把记忆内容、密钥或信封写进日志。**
@@ -322,7 +340,7 @@ node dist/cli.js device approve <邀请编号> --yes
 ## 13. 还没有的东西
 
 - **公网中继。** 没有它，接入无法触达真实用户。
-- **手机 app 的 SDK**（Dart、Kotlin、Swift）和**单片机的 SDK**（C）。
+- **原生手机 app 的 SDK**（Kotlin、Swift）和**单片机的 SDK**（C）。Flutter app 使用 Dart SDK。
 - **更换密钥或中继。** 设备不能轮换自己的密钥，也不能跟随节点换到另一个中继。
 - **离开。** 设备无法告诉节点自己已经不在了。
 - **Device Passport。** 该字段目前为空，没有产品会显示为"已验证"。

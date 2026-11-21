@@ -413,13 +413,15 @@ class PaiDevice {
         try {
           pairRequest = buildPairRequest({
             'kind': _profile.kind, 'device_category': _profile.deviceCategory, 'maker': _profile.maker, 'model': _profile.model, 'name': _profile.name,
-            'sign_pk': b64u(sign.publicKey), 'enc_pk': b64u(enc.publicKey), 'inbox': inbox, 'requested': _clone(request), 'passport': null,
+            'sign_pk': b64u(sign.publicKey), 'enc_pk': b64u(enc.publicKey), 'inbox': inbox, 'requested': _clone<List<dynamic>>(request), 'passport': null,
           }, sign.secretKey, fromB64u(invite['secret'] as String));
           if (!matches('pairRequest', pairRequest)) throw DeviceError('The device profile or the requested access is not valid.');
           envelope = sealEnvelope(jsonEncode(pairRequest), fromB64u(invite['node_enc_pk'] as String));
         } on DeviceError {
           rethrow;
-        } on Object {
+        } on Exception {
+          // What the caller passed has no canonical form or does not fit an envelope. A defect in this
+          // library is an Error, not an Exception, and is not hidden behind this message.
           throw DeviceError('The device profile or the requested access is not valid.');
         }
 
@@ -431,7 +433,7 @@ class PaiDevice {
           ..._blank(),
           'keys': {'sign_pk': b64u(sign.publicKey), 'sign_sk': b64u(sign.secretKey), 'enc_pk': b64u(enc.publicKey), 'enc_sk': b64u(enc.secretKey)},
           'inbox': inbox,
-          'pairing': {'invite': invite, 'requested': _clone(request), 'started_ms': now, 'request_hash': requestHash(pairRequest)},
+          'pairing': {'invite': invite, 'requested': _clone<List<dynamic>>(request), 'started_ms': now, 'request_hash': requestHash(pairRequest)},
         };
         try {
           await _save();

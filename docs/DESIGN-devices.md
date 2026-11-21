@@ -137,7 +137,7 @@ The relay (`src/relay`) is one process with one data file: the eight requests of
 
 ## 6. The device SDKs
 
-Two exist, TypeScript and Python. They behave the same, message for message, and keep their state in the same shape. Each is tested against the protocol's vectors, and the Python one also against the reference node and relay as separate processes.
+Three exist: TypeScript (the reference), Python (for a maker's service) and Dart (for Flutter apps). They behave the same, message for message, and keep their state in the same shape. Each is tested against the protocol's vectors. The Python and Dart ones are also tested against the reference node and relay as separate processes, and the Dart one against what the reference computes for a fixed set of inputs (`scripts/make-sdk-vectors.mjs`). The Dart SDK has not yet been run inside an app on a phone.
 
 What an SDK does: pairing by QR text and by code; signing and encryption; streams with ordering, buffering, resending and snapshots; starting streams again under a new node key; the cache and its rules; rendering memories for a prompt; and telling the product what it must delete.
 
@@ -149,8 +149,7 @@ A cloud that serves many users keeps one state per user. Every pairing generates
 
 | SDK | For | Note |
 |---|---|---|
-| Dart | Flutter apps | The app placement |
-| Kotlin, Swift | Native phone apps | The app placement |
+| Kotlin, Swift | Native phone apps | The app placement. Flutter apps use the Dart SDK. |
 | C | Microcontrollers | Checking a signature needs the received object in canonical form (RFC 8785), including its number formatting. That is heavy on a small device. The spec has this as an open question (H14); the C SDK waits for it. |
 
 ## 7. A second computer, and other hosts for the node

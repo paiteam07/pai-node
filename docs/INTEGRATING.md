@@ -4,7 +4,7 @@ This guide is for the people who build an AI product (a ring, earbuds, glasses, 
 
 It follows PAI Protocol 0.1 (`pai-protocol` commit `b60ffbf`). The protocol's specification is the authority; this guide explains how to meet it with the SDKs in this repository. The design behind it is in [DESIGN-devices.md](DESIGN-devices.md). A Chinese version is in [INTEGRATING.zh-CN.md](INTEGRATING.zh-CN.md).
 
-**Where things stand.** There are two SDKs, TypeScript and Python, both for a service that runs on a server. There is no SDK yet for phone apps or microcontrollers, and nobody operates a public relay yet. Today you can build and test an integration end to end on your own machines; you cannot ship it to users.
+**Where things stand.** There are three SDKs: TypeScript and Python, for a service that runs on a server, and Dart, for Flutter apps. The Dart SDK has not yet been run inside an app on a phone. There is no SDK yet for native phone apps (Kotlin, Swift) or microcontrollers, and nobody operates a public relay yet. Today you can build and test an integration end to end on your own machines; you cannot ship it to users.
 
 ## Contents
 
@@ -113,7 +113,25 @@ systemPrompt += '\n\n' + device.context({ limit: 20 });
 const ref = await device.propose([{ category: 'preference.travel', content: 'Prefers window seats.' }]);
 ```
 
-The two SDKs behave the same and keep their state in the same shape. The Python calls are synchronous; in an `asyncio` service, run them with `asyncio.to_thread`. The TypeScript SDK is used from this repository's build for now; it is not published as a package of its own.
+Dart, in a Flutter app:
+
+```dart
+final device = await PaiDevice.open(
+  storage: myStorage,
+  profile: const DeviceProfile(kind: 'device', deviceCategory: 'ai_wearable', maker: 'Example Rings', model: 'Ring 2', name: 'My ring'),
+);
+await device.pair([{'category': 'schedule.*', 'actions': ['read', 'propose']}], invitation: scannedText);
+
+final result = await device.sync();
+for (final event in result.events) {
+  if (event['type'] == 'purge') await deleteFromEverythingWeKeep(event['ids']);
+}
+await device.handled(result.token);
+
+systemPrompt += '\n\n${device.context(limit: 20)}';
+```
+
+The three SDKs behave the same and keep their state in the same shape. Where this guide shows a call in one language, the others have it under the same name in their own style (`allow_relay`, `allowRelay`; `result["token"]`, `result.token`). The Python calls are synchronous; in an `asyncio` service, run them with `asyncio.to_thread`. The TypeScript SDK is used from this repository's build for now, and the Dart SDK (`sdk/dart`, see its README) as a path dependency; neither is published as a package of its own. The Dart SDK has not yet been run inside an app on a phone.
 
 ## 5. Pairing
 
@@ -245,7 +263,7 @@ The storage is any object with `load()` and `save(state)`. The state is one JSON
 - `FileStorage` writes one file per user, readable only by the owner of the process. It is for development and small deployments.
 - In production, keep the state in your database, encrypted with a key from your key service.
 - Never put two users in one state, and never restore an old copy of a state over a newer one: sequence numbers would repeat, and deleted memories would return.
-- The state has the same shape in both SDKs.
+- The state has the same shape in all three SDKs.
 
 **The two rules of `save`.** The storages in the SDKs keep them (`FileStorage` with a lock beside the file, so also between processes); yours must too.
 
@@ -254,7 +272,7 @@ The storage is any object with `load()` and `save(state)`. The state is one JSON
 
 **One live instance per state.** The SDK object holds the state in memory between calls. If two objects work on the same user's state at once (two servers, two processes, a retry that overlaps), the second would otherwise write its older copy back, and a memory the person had forgotten would return. Rule 2 is what prevents that: the second object's save is refused, it reloads what is stored, and the call that was under way raises `DeviceError` ("Another instance is working with this stored state"). Nothing is lost; call again. To avoid the error altogether, open the object for the length of one request, or hold a lock per user around it.
 
-The object can be used from several threads (Python) or overlapping calls (TypeScript). Calls that talk to the relay run one at a time; reads of the cache do not wait for them, nor for your storage.
+The object can be used from several threads (Python) or overlapping calls (TypeScript, Dart). Calls that talk to the relay run one at a time; reads of the cache do not wait for them, nor for your storage.
 
 **Limits.** An end point holds at most 50,000 memories and 64 MiB of them, and no single memory above 32 KiB. What a node sends beyond that is not stored.
 
@@ -273,7 +291,7 @@ The object can be used from several threads (Python) or overlapping calls (TypeS
 
 ## 11. Security checklist
 
-- **Restrict the relays you connect to.** An invitation names its relay, and invitations come from your users. A relay address is `https://`, a host name of plain ASCII labels, optionally a port, and optionally a path of plain segments; anything else is refused in both SDKs (no user names, queries, `..`, percent escapes or international names), so that an address always names the same relay everywhere. By default the SDK also wants a public host name and refuses numbers in any notation, single-label names and internal names. It follows no redirects and gives every request one deadline. The Python SDK uses no proxy settings from the environment; the TypeScript SDK uses Node's `fetch`, which uses them only when Node is told to (`NODE_USE_ENV_PROXY`). That check looks at the name only. If your service runs inside a network with other services, pass your own rule (`allow_relay` in Python, `allowRelay` in TypeScript): a list of relays you accept, or a check of what the name resolves to.
+- **Restrict the relays you connect to.** An invitation names its relay, and invitations come from your users. A relay address is `https://`, a host name of plain ASCII labels, optionally a port, and optionally a path of plain segments; anything else is refused in every SDK (no user names, queries, `..`, percent escapes or international names), so that an address always names the same relay everywhere. By default the SDK also wants a public host name and refuses numbers in any notation, single-label names and internal names. It follows no redirects and gives every request one deadline. The Python and Dart SDKs use no proxy settings from the environment; the TypeScript SDK uses Node's `fetch`, which uses them only when Node is told to (`NODE_USE_ENV_PROXY`). That check looks at the name only. If your service runs inside a network with other services, pass your own rule (`allow_relay` in Python, `allowRelay` in TypeScript): a list of relays you accept, or a check of what the name resolves to.
 - **The node you pair with belongs to your user, not to you.** The SDK bounds what a node can make you hold (cache entries, snapshot size) and ignores anything that does not check out. Keep your own limits on storage per user as well.
 - **Protect the state** (section 9). Whoever has it can read that user's granted memory and speak as your product to their node.
 - **Do not log memory content,** keys or envelopes.
@@ -322,7 +340,7 @@ The node's own interface (`node dist/cli.js ui`) shows the same things on a page
 ## 13. What is not there yet
 
 - **A public relay.** Without one, an integration cannot reach real users.
-- **SDKs for phone apps** (Dart, Kotlin, Swift) and **for microcontrollers** (C).
+- **SDKs for native phone apps** (Kotlin, Swift) and **for microcontrollers** (C). Flutter apps use the Dart SDK.
 - **Changing keys or relays.** A device cannot rotate its keys, and cannot follow a node to another relay.
 - **Leaving.** A device cannot tell the node it has gone.
 - **Device Passport.** The field is sent as empty; no product is shown as verified.

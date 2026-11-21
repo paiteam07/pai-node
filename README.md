@@ -170,6 +170,7 @@ These parts are in this repository:
 | Relay | `src/relay/` | `node dist/relay/cli.js --data relay.db --port 4725`. It speaks plain HTTP; put a TLS terminator in front. |
 | Device SDK (TypeScript) and a simulated device | `src/device/` | `node dist/device/sim.js --state ring.json pair --qr "pai-pair:…" --ask "schedule.*:read,propose"` |
 | Device SDK (Python) | `sdk/python/` | `pip install -e sdk/python`; see its [README](sdk/python/README.md) |
+| Device SDK (Dart, for Flutter apps) | `sdk/dart/` | A path dependency for now; see its [README](sdk/dart/README.md) |
 
 **See all of it work on this computer**, with nothing leaving it:
 
@@ -271,7 +272,7 @@ Things worth knowing:
 | §7.4 Pairing | Invitations by QR text and by 12-character code (Argon2id drop); a pairing inbox with its own key per invitation; requests checked by MAC and signature and by arrival time; one request per invitation; approval within what was asked; confirmation bound to the request; decline with a MAC; expiry |
 | §8 Inbox, node side | Envelopes in four lengths; signed stream messages; downlink (`snapshot` in parts, `upsert`, `tombstone`, `grant_update` with `purge`, `result`, `unpaired`); uplink (`propose`, `forget`, `ack`, `resync`) with ordering, buffering, the 24-hour gap rule and stored results; acknowledgement tracking |
 | §8.2 Relay profile | The eight requests, signed requests, the four envelope lengths, retention, drops handed out once, rate limits, `listen` as server-sent events |
-| §2.4, §12.1 Device profile | The SDKs (TypeScript and Python): pairing by QR text, whether the device or its maker's app scans it, and by typed code; streams, starting streams again under a new node key, the cache rules, and what the product must delete from its own copies |
+| §2.4, §12.1 Device profile | The SDKs (TypeScript, Python and Dart): pairing by QR text, whether the device or its maker's app scans it, and by typed code; streams, starting streams again under a new node key, the cache rules, and what the product must delete from its own copies |
 
 ## What is not implemented
 
@@ -286,7 +287,7 @@ Stated plainly, so nobody assumes otherwise. This node does **not** yet pass Cor
 - **The SDK's relay check is by name.** A maker's cloud that accepts invitations from users should pass its own rule (`allowRelay`) or resolve and check addresses itself.
 - **The device bridge** for AI apps on a second computer. (§5.11)
 - **A public relay.** None is operated yet. See the section on devices for what that means for pairing by code.
-- **SDKs for phone apps and microcontrollers.** The device SDKs are TypeScript and Python, both for a service on a server.
+- **SDKs for native phone apps and microcontrollers.** The device SDKs are TypeScript and Python, for a service on a server, and Dart, for Flutter apps. The Dart SDK has been run on the Dart VM only, not yet inside an app on a phone. Kotlin, Swift and C do not exist.
 - **Identity key rotation.** A leaked recovery key cannot be replaced; the spec has no way to do it either. (§7.6)
 - **Remote MCP** (the Full profile): no Streamable HTTP, tunnel or OAuth. (§6.8)
 - **Change notifications.** No `notifications/tools/list_changed` and no resource subscriptions. Grant changes still apply on the next request. (§5.2.1, §5.9)
@@ -344,6 +345,7 @@ The tests need no build: Node runs the TypeScript sources directly.
 | `test/link.test.ts` | Pairing end to end with a node, a relay and SDK devices: both paths, one request per invitation, late requests, approval within what was asked, unanswered requests, one worker at a time |
 | `test/streams.test.ts` | Downlink, superseded versions, restricted categories, generic source names, multi-part snapshots; forgetting with confirmations; uplink ordering, gaps and bad input; lost messages in both directions; grants and unpairing; replayed and forged messages from a relay |
 | `test/review-link.test.ts` | Regression tests for the defects an independent review of this part found: a pairing key that cannot be sealed to, one inbox holding back all others, lost revocations, deletions reported to the product at most once, content traces and edits in the record of what was sent, unbounded tables and logs, unanswered requests, device-supplied text |
+| `sdk/dart/test/` (run there, see its README) | The Dart SDK: every answer of its wire layer against what this implementation computes (`scripts/make-sdk-vectors.mjs`), the same device tests as the Python SDK, and three runs against this node and relay as separate processes |
 | `sdk/python/tests/` (run there, see its README) | The Python SDK: the protocol's vectors, the device's rules, and three runs against this node and relay as separate processes |
 | `test/restore-link.test.ts` | Restoring on a new machine: devices follow the new certificate without pairing again; certificates for another identity are not taken over |
 | `test/mcp.test.ts` | End to end over stdio with the official MCP client, on 2026-07-28 and through the 2025 handshake, including elicitation on both |
