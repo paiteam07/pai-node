@@ -81,7 +81,7 @@ result = device.sync()
 for event in result["events"]:
     if event["type"] == "purge":
         delete_from_everything_we_keep(event["ids"])     # "all" 表示这个用户的全部内容
-device.handled()                                          # 处理完事件之后才调用
+device.handled(result["token"])                           # 处理完事件之后才调用
 
 # 3. 使用记忆。
 system_prompt += "\n\n" + device.context(limit=20)
@@ -105,9 +105,9 @@ await device.pair({ invitation: 'pai-pair:...', request: [
   { category: 'preference.*', actions: ['read', 'propose'] },
   { category: 'schedule.*', actions: ['read'] } ] });
 
-const { events } = await device.sync();
+const { events, token } = await device.sync();
 for (const event of events) if (event.type === 'purge') await deleteFromEverythingWeKeep(event.ids);
-await device.handled();
+await device.handled(token);
 
 systemPrompt += '\n\n' + device.context({ limit: 20 });
 const ref = await device.propose([{ category: 'preference.travel', content: 'Prefers window seats.' }]);
@@ -163,10 +163,20 @@ const ref = await device.propose([{ category: 'preference.travel', content: 'Pre
 
 `sync()` 会取回中继上为你保存的消息，校验并应用，发出你排队的消息，然后返回：
 
-- `events`：产品尚未确认的全部事件，按时间先后排列。
-- `problem`：中继连不上或拒绝时才有值。不会丢任何东西，稍后再调用即可。
+- `events`：产品尚未确认的全部事件，按时间先后排列。之前的调用已经返回过、但还没确认的事件也在里面。
+- `token`：一个数字，恰好指代这次结果里的这些事件。
+- `problem`：同步没能完成时才有值。不会丢任何东西，稍后再调用即可。取值见下表。
 
-**约定。** 先处理事件，再调用 `handled()`。在此之前，下一次 `sync()` 会再次返回同样的事件，崩溃或重启之后也一样，因为事件和状态存在一起。节点用来计为"这台设备已删除"的确认，只会在 `handled()` 之后发出。如果你没有删除就调用 `handled()`，用户看到的就是不实的信息。
+**约定。** 先处理事件，再用你处理的那次结果的 token 调用 `handled(token)`。在此之前，下一次 `sync()` 会再次返回同样的事件，崩溃或重启之后也一样，因为事件和状态存在一起。节点用来计为"这台设备已删除"的确认，只会在 `handled(token)` 之后发出。如果你没有删除就调用它，用户看到的就是不实的信息。
+
+当你的服务里有两处在同步同一个用户时，token 保证了安全：`handled(token)` 只确认那一次结果里的事件，不会确认之后才到的事件。已经用过的 token 不会确认任何东西。
+
+| `problem` | 含义 | 你要做什么 |
+|---|---|---|
+| `unreachable` | 中继连不上、应答太慢，或返回了无法使用的内容。 | 稍后再调用 `sync()`。 |
+| `relay_429` | 中继要求你放慢。 | 稍后再调用 `sync()`，并降低频率。 |
+| `relay_` 加其他状态码，例如 `relay_503` | 中继以该 HTTP 状态码应答。 | 稍后再调用 `sync()`。 |
+| `events_not_handled` | 已有 20,000 个事件在等待 `handled(token)`。在你确认之前不会再取新消息。 | 处理事件并调用 `handled(token)`。 |
 
 | 事件 | 字段 | 该做什么 |
 |---|---|---|
@@ -233,9 +243,20 @@ const ref = await device.propose([{ category: 'preference.travel', content: 'Pre
 存储可以是任何带有 `load()` 和 `save(state)` 的对象。状态是每个用户一份 JSON 文档：密钥、配对信息、流的位置、缓存、排队的消息和待处理的事件。
 
 - `FileStorage` 每个用户写一个文件，只有进程所有者可读。适合开发和小规模部署。
-- 生产环境请把状态存进你的数据库，并用密钥服务里的密钥加密。`save` 必须在写入持久化之后才返回：SDK 紧接着就会向中继确认消息已收到。
+- 生产环境请把状态存进你的数据库，并用密钥服务里的密钥加密。
 - 绝不要把两个用户放进同一份状态，也绝不要用旧的状态副本覆盖新的：序号会重复，已删除的记忆会回来。
 - 两个 SDK 的状态结构相同。
+
+**`save` 的两条规则。** SDK 自带的两种存储都遵守；你自己的存储也必须遵守。
+
+1. **返回时已经持久化。** SDK 在 `save` 之后紧接着向中继确认消息已收到，中继随即删除这些消息。
+2. **只接受下一个修订号。** 状态里有一个数字 `rev`，SDK 每保存一次就加一。只有当新状态的 `rev` 恰好比已存状态的 `rev` 大一（或者还没有存过任何状态）时，`save` 才能写入；否则必须抛出 `StaleStateError`，并且什么都不写。检查和写入必须是一个原子步骤。用 SQL 就是一条语句：`UPDATE ... SET state = :new WHERE user = :user AND rev = :new_rev - 1`，没有行被更新时报错。
+
+**每份状态只有一个活动实例。** SDK 对象在两次调用之间把状态保存在内存里。如果两个对象同时处理同一个用户的状态（两台服务器、两个进程、重叠的重试），后一个本来会把它较旧的副本写回去，用户已经忘记的记忆就会回来。第 2 条规则防止了这一点：后一个对象的保存被拒绝，它重新加载已存的状态，正在进行的那次调用抛出 `DeviceError`（"Another instance is working with this stored state"）。不会丢任何东西，重新调用即可。要完全避免这个错误，可以让对象只存在于一次请求期间，或者对每个用户加一把锁。
+
+同一个对象可以被多个线程（Python）或重叠的调用（TypeScript）使用。与中继通信的调用一次只执行一个；读取缓存不需要等它们。
+
+**上限。** 一个接入点最多保存 50,000 条记忆、合计 64 MiB，单条记忆不超过 32 KiB。节点发来的超出部分不会被保存。
 
 ## 10. 出问题时
 
@@ -244,14 +265,15 @@ const ref = await device.propose([{ category: 'preference.travel', content: 'Pre
 | 中继连不上 | `sync()` 返回 `problem: "unreachable"`。`propose` 和 `forget` 的消息继续排队。 | 稍后再调用 `sync()`。 |
 | 用户的电脑关着 | 接入点用缓存工作。提议在中继上最多等 30 天。 | 不用做什么。 |
 | 同步到一半进程崩溃 | 状态和事件在通知中继之前已经一起存好。 | 重启后调用 `sync()`：事件还在。 |
+| 两个实例处理了同一个用户的状态 | 后一次保存被拒绝，调用抛出 `DeviceError`。该实例已经重新加载了已存的状态。 | 重新调用。如何避免见第 9 节。 |
 | 节点发来的某条消息丢了 | SDK 发现缺口，一小时后请求快照并替换缓存。节点收不到确认时也会重发全部状态。 | 照常处理 `purge` 和 `upsert` 事件。 |
 | 用户换了电脑 | `node_moved`，然后是一次快照。 | 不用做什么。 |
 | 用户移除了你的产品 | 先是 `"all"` 的 `purge`，然后 `unpaired`。 | 删除这个用户的全部内容。要重新连接，需要重新配对。 |
-| 用户注销了在你这里的账号 | | 调用 `unpair()`，删除状态，并请用户在他的节点上移除这台设备。协议目前还没有让设备主动告知"我已离开"的消息。 |
+| 用户注销了在你这里的账号 | `unpair()` 丢弃密钥、配对信息和缓存，并返回和 `sync()` 一样的结果：尚未确认的事件，最后是 `"all"` 的 `purge` 和 `unpaired`。 | 调用 `unpair()`，处理事件，调用 `handled(token)`，然后删除状态。请用户在他的节点上移除这台设备：协议目前还没有让设备主动告知"我已离开"的消息。 |
 
 ## 11. 安全检查清单
 
-- **限制你会连接的中继。** 邀请里写着中继地址，而邀请来自你的用户。SDK 默认只接受带公网主机名的 `https` 地址，拒绝数字地址、单段名称和内网名称，并且不跟随重定向。这项检查只看名称。如果你的服务和其他服务在同一个内网，请传入你自己的规则（Python 的 `allow_relay`，TypeScript 的 `allowRelay`）：一份你接受的中继名单，或者检查名称解析出的地址。
+- **限制你会连接的中继。** 邀请里写着中继地址，而邀请来自你的用户。中继地址的形式是 `https://`、由纯 ASCII 标签组成的主机名、可选的端口、可选的由普通段组成的路径；除此之外两个 SDK 一律拒绝（不接受用户名、查询串、`..`、百分号转义和国际化域名），这样同一个地址在任何地方指的都是同一个中继。默认情况下 SDK 还要求公网主机名，拒绝任何写法的数字地址、单段名称和内网名称。它不跟随重定向，不使用环境变量里的代理设置，并且每个请求只有一个总时限。这项检查只看名称。如果你的服务和其他服务在同一个内网，请传入你自己的规则（Python 的 `allow_relay`，TypeScript 的 `allowRelay`）：一份你接受的中继名单，或者检查名称解析出的地址。
 - **你配对的节点属于你的用户，不属于你。** SDK 限制了节点能让你保存的量（缓存条数、快照大小），并忽略一切校验不通过的内容。你自己也要对每个用户的存储设上限。
 - **保护好状态**（第 9 节）。拿到状态的人可以读到该用户授权给你的记忆，并以你的产品的身份和他的节点通信。
 - **不要把记忆内容、密钥或信封写进日志。**

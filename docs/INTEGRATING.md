@@ -81,7 +81,7 @@ result = device.sync()
 for event in result["events"]:
     if event["type"] == "purge":
         delete_from_everything_we_keep(event["ids"])     # "all" means everything from this user
-device.handled()                                          # only after you have acted on the events
+device.handled(result["token"])                           # only after you have acted on the events
 
 # 3. Use memory.
 system_prompt += "\n\n" + device.context(limit=20)
@@ -105,9 +105,9 @@ await device.pair({ invitation: 'pai-pair:...', request: [
   { category: 'preference.*', actions: ['read', 'propose'] },
   { category: 'schedule.*', actions: ['read'] } ] });
 
-const { events } = await device.sync();
+const { events, token } = await device.sync();
 for (const event of events) if (event.type === 'purge') await deleteFromEverythingWeKeep(event.ids);
-await device.handled();
+await device.handled(token);
 
 systemPrompt += '\n\n' + device.context({ limit: 20 });
 const ref = await device.propose([{ category: 'preference.travel', content: 'Prefers window seats.' }]);
@@ -163,10 +163,20 @@ The name, maker and model are shown to the person as plain text and are yours to
 
 `sync()` fetches what the relay holds for you, checks and applies it, sends what you have queued, and returns:
 
-- `events`: everything your product has not confirmed yet, oldest first.
-- `problem`: set when the relay could not be reached or refused. Nothing is lost; call again later.
+- `events`: everything your product has not confirmed yet, oldest first. This includes events an earlier call already returned.
+- `token`: a number that names exactly the events in this result.
+- `problem`: set when the sync could not finish. Nothing is lost; call again later. The values are in the table below.
 
-**The contract.** Act on the events, then call `handled()`. Until you do, the same events are returned again by the next `sync()`, also after a crash or a restart, because they are stored with the state. The acknowledgement that the node counts as "deleted on this device" is sent only after `handled()`. If you call `handled()` without having deleted, the person is told something untrue.
+**The contract.** Act on the events, then call `handled(token)` with the token of the result you acted on. Until you do, the same events are returned again by the next `sync()`, also after a crash or a restart, because they are stored with the state. The acknowledgement that the node counts as "deleted on this device" is sent only after `handled(token)`. If you call it without having deleted, the person is told something untrue.
+
+The token is what makes this safe when two parts of your service sync the same user: `handled(token)` confirms the events of that one result and nothing that arrived after it. A token that was already used confirms nothing.
+
+| `problem` | Meaning | What to do |
+|---|---|---|
+| `unreachable` | The relay could not be reached, answered too slowly, or sent something unusable. | Call `sync()` again later. |
+| `relay_429` | The relay asked you to slow down. | Call `sync()` again later, less often. |
+| `relay_` and another status, for example `relay_503` | The relay answered with that HTTP status. | Call `sync()` again later. |
+| `events_not_handled` | 20,000 events are waiting for `handled(token)`. Nothing new is fetched until you confirm them. | Act on the events and call `handled(token)`. |
 
 | Event | Fields | What to do |
 |---|---|---|
@@ -181,7 +191,7 @@ The name, maker and model are shown to the person as plain text and are yours to
 
 The reasons of a `purge`: `deleted` (forgotten, or replaced by a newer version), `grant` (a grant was withdrawn, narrowed or ran out), `expired` (the memory's own `valid_until` passed), `snapshot` (the node sent the whole state again and this was no longer in it), `unpaired`.
 
-The SDK also enforces two rules on its own, without waiting for the node: a memory past its `valid_until` is not returned any more, and a grant that has run out no longer covers anything.
+The SDK also enforces two rules on its own, without waiting for the node and without needing the relay: a memory past its `valid_until` is not returned any more, and a grant that has run out no longer covers anything. `memories()`, `search()` and `context()` apply both at the moment you call them; the matching `purge` event comes with the next `sync()`.
 
 **How often to sync.** At the start of every conversation, so that a forgotten memory is not used; and at least every 24 hours while your service runs, so that deletions do not wait for the next conversation.
 
@@ -233,9 +243,20 @@ You do not have to retry. An unanswered message is sent again by the SDK after a
 The storage is any object with `load()` and `save(state)`. The state is one JSON document per user: keys, the pairing, stream positions, the cache, queued messages and pending events.
 
 - `FileStorage` writes one file per user, readable only by the owner of the process. It is for development and small deployments.
-- In production, keep the state in your database, encrypted with a key from your key service. Implement `save` so that it returns only when the write is durable: the SDK acknowledges messages to the relay right after it.
+- In production, keep the state in your database, encrypted with a key from your key service.
 - Never put two users in one state, and never restore an old copy of a state over a newer one: sequence numbers would repeat, and deleted memories would return.
 - The state has the same shape in both SDKs.
+
+**The two rules of `save`.** Both storages in the SDKs keep them; yours must too.
+
+1. **Durable when it returns.** The SDK acknowledges messages to the relay right after `save`, and the relay then deletes them.
+2. **Only the next revision.** The state carries a number, `rev`, that the SDK raises by one for every save. `save` must store the state only if its `rev` is exactly one above the `rev` of what is stored (or nothing is stored yet), and otherwise raise `StaleStateError` without storing anything. Check and write must be one atomic step. In SQL that is one statement: `UPDATE ... SET state = :new WHERE user = :user AND rev = :new_rev - 1`, and an error when no row changed.
+
+**One live instance per state.** The SDK object holds the state in memory between calls. If two objects work on the same user's state at once (two servers, two processes, a retry that overlaps), the second would otherwise write its older copy back, and a memory the person had forgotten would return. Rule 2 is what prevents that: the second object's save is refused, it reloads what is stored, and the call that was under way raises `DeviceError` ("Another instance is working with this stored state"). Nothing is lost; call again. To avoid the error altogether, open the object for the length of one request, or hold a lock per user around it.
+
+The object can be used from several threads (Python) or overlapping calls (TypeScript). Calls that talk to the relay run one at a time; reads of the cache do not wait for them.
+
+**Limits.** An end point holds at most 50,000 memories and 64 MiB of them, and no single memory above 32 KiB. What a node sends beyond that is not stored.
 
 ## 10. When things go wrong
 
@@ -244,14 +265,15 @@ The storage is any object with `load()` and `save(state)`. The state is one JSON
 | The relay cannot be reached | `sync()` returns `problem: "unreachable"`. `propose` and `forget` keep the message queued. | Call `sync()` again later. |
 | The person's computer is off | Your end point works from its cache. Proposals wait on the relay for up to 30 days. | Nothing. |
 | Your process dies in the middle of a sync | State and events were stored together before the relay was told. | Start again and call `sync()`: the events are still there. |
+| Two instances worked on one user's state | The later save is refused, and the call raises `DeviceError`. That instance has reloaded the stored state. | Call again. See section 9 for how to avoid it. |
 | A message from the node was lost | The SDK sees the gap, asks for a snapshot after an hour, and replaces its cache. The node also sends the state again when it gets no acknowledgement. | Act on the `purge` and `upsert` events as usual. |
 | The person moves to a new computer | `node_moved`, then a snapshot. | Nothing. |
 | The person removes your product | `purge` with `"all"`, then `unpaired`. | Delete everything from this user. To connect again, pair again. |
-| Your user deletes their account with you | | Call `unpair()`, delete the state, and ask the user to remove the device on their node. The protocol has no message yet for a device to say it has left. |
+| Your user deletes their account with you | `unpair()` drops keys, pairing and cache, and returns what `sync()` returns: the events still open, ending with a `purge` of `"all"` and `unpaired`. | Call `unpair()`, act on the events, call `handled(token)`, then delete the state. Ask the user to remove the device on their node: the protocol has no message yet for a device to say it has left. |
 
 ## 11. Security checklist
 
-- **Restrict the relays you connect to.** An invitation names its relay, and invitations come from your users. By default the SDK accepts `https` addresses with a public host name and refuses numbers, single-label names and internal names; it follows no redirects. That check looks at the name only. If your service runs inside a network with other services, pass your own rule (`allow_relay` in Python, `allowRelay` in TypeScript): a list of relays you accept, or a check of what the name resolves to.
+- **Restrict the relays you connect to.** An invitation names its relay, and invitations come from your users. A relay address is `https://`, a host name of plain ASCII labels, optionally a port, and optionally a path of plain segments; anything else is refused in both SDKs (no user names, queries, `..`, percent escapes or international names), so that an address always names the same relay everywhere. By default the SDK also wants a public host name and refuses numbers in any notation, single-label names and internal names. It follows no redirects, uses no proxy settings from the environment, and gives every request one deadline. That check looks at the name only. If your service runs inside a network with other services, pass your own rule (`allow_relay` in Python, `allowRelay` in TypeScript): a list of relays you accept, or a check of what the name resolves to.
 - **The node you pair with belongs to your user, not to you.** The SDK bounds what a node can make you hold (cache entries, snapshot size) and ignores anything that does not check out. Keep your own limits on storage per user as well.
 - **Protect the state** (section 9). Whoever has it can read that user's granted memory and speak as your product to their node.
 - **Do not log memory content,** keys or envelopes.

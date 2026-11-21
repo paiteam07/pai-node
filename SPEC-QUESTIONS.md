@@ -322,7 +322,7 @@ Found on 2026-11-20 while designing the device side ([`docs/DESIGN-devices.md`](
 | H10, H11 | `listen` is server-sent events, closed by the relay after 24 hours. A party that does not listen fetches at least every 24 hours. |
 | H16, H17 | The device bridge is spec §5.11. It is not built here yet. |
 
-H13 (saving silently on a device) and H14 (canonical JSON on small devices) are open in the protocol repository. H18 to H27 below are new, found while building and reviewing.
+H13 (saving silently on a device) and H14 (canonical JSON on small devices) are open in the protocol repository. H18 to H30 below are new, found while building and reviewing.
 
 The items H1 to H17 are kept as they were written, for the record.
 
@@ -487,3 +487,21 @@ The items H1 to H17 are kept as they were written, for the record.
 - **This node:** keeps the spec's words and sets the name in quotation marks (and, in the interface, in bold), after removing control, invisible and direction-changing characters.
 - **Suggested fix:** say that the name is presented as a quoted value, and restrict what `maker`, `model` and `name` may contain.
 
+
+### H28. Which strings are a relay address
+- **Spec:** `relayUrl` in `identity.schema.json` is a pattern that starts with `https://`. §8.2 gives the requests relative to "the relay".
+- **Problem:** the pattern admits addresses that have to be rewritten before use: international host names, hosts written as numbers in other bases, `..` and empty path segments, percent escapes, a user name. URL libraries rewrite these differently, so two implementations can read the same certificate and talk to different hosts, and a check such as "is this a public host" can pass in one form and connect in another.
+- **This node and both SDKs:** accept only `https://`, a host of plain ASCII labels, an optional port, and an optional path of plain segments (one expression, the same in TypeScript and Python), at most 256 characters, and refuse everything else. A host whose last label is a decimal or `0x` number is never treated as public.
+- **Suggested fix:** put this grammar in the schema, and say that an address is used as written.
+
+### H29. How deep, and which numbers
+- **Spec:** inbox objects are JSON checked against the schemas. Nothing limits nesting, and `seq`, `part` and similar are "integer".
+- **Problem:** (1) `value` in a memory may nest without limit; an implementation in one language fails at a depth another accepts, so the same message is applied on one device and not on another. (2) JSON Schema's "integer" accepts `2.0`, and a parser with exact integers reads `9007199254740993` differently from one with doubles; two implementations can then disagree on a sequence number.
+- **This node and both SDKs:** refuse any inbox object nested deeper than 64 levels, before validation. Numbers are read as ECMAScript reads them (`2.0` is 2; an integer beyond 2^53 is the nearest double), which is what RFC 8785 already assumes for signing.
+- **Suggested fix:** state a depth limit, and say that numbers are IEEE 754 doubles as in RFC 8785, with sequence numbers below 2^53.
+
+### H30. `Retry-After` from a relay
+- **Spec:** §8.2 lets a relay answer 429 with `Retry-After`.
+- **Problem:** HTTP allows a date there as well as seconds, and lenient parsers accept `1e9` or `0x10`.
+- **Both SDKs:** read it only when it is 1 to 9 decimal digits and above zero; anything else counts as no advice.
+- **Suggested fix:** say "whole seconds".
