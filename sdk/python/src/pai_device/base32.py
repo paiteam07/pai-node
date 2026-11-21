@@ -34,7 +34,7 @@ def normalize_typed(text: str) -> str:
     Case, hyphens and spaces are ignored, O is read as 0, I and L as 1, and any
     other character is refused with ValueError.
     """
-    clean = re.sub(r"[\s-]", "", text.upper()).replace("O", "0").replace("I", "1").replace("L", "1")
+    clean = re.sub(r"[ \t\r\n-]", "", text.upper()).replace("O", "0").replace("I", "1").replace("L", "1")
     for ch in clean:
         if ch not in CROCKFORD:
             raise ValueError("The code contains a character that is not allowed.")

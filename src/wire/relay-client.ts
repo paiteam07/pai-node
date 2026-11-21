@@ -170,8 +170,10 @@ export class RelayClient {
 
   private async fail(res: Response): Promise<never> {
     await res.body?.cancel().catch(() => undefined);
-    const retry = Number(res.headers.get('retry-after'));
-    throw new RelayError(res.status, `The relay answered ${res.status}.`, Number.isFinite(retry) && retry > 0 ? retry : undefined);
+    // Whole seconds only, as the spec's relay sends them. Anything else is read as no advice at all.
+    const header = (res.headers.get('retry-after') ?? '').replace(/^[ \t]+|[ \t]+$/g, '');
+    const retry = /^[0-9]{1,9}$/.test(header) ? Number(header) : 0;
+    throw new RelayError(res.status, `The relay answered ${res.status}.`, retry > 0 ? retry : undefined);
   }
 
   /** Creates an inbox owned by `key`. Repeating the call has no further effect (spec 8.2). */

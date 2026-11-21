@@ -6,16 +6,16 @@
                        maker="Example Maker", model="Desk One", name="Desk One")
     device.pair([{"category": "preference.*", "actions": ["read"]}], invitation="pai-pair:...")
     result = device.sync()          # act on result["events"], then:
-    device.handled()
+    device.handled(result["token"])
     prompt_block = device.context()
 """
-from .device import DeviceError, DeviceStorage, MemoryStorage, PaiDevice
+from .device import DeviceError, DeviceStorage, MemoryStorage, PaiDevice, StaleStateError
 from .relay import RelayError, is_public_relay_host, parse_dev_map
 from .schema import NOTICE, PROTOCOL_COMMIT
 from .storage import FileStorage
 
 __version__ = "0.1.0"
 __all__ = [
-    "DeviceError", "DeviceStorage", "FileStorage", "MemoryStorage", "NOTICE", "PROTOCOL_COMMIT", "PaiDevice", "RelayError",
+    "DeviceError", "DeviceStorage", "FileStorage", "MemoryStorage", "NOTICE", "PROTOCOL_COMMIT", "PaiDevice", "RelayError", "StaleStateError",
     "is_public_relay_host", "parse_dev_map",
 ]

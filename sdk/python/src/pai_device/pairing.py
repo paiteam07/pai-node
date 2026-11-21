@@ -54,8 +54,9 @@ def verify_node_cert(cert: Any) -> bool:
 def _check_invitation(text: str, now_ms: int) -> dict[str, Any]:
     try:
         invite = parse_json(text)
-    except WireFormatError as err:
-        raise PairingError("The pairing code is damaged.") from err
+    except WireFormatError:
+        # Not chained to the parser's error, which carries the whole text and with it the invitation secret.
+        raise PairingError("The pairing code is damaged.") from None
     if not matches("pairInvite", invite):
         raise PairingError("The pairing code is damaged.")
     if invite["v"] != WIRE_VERSION:
@@ -67,14 +68,16 @@ def _check_invitation(text: str, now_ms: int) -> dict[str, Any]:
     if not expires > now_ms:
         raise PairingError("This pairing code has expired. Ask for a new one.")
     node_enc_pk = public_key_from(invite["node_enc_pk"])
-    if node_enc_pk is None or not crypto.usable_encryption_key(node_enc_pk):
+    # The secret has the right length by the schema; it must also be the one encoding of 32 bytes.
+    if node_enc_pk is None or not crypto.usable_encryption_key(node_enc_pk) or public_key_from(invite["secret"]) is None:
         raise PairingError("The pairing code is damaged.")
     return invite
 
 
 def decode_invitation(text: str, now_ms: int) -> dict[str, Any]:
     """Reads a scanned `pai-pair:` string. Raises PairingError if it is not a valid, unexpired invitation."""
-    trimmed = text.strip()
+    # Only plain spaces and line ends around a scanned or pasted code are ignored.
+    trimmed = text.strip(" \t\r\n")
     if not trimmed.startswith(INVITE_PREFIX):
         raise PairingError("This is not a PAI pairing code.")
     try:

@@ -2,18 +2,30 @@
 
 The file holds private keys. A product keeps them in its own key store, and a
 cloud that serves many users keeps one state per user in its own database: the
-storage is whatever object has `load()` and `save(state)`.
+storage is whatever object has `load()` and `save(state)` and keeps the
+contract described on DeviceStorage.
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 from typing import Any
 
+from .device import StaleStateError
+
 
 class FileStorage:
+    """One file per user, readable only by the owner of the process.
+
+    A save is refused unless it is the next revision after what the file
+    holds, so two processes that open the same file by mistake cannot
+    overwrite each other's work. The check and the write happen under a lock
+    on a file beside it.
+    """
+
     def __init__(self, path: str) -> None:
-        self._path = path
+        self._path = os.path.abspath(path)
 
     def load(self) -> dict[str, Any] | None:
         if not os.path.exists(self._path):
@@ -22,14 +34,34 @@ class FileStorage:
             return json.load(handle)
 
     def save(self, state: dict[str, Any]) -> None:
-        # Written beside the file, forced to disk, then moved into place: a crash never leaves half a state,
-        # and the state is on disk before the relay is told its messages arrived.
-        temp = f"{self._path}.tmp"
-        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        folder = os.path.dirname(self._path)
+        # The folder is made if it is not there, for the owner of the process only.
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        text = json.dumps(state, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        lock = os.open(f"{self._path}.lock", os.O_WRONLY | os.O_CREAT, 0o600)
         try:
-            os.write(fd, json.dumps(state, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-            os.fsync(fd)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            stored = self.load()
+            if stored is not None and state.get("rev", 0) != stored.get("rev", 0) + 1:
+                raise StaleStateError()
+            # Written beside the file, forced to disk, then moved into place: a crash never leaves half a
+            # state, and the state is on disk before the relay is told its messages arrived.
+            temp = f"{self._path}.{os.getpid()}.tmp"
+            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                view = memoryview(text)
+                while view:
+                    view = view[os.write(fd, view):]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.chmod(temp, 0o600)
+            os.replace(temp, self._path)
+            # The rename itself is made durable too.
+            directory = os.open(folder, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
         finally:
-            os.close(fd)
-        os.chmod(temp, 0o600)
-        os.replace(temp, self._path)
+            os.close(lock)

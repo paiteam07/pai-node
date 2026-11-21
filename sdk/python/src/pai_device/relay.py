@@ -6,11 +6,13 @@ bytes". What the bytes say is verified end to end by the caller.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import re
+import socket
+import ssl
+import threading
 import time
-import urllib.error
-import urllib.request
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
@@ -19,8 +21,17 @@ from .envelope import ENVELOPE_SIZES, is_envelope_size
 
 RELAY_AUTH_WINDOW_SECONDS = 300
 DROP_MAX_BYTES = 4096
-_RELAY_URL_RE = re.compile(r"^https://[^\s/?#]+(?:/[^\s]*)?$")
-_OPAQUE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+# A relay address as this implementation accepts it: https, a host name of plain ASCII labels, an optional
+# port, and an optional path of plain segments. The spec's own pattern allows more. Anything outside this
+# grammar would have to be rewritten before use (international names, numbers in other bases, "..", percent
+# escapes), and two implementations that rewrite differently would disagree about which relay an address
+# names. So such an address is refused instead. The TypeScript SDK uses the same expression.
+_RELAY_URL_RE = re.compile(
+    r"^https://([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*)"
+    r"(?::([0-9]{1,5}))?((?:/[A-Za-z0-9_~-][A-Za-z0-9._~-]*)*)/?\Z"
+)
+_RETRY_RE = re.compile(r"^[0-9]{1,9}\Z")
+_OPAQUE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
 _LOOPBACK = {"127.0.0.1", "localhost", "[::1]"}
 
 
@@ -49,27 +60,20 @@ def relay_auth_header(method: str, path_and_query: str, body: bytes | None, sign
 # ---- relay addresses ----------------------------------------------------------------
 
 
+def _relay_parts(url: Any) -> tuple[str, str, str]:
+    match = _RELAY_URL_RE.match(url) if isinstance(url, str) and len(url) <= 256 else None
+    if not match:
+        raise RelayError(0, "A relay address is https://, a host name, and optionally a port and a plain path.")
+    port = "" if match.group(2) is None else str(int(match.group(2)))
+    if port and not 1 <= int(port) <= 65535:
+        raise RelayError(0, "The relay address has a port that does not exist.")
+    return match.group(1).lower(), "" if port == "443" else port, match.group(3)
+
+
 def normalize_relay_url(url: str) -> str:
-    """Checks a relay address (https only) and returns it without a trailing slash. Raises RelayError for anything else."""
-    if not isinstance(url, str) or len(url) > 256 or not _RELAY_URL_RE.match(url):
-        raise RelayError(0, "A relay address must start with https://")
-    try:
-        parts = urlsplit(url)
-        host = parts.hostname
-        port = parts.port
-    except ValueError as err:
-        raise RelayError(0, "The relay address is not a valid URL.") from err
-    if parts.scheme != "https" or not host or parts.username is not None or parts.password is not None or parts.query or parts.fragment or "?" in url or "#" in url:
-        raise RelayError(0, "A relay address is an https URL without credentials, query or fragment.")
-    if ":" in host:
-        host = f"[{host}]"
-    else:
-        try:
-            host = host.encode("idna").decode("ascii")
-        except UnicodeError as err:
-            raise RelayError(0, "The relay address is not a valid URL.") from err
-    origin = f"https://{host}" + (f":{port}" if port not in (None, 443) else "")
-    return origin + parts.path.rstrip("/")
+    """Checks a relay address and returns it in one form: lower-case host, no default port, no trailing slash. Raises RelayError for anything else."""
+    host, port, path = _relay_parts(url)
+    return f"https://{host}" + (f":{port}" if port else "") + path
 
 
 def parse_dev_map(text: str | None) -> dict[str, str]:
@@ -94,7 +98,9 @@ def parse_dev_map(text: str | None) -> dict[str, str]:
     return out
 
 
-_INTERNAL_SUFFIX_RE = re.compile(r"(?:^|\.)(?:localhost|local|internal|lan|home|intranet|corp|test|invalid|example)$")
+_INTERNAL_SUFFIX_RE = re.compile(r"(?:^|\.)(?:localhost|local|internal|lan|home|intranet|corp|test|invalid|example)\Z")
+_DECIMAL_RE = re.compile(r"^[0-9]+\Z")
+_HEX_RE = re.compile(r"^0x[0-9a-f]*\Z")
 
 
 def is_public_relay_host(url: str) -> bool:
@@ -102,17 +108,19 @@ def is_public_relay_host(url: str) -> bool:
 
     A service that accepts invitations from its users makes requests to
     whatever host the invitation names, so it must not be pointed at its own
-    network: addresses given as numbers, single-label names and internal names
-    are refused. This looks at the name only. A service with stricter needs
-    passes its own rule, and should also check what the name resolves to.
+    network: hosts that are or end in a number (in any base), single-label
+    names and internal names are refused. This looks at the name only: a
+    public name can still resolve to an internal address. A service with other
+    services around it passes its own rule, and should check what the name
+    resolves to.
     """
     try:
-        host = (urlsplit(url).hostname or "").lower()
-    except ValueError:
+        host, _, _ = _relay_parts(url)
+    except RelayError:
         return False
-    if not host or ":" in host or re.match(r"^[0-9.]+$", host) or host.startswith("0x"):
-        return False
-    if "." not in host or host.endswith("."):
+    labels = host.split(".")
+    # A host whose last label is a number is read as an IP address by the system's resolver, whatever comes before it.
+    if len(labels) < 2 or _DECIMAL_RE.match(labels[-1]) or _HEX_RE.match(labels[-1]):
         return False
     return not _INTERNAL_SUFFIX_RE.search(host)
 
@@ -120,46 +128,83 @@ def is_public_relay_host(url: str) -> bool:
 # ---- the client ---------------------------------------------------------------------
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args: Any, **kwargs: Any) -> None:  # noqa: D401
-        return None
-
-
 class RelayClient:
-    """A client for the eight requests of spec 8.2 that a device needs."""
+    """A client for the requests of spec 8.2 that a device needs.
+
+    Every request has one deadline for the whole exchange, however slowly the
+    relay answers. Redirects are not followed, and proxy settings in the
+    environment are not used.
+    """
 
     def __init__(self, url: str, *, now: Callable[[], int] | None = None, dev_map: dict[str, str] | None = None, timeout: float = 20.0) -> None:
         self.url = normalize_relay_url(url)
-        parts = urlsplit(self.url)
-        self._prefix = parts.path.rstrip("/")
+        host, port, path = _relay_parts(self.url)
+        self._prefix = path
         # With a dev mapping the connection goes to the loopback target; paths and signatures stay the same.
-        self._connect_to = (dev_map or {}).get(self.url) or f"{parts.scheme}://{parts.netloc}"
+        mapped = (dev_map or {}).get(self.url)
+        if mapped:
+            target = urlsplit(mapped)
+            self._tls = False
+            self._host, self._port = target.hostname or "127.0.0.1", target.port or 80
+        else:
+            self._tls = True
+            self._host, self._port = host, int(port) if port else 443
         self._now = now or (lambda: int(time.time() * 1000))
         self._timeout = timeout
-        self._opener = urllib.request.build_opener(_NoRedirect)
 
     def _request(self, method: str, path: str, *, body: bytes | None = None, sign_sk: bytes | None = None, content_type: str | None = None, cap: int = 1024) -> tuple[int, bytes, int | None]:
         target = self._prefix + path
-        headers: dict[str, str] = {}
+        headers: dict[str, str] = {"Accept-Encoding": "identity"}
         if sign_sk is not None:
             headers["Authorization"] = relay_auth_header(method, target, body, sign_sk, self._now())
         if body is not None and content_type:
             headers["Content-Type"] = content_type
-        request = urllib.request.Request(self._connect_to + target, data=body, method=method, headers=headers)
+        if self._tls:
+            connection: http.client.HTTPConnection = http.client.HTTPSConnection(self._host, self._port, timeout=self._timeout, context=ssl.create_default_context())
+        else:
+            connection = http.client.HTTPConnection(self._host, self._port, timeout=self._timeout)
+        # One deadline for the whole exchange. The socket timeout alone starts again with every byte, so a relay
+        # that sends a byte now and then could hold a request open for as long as it liked.
+        expired = threading.Event()
+
+        def cut() -> None:
+            expired.set()
+            sock = connection.sock
+            if sock is not None:
+                # shutdown, not close: the response reads through its own handle on the socket, and only a
+                # shutdown wakes a read that is already waiting.
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+        watchdog = threading.Timer(self._timeout, cut)
+        watchdog.daemon = True
+        watchdog.start()
         try:
-            with self._opener.open(request, timeout=self._timeout) as response:
+            connection.request(method, target, body=body, headers=headers)
+            response = connection.getresponse()
+            status = response.status
+            if status == 200 or status == 201:
                 data = response.read(cap + 1)
                 if len(data) > cap:
                     raise RelayError(0, "The relay sent more than it should.")
-                return response.status, data, None
-        except urllib.error.HTTPError as err:
-            retry = err.headers.get("Retry-After") if err.headers else None
-            err.close()
-            return err.code, b"", int(retry) if retry and retry.isdigit() and int(retry) > 0 else None
+                return status, data, None
+            if 300 <= status < 400:
+                # A relay does not redirect. One that tries is not followed, and is no use.
+                raise RelayError(0, "The relay could not be reached.")
+            # Whole seconds only, as the spec's relay sends them. Anything else is read as no advice at all.
+            retry = (response.getheader("Retry-After") or "").strip(" \t")
+            seconds = int(retry) if _RETRY_RE.match(retry) and int(retry) > 0 else None
+            return status, b"", seconds
         except RelayError:
             raise
-        except (OSError, ValueError) as err:
-            raise RelayError(0, "The relay could not be reached.") from err
+        except (OSError, http.client.HTTPException, ValueError) as err:
+            # Unreachable, cut off, too slow, or not speaking HTTP: all the same to the caller.
+            raise RelayError(0, "The relay could not be reached.") from None if expired.is_set() else err
+        finally:
+            watchdog.cancel()
+            connection.close()
 
     @staticmethod
     def _fail(status: int, retry_after: int | None) -> RelayError:
@@ -169,7 +214,7 @@ class RelayClient:
     def _json(data: bytes) -> dict[str, Any]:
         try:
             value = json.loads(data.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError) as err:
+        except (ValueError, UnicodeDecodeError, RecursionError) as err:
             raise RelayError(0, "The relay sent an unusable answer.") from err
         if not isinstance(value, dict):
             raise RelayError(0, "The relay sent an unusable answer.")
@@ -213,8 +258,8 @@ class RelayClient:
         for raw in listed[:limit]:
             if not isinstance(raw, dict):
                 continue
-            msg_id, envelope = raw.get("msg_id"), raw.get("envelope")
-            if not isinstance(msg_id, str) or not _OPAQUE_RE.match(msg_id) or not isinstance(envelope, str):
+            msg_id, cursor, envelope = raw.get("msg_id"), raw.get("cursor"), raw.get("envelope")
+            if not isinstance(msg_id, str) or not _OPAQUE_RE.match(msg_id) or not isinstance(cursor, str) or not _OPAQUE_RE.match(cursor) or not isinstance(envelope, str):
                 continue
             try:
                 out.append((msg_id, crypto.from_b64u(envelope)))

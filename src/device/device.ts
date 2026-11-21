@@ -12,6 +12,7 @@ import { NOTICE } from '../protocol.ts';
 import { filterMatches, isRestrictedCategory, rank } from '../taxonomy.ts';
 import { newInboxId } from '../wire/base32.ts';
 import { openEnvelope, sealEnvelope } from '../wire/envelope.ts';
+import { canonicalize } from '../wire/jcs.ts';
 import { buildMessage, placeInStream, verifyMessage } from '../wire/message.ts';
 import { accessWithin, buildPairRequest, decodeInvitation, deriveFromCode, openDrop, PairingError, parsePairingCode, requestHash, verifyNodeCert, verifyPairConfirm, verifyPairDecline } from '../wire/pairing.ts';
 import { isPublicRelayHost, normalizeRelayUrl, RelayClient, RelayError } from '../wire/relay-client.ts';
@@ -299,9 +300,10 @@ export class PaiDevice {
 
   private cachePut(m: AgentView): boolean {
     const st = this.state;
-    const size = Buffer.byteLength(JSON.stringify(m));
+    // Measured in canonical form, so that both SDKs count the same bytes for the same memory.
+    const size = Buffer.byteLength(canonicalize(m));
     const old = st.cache[m.id];
-    const freed = old ? Buffer.byteLength(JSON.stringify(old)) : 0;
+    const freed = old ? Buffer.byteLength(canonicalize(old)) : 0;
     if (size > DEVICE_LIMITS.memoryBytes) return false;
     if (!old && Object.keys(st.cache).length >= DEVICE_LIMITS.cacheEntries) return false;
     if ((st.cache_bytes ?? 0) - freed + size > DEVICE_LIMITS.cacheBytes) return false;
@@ -315,7 +317,7 @@ export class PaiDevice {
     const old = st.cache[id];
     if (!old) return;
     delete st.cache[id];
-    st.cache_bytes = Math.max(0, (st.cache_bytes ?? 0) - Buffer.byteLength(JSON.stringify(old)));
+    st.cache_bytes = Math.max(0, (st.cache_bytes ?? 0) - Buffer.byteLength(canonicalize(old)));
   }
 
   /** An empty state that continues this one: the pending events, their numbering and the revision carry over. */

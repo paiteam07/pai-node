@@ -11,7 +11,7 @@ import { sealEnvelope } from '../src/wire/envelope.ts';
 import { canonicalize } from '../src/wire/jcs.ts';
 import { buildMessage } from '../src/wire/message.ts';
 import { buildPairRequest, decodeInvitation, verifyPairRequest } from '../src/wire/pairing.ts';
-import { isPublicRelayHost, normalizeRelayUrl, RelayError } from '../src/wire/relay-client.ts';
+import { isPublicRelayHost, normalizeRelayUrl, RelayClient, RelayError } from '../src/wire/relay-client.ts';
 import { newEncryptionKeyPair, newSigningKeyPair, signObject, usableEncryptionKey, verifyObject } from '../src/wire/signed.ts';
 import { DAY, HOUR, MINUTE, rw } from './helpers.ts';
 import { eventsOf, GLASSES, linkBench, type LinkBench, type TestDevice } from './link-helpers.ts';
@@ -405,6 +405,18 @@ describe('review: the wire layer and the relay', () => {
 
 // Found by a second independent review, of the Python SDK, on 2026-11-21. These five are properties of both
 // SDKs; the Python SDK has the same tests in sdk/python/tests.
+describe('review: relay client', () => {
+  it('reads Retry-After as whole seconds, or as nothing', async () => {
+    const cases: [string | null, number | undefined][] = [['30', 30], [' 7 ', 7], ['0', undefined], ['-5', undefined], ['1e9', undefined], ['0x10', undefined], ['7.5', undefined], ['abc', undefined], ['9999999999', undefined], [null, undefined]];
+    for (const [sent, expected] of cases) {
+      const client = new RelayClient('https://relay.example', { fetch: async () => new Response(null, { status: 429, headers: sent === null ? {} : { 'retry-after': sent } }) });
+      const err = await client.getDrop('x'.repeat(43)).then(() => undefined, (e: unknown) => e as RelayError);
+      assert.equal(err?.status, 429, String(sent));
+      assert.equal(err?.retryAfter, expected, String(sent));
+    }
+  });
+});
+
 describe('review: both device SDKs', () => {
   let b: LinkBench;
   before(async () => { b = await linkBench(); });

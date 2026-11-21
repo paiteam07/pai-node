@@ -89,7 +89,7 @@ class Interop(unittest.TestCase):
             result = device.sync()
             self.assertIsNone(result["problem"])
             seen.extend(result["events"])
-            device.handled()
+            device.handled(result["token"])
             if any(e["type"] == wanted for e in seen):
                 return seen
             time.sleep(0.5)
@@ -100,8 +100,9 @@ class Interop(unittest.TestCase):
         deadline = time.time() + seconds
         while not condition():
             self.assertLess(time.time(), deadline, "the condition never held")
-            self.assertIsNone(device.sync()["problem"])
-            device.handled()
+            result = device.sync()
+            self.assertIsNone(result["problem"])
+            device.handled(result["token"])
             time.sleep(0.5)
 
     def pair(self, device, request, code=False):

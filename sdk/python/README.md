@@ -28,7 +28,7 @@ device.pair([{"category": "preference.*", "actions": ["read", "propose"]}], invi
 result = device.sync()                      # at the start of a conversation, and at least every 24 hours
 for event in result["events"]:
     ...                                     # act on each one; "purge" means delete from every copy you keep
-device.handled()                            # only now are the events dropped and deletions confirmed to the node
+device.handled(result["token"])             # only now are the events dropped and deletions confirmed to the node
 
 text_for_the_prompt = device.context()
 ```
@@ -37,14 +37,16 @@ text_for_the_prompt = device.context()
 |---|---|
 | `PaiDevice(storage, kind=, device_category=, maker=, model=, name=, ...)` | Opens the end point for one user with the state the storage holds |
 | `pair(request, invitation=)` or `pair(request, code=, relay=)` | Answers an invitation and sends the pairing request |
-| `sync()` | Fetches, checks, applies and sends. Returns `{"events": [...], "problem": None or text}` |
-| `handled()` | Confirms that the product acted on the events `sync()` returned |
+| `sync()` | Fetches, checks, applies and sends. Returns `{"events": [...], "token": n, "problem": None or text}` |
+| `handled(token)` | Confirms that the product acted on the events of the result that carried this token, and on no others |
 | `memories()`, `search(query, limit)`, `context(limit=, categories=)` | Read the cache |
 | `propose(list)`, `forget(id=)` or `forget(slot=)` | Send a request. The answer comes as a `result` event |
 | `status`, `device_id`, `grants` | `"unpaired"`, `"waiting"` or `"paired"`; the id and access once paired |
-| `unpair()` | Forgets the pairing and the cache on this side |
+| `unpair()` | Forgets the pairing, the keys and the cache on this side. Returns what `sync()` returns, ending with the instruction to delete everything |
 
-The calls are synchronous and may be made from several threads; they run one at a time. In an `asyncio` service, run them with `asyncio.to_thread`.
+The calls are synchronous and may be made from several threads. Calls that talk to the relay run one at a time; `memories()`, `search()`, `context()` and the properties do not wait for them. In an `asyncio` service, run the calls with `asyncio.to_thread`.
+
+Errors: `DeviceError` for something the caller did that cannot be done (its message can be shown to a person), `RelayError` from `pair()` when the relay cannot be reached or refuses, and `StaleStateError`, which a storage raises and a caller never sees: the device turns it into a `DeviceError`.
 
 Options of the constructor:
 
@@ -55,7 +57,7 @@ Options of the constructor:
 | `dev_map` | A relay under test on a loopback address: `parse_dev_map(os.environ["PAI_RELAY_DEV_MAP"])` |
 | `now` | A clock in milliseconds, for tests |
 
-Storage is any object with `load()` and `save(state)`. `FileStorage` writes one file, readable only by its owner, forced to disk before it replaces the old one. `MemoryStorage` is for tests. The state holds private keys.
+Storage is any object with `load()` and `save(state)`. `save` must be durable when it returns, and must raise `StaleStateError` unless `state["rev"]` is exactly one above the `rev` of what is stored: there is one live instance per stored state, and this check is what stops a second one from writing an old cache back. The guide's section 9 explains both rules. `FileStorage` writes one file, readable only by its owner, forced to disk before it replaces the old one, and checks the revision under a file lock (POSIX only). `MemoryStorage` is for tests. The state holds private keys.
 
 ## How it is checked
 
@@ -67,8 +69,10 @@ PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -t .
 
 | Tests | What they check |
 |---|---|
-| `tests/test_wire.py` | Canonical JSON against RFC 8785 and against how ECMAScript writes numbers; the protocol's own vectors for pairing codes and for binding an answer to its request; envelopes; signatures; that schema patterns are read as ECMAScript reads them; relay addresses |
-| `tests/test_device.py` | The device's rules against a small node and a relay in memory: each check on a pairing confirmation, ordering, gaps and snapshots, a replayed snapshot, limits, grants and expiry, events that survive a failed save, resending, a new node key |
+| `tests/test_wire.py` | Canonical JSON against RFC 8785 and against how ECMAScript writes numbers; the protocol's own vectors for pairing codes and for binding an answer to its request; envelopes; signatures; that schema patterns, dates and numbers are read as ECMAScript and the node's validator read them; the nesting limit; relay addresses |
+| `tests/test_device.py` | The device's rules against a small node and a relay in memory: each check on a pairing confirmation and on a decline, ordering, forgeries, gaps and snapshots, a replayed snapshot, limits, grants and expiry with the relay down, events that survive a crash, `handled(token)`, a second instance on the same state, reads during a slow sync, resending, a new node key |
+| `tests/test_relay.py` | The relay client against local servers that misbehave: an answer that trickles, no answer, answers that are not HTTP or not the expected JSON, redirects, oversized answers, `Retry-After` values, proxy settings in the environment |
+| `tests/test_storage.py` | `FileStorage`: makes its folder, keeps the file private, accepts only the next revision, and leaves the old state whole when a save fails |
 | `tests/test_interop.py` | This SDK against the reference node and relay as separate processes: pairing by QR text and by code, reading, proposing, forgetting with confirmation, a withdrawn grant, removal, a declined request, and following the node to a new computer. Needs Node.js and `npm run build` in the repository root; skipped otherwise |
 
 ## Where the protocol files come from
