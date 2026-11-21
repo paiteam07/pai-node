@@ -192,7 +192,10 @@ export function slotName(category: string, key: string): string {
 }
 
 export function isExpired(m: { valid_until?: string }, nowMs: number): boolean {
-  return m.valid_until !== undefined && Date.parse(m.valid_until) <= nowMs;
+  if (m.valid_until === undefined) return false;
+  const until = Date.parse(m.valid_until);
+  // A time that cannot be read (a leap second, for one) counts as past: a memory is never kept alive by a value nobody can interpret.
+  return Number.isNaN(until) || until <= nowMs;
 }
 
 /** RFC 3339 with an explicit offset; the node writes its own timestamps in UTC. */

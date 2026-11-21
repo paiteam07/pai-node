@@ -102,7 +102,7 @@ async function main(): Promise<void> {
     const result = await device.sync();
     for (const event of result.events) out(describe(event));
     // This tool keeps no copy of its own, so there is nothing more to delete: the events are done.
-    await device.handled();
+    await device.handled(result.token);
     if (result.problem) out(`(relay: ${result.problem})`);
     return result.events;
   };

@@ -29,7 +29,7 @@ export class TypedCodeError extends Error {}
  * O is read as 0, I and L as 1, and any other character is refused.
  */
 export function normalizeTyped(text: string): string {
-  const clean = text.toUpperCase().replace(/[\s-]/g, '').replace(/O/g, '0').replace(/[IL]/g, '1');
+  const clean = text.toUpperCase().replace(/[ \t\r\n-]/g, '').replace(/O/g, '0').replace(/[IL]/g, '1');
   for (const ch of clean) if (!CROCKFORD.includes(ch)) throw new TypedCodeError('The code contains a character that is not allowed.');
   return clean;
 }

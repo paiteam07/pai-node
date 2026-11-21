@@ -44,11 +44,12 @@ export function encodeInvitation(invite: PairInvite): string {
 
 /** Reads a scanned `pai-pair:` string. Throws PairingError if it is not a valid, unexpired invitation. */
 export function decodeInvitation(text: string, nowMs: number): PairInvite {
-  const trimmed = text.trim();
+  // Only plain spaces and line ends around a scanned or pasted code are ignored.
+  const trimmed = text.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '');
   if (!trimmed.startsWith(INVITE_PREFIX)) throw new PairingError('This is not a PAI pairing code.');
   let json: string;
   try {
-    json = new TextDecoder('utf-8', { fatal: true }).decode(fromB64u(trimmed.slice(INVITE_PREFIX.length)));
+    json = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(fromB64u(trimmed.slice(INVITE_PREFIX.length)));
   } catch {
     throw new PairingError('The pairing code is damaged.');
   }
@@ -66,7 +67,8 @@ function checkInvitation(json: string, nowMs: number): PairInvite {
   if (invite.v !== WIRE_VERSION) throw new PairingError('This pairing code is for another version of the protocol.');
   if (!(Date.parse(invite.exp) > nowMs)) throw new PairingError('This pairing code has expired. Ask for a new one.');
   const nodeEncPk = publicKeyFrom(invite.node_enc_pk);
-  if (!nodeEncPk || !usableEncryptionKey(nodeEncPk)) throw new PairingError('The pairing code is damaged.');
+  // The secret has the right length by the schema; it must also be the one encoding of 32 bytes.
+  if (!nodeEncPk || !usableEncryptionKey(nodeEncPk) || !publicKeyFrom(invite.secret)) throw new PairingError('The pairing code is damaged.');
   return invite;
 }
 
@@ -151,7 +153,7 @@ export function openDrop(body: Uint8Array, derived: CodeDerived, nowMs: number):
   let json: string;
   try {
     const pt = sodium.crypto_aead_xchacha20poly1305_ietf_decrypt(null, body.subarray(NONCE_BYTES), dropAd(derived.lookup_id), body.subarray(0, NONCE_BYTES), derived.dropKey);
-    json = new TextDecoder('utf-8', { fatal: true }).decode(pt);
+    json = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(pt);
   } catch {
     throw new PairingError('No invitation was found for this code.');
   }

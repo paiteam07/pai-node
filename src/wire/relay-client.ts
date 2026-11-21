@@ -20,7 +20,12 @@ export class RelayError extends Error {
   }
 }
 
-const RELAY_URL_RE = /^https:\/\/[^\s/?#]+(?:\/[^\s]*)?$/;
+// A relay address as this implementation accepts it: https, a host name of plain ASCII labels, an optional
+// port, and an optional path of plain segments. The spec's own pattern allows more. Anything outside this
+// grammar would have to be rewritten before use (international names, numbers in other bases, "..", percent
+// escapes), and two implementations that rewrite differently would disagree about which relay an address
+// names. So such an address is refused instead. The Python SDK uses the same expression.
+const RELAY_URL_RE = /^https:\/\/([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*)(?::([0-9]{1,5}))?((?:\/[A-Za-z0-9_~-][A-Za-z0-9._~-]*)*)\/?$/;
 
 function isLoopbackHost(host: string): boolean {
   return host === '127.0.0.1' || host === 'localhost' || host === '[::1]';
@@ -48,37 +53,41 @@ export function parseDevMap(text: string | undefined): Map<string, string> {
   return map;
 }
 
-/** Checks a relay URL (spec: https only) and returns it without a trailing slash. Throws for anything else. */
+function relayParts(url: unknown): { host: string; port: string; path: string } {
+  const match = typeof url === 'string' && url.length <= 256 ? RELAY_URL_RE.exec(url) : null;
+  if (!match) throw new RelayError(0, 'A relay address is https://, a host name, and optionally a port and a plain path.');
+  const port = match[2] === undefined ? '' : String(Number(match[2]));
+  if (port !== '' && (Number(port) < 1 || Number(port) > 65535)) throw new RelayError(0, 'The relay address has a port that does not exist.');
+  return { host: match[1].toLowerCase(), port: port === '443' ? '' : port, path: match[3] };
+}
+
+/** Checks a relay address and returns it in one form: lower-case host, no default port, no trailing slash. Throws for anything else. */
 export function normalizeRelayUrl(url: string): string {
-  if (typeof url !== 'string' || url.length > 256 || !RELAY_URL_RE.test(url)) throw new RelayError(0, 'A relay address must start with https://');
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    throw new RelayError(0, 'The relay address is not a valid URL.');
-  }
-  if (parsed.protocol !== 'https:' || parsed.username !== '' || parsed.password !== '' || parsed.search !== '' || parsed.hash !== '') {
-    throw new RelayError(0, 'A relay address is an https URL without credentials, query or fragment.');
-  }
-  return parsed.origin + parsed.pathname.replace(/\/+$/, '');
+  const { host, port, path } = relayParts(url);
+  return `https://${host}${port === '' ? '' : `:${port}`}${path}`;
 }
 
 /**
  * Whether a relay address taken from an invitation looks like a public host.
  * A service that accepts invitations from its users makes requests to
  * whatever host the invitation names, so it must not be pointed at its own
- * network: addresses given as numbers, single-label names and loopback names
- * are refused. A service with stricter needs passes its own allow-list.
+ * network: hosts that are or end in a number (in any base), single-label
+ * names and internal names are refused. This looks at the name only: a public
+ * name can still resolve to an internal address. A service with other
+ * services around it passes its own rule, and should check what the name
+ * resolves to.
  */
 export function isPublicRelayHost(url: string): boolean {
   let host: string;
   try {
-    host = new URL(url).hostname.toLowerCase();
+    host = relayParts(url).host;
   } catch {
     return false;
   }
-  if (host.startsWith('[') || /^[0-9.]+$/.test(host) || /^0x/i.test(host)) return false;
-  if (!host.includes('.') || host.endsWith('.')) return false;
+  const labels = host.split('.');
+  const last = labels[labels.length - 1];
+  // A host whose last label is a number is read as an IP address by the system's resolver, whatever comes before it.
+  if (labels.length < 2 || /^[0-9]+$/.test(last) || /^0x[0-9a-f]*$/.test(last)) return false;
   return !/(?:^|\.)(?:localhost|local|internal|lan|home|intranet|corp|test|invalid|example)$/.test(host);
 }
 
@@ -133,11 +142,11 @@ export class RelayClient {
 
   constructor(url: string, opts: RelayClientOptions = {}) {
     this.url = normalizeRelayUrl(url);
-    const parsed = new URL(this.url);
-    this.pathPrefix = parsed.pathname.replace(/\/+$/, '');
+    const { host, port, path } = relayParts(this.url);
+    this.pathPrefix = path;
     // With a dev mapping the connection goes to the loopback target; paths and signatures stay the same.
     const mapped = opts.devMap?.get(this.url);
-    this.connectTo = mapped ?? parsed.origin;
+    this.connectTo = mapped ?? `https://${host}${port === '' ? '' : `:${port}`}`;
     this.doFetch = opts.fetch ?? fetch;
     this.now = opts.now ?? Date.now;
     this.timeoutMs = opts.timeoutMs ?? 20_000;

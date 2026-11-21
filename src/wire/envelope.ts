@@ -51,7 +51,8 @@ export function openEnvelope(envelope: Uint8Array, encPk: Uint8Array, encSk: Uin
     throw new EnvelopeError('The envelope has invalid padding');
   }
   try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    // A byte order mark is not stripped: it is not JSON, and the message is then refused like any other that is not.
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
   } catch {
     throw new EnvelopeError('The envelope does not hold UTF-8 text');
   }

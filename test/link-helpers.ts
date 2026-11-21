@@ -73,7 +73,7 @@ export async function linkBench(opts: { enable?: boolean; limits?: Partial<Relay
         const result = await device.sync();
         assert.equal(result.problem, undefined, `device sync problem: ${result.problem}`);
         // The product in these tests acts on events at once.
-        await device.handled();
+        await device.handled(result.token);
         return result.events;
       },
     };

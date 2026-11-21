@@ -2,7 +2,7 @@
 // The file holds private keys. A product keeps them in its own key store.
 import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeSync } from 'node:fs';
 import { dirname } from 'node:path';
-import type { DeviceState, DeviceStorage } from './device.ts';
+import { type DeviceState, type DeviceStorage, StaleStateError } from './device.ts';
 
 export class FileStorage implements DeviceStorage {
   private readonly path: string;
@@ -19,8 +19,13 @@ export class FileStorage implements DeviceStorage {
   async save(state: DeviceState): Promise<void> {
     // The folder is made if it is not there, for the owner of the process only.
     mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
+    // Only the next revision may replace what is stored: an instance working from an older copy is refused.
+    if (existsSync(this.path)) {
+      const stored = JSON.parse(readFileSync(this.path, 'utf8')) as DeviceState;
+      if ((state.rev ?? 0) !== (stored.rev ?? 0) + 1) throw new StaleStateError();
+    }
     // Written beside the file and moved into place, so a crash never leaves half a state.
-    const temp = `${this.path}.tmp`;
+    const temp = `${this.path}.${process.pid}.tmp`;
     const fd = openSync(temp, 'w', 0o600);
     try {
       writeSync(fd, JSON.stringify(state));

@@ -20,8 +20,18 @@ const validators = {
 
 export type WireSchema = keyof typeof validators;
 
+/** The deepest nesting accepted in an inbox object. Real ones are a handful of levels deep. */
+export const MAX_DEPTH = 64;
+
+function tooDeep(value: unknown, left: number): boolean {
+  if (value === null || typeof value !== 'object') return false;
+  if (left === 0) return true;
+  return (Array.isArray(value) ? value : Object.values(value)).some((v) => tooDeep(v, left - 1));
+}
+
 export function matches(schema: WireSchema, value: unknown): boolean {
-  return validators[schema](value) === true;
+  // Refused before validation: every implementation must agree on what is too deep, whatever its own limits.
+  return !tooDeep(value, MAX_DEPTH) && validators[schema](value) === true;
 }
 
 export class WireFormatError extends Error {}

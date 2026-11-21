@@ -39,7 +39,12 @@ export const DEVICE_LIMITS = {
   pagesPerSync: 20,
   /** Bounds on what a node can make this end point hold. A maker's cloud pairs with nodes it does not control. */
   cacheEntries: 50_000,
+  /** In bytes of JSON: one memory (the reference node sends none larger), and the whole cache. */
+  memoryBytes: 32 * 1024,
+  cacheBytes: 64 * 1024 * 1024,
   snapshotParts: 512,
+  /** With this many events waiting for the product to confirm, sync() fetches nothing more until it has. */
+  pendingEvents: 20_000,
 } as const;
 
 export class DeviceError extends Error {}
@@ -82,6 +87,15 @@ export interface DeviceState {
   up_seq: number;
   queue: QueuedMessage[];
   cache: Record<string, AgentView>;
+  /** Bytes of JSON the cache holds, kept up to date as memories come and go. */
+  cache_bytes?: number;
+  /**
+   * Goes up by one with every save. A storage refuses a state whose rev is not one above the stored one:
+   * that is how a second instance working from an older copy is stopped from writing it back.
+   */
+  rev?: number;
+  /** How many events have been confirmed and dropped so far. With the list below it gives each event a number. */
+  events_done?: number;
   /**
    * What happened that the product has not confirmed handling yet, in order.
    * It is stored with the rest, so a crash between applying a message and
@@ -92,9 +106,24 @@ export interface DeviceState {
   last_contact_ms?: number;
 }
 
+/**
+ * Thrown by a storage when the state it is asked to save is not the next one after what it holds:
+ * another instance has saved in between.
+ */
+export class StaleStateError extends Error {
+  constructor() {
+    super('The stored state was changed by another instance.');
+  }
+}
+
 export interface DeviceStorage {
   load(): Promise<DeviceState | undefined>;
-  /** Must be durable when it resolves: relay messages are acknowledged only after it. */
+  /**
+   * Must be durable when it resolves: relay messages are acknowledged only after it.
+   * Must throw StaleStateError unless `state.rev` is exactly one above the `rev` of what is stored
+   * (or nothing is stored yet). There is one live instance per stored state; this check is what
+   * keeps a second one, started by mistake, from writing an old cache back over a newer one.
+   */
   save(state: DeviceState): Promise<void>;
 }
 
@@ -104,6 +133,7 @@ export class MemoryStorage implements DeviceStorage {
     return this.state === undefined ? undefined : structuredClone(this.state);
   }
   async save(state: DeviceState): Promise<void> {
+    if (this.state !== undefined && (state.rev ?? 0) !== (this.state.rev ?? 0) + 1) throw new StaleStateError();
     this.state = structuredClone(state);
   }
 }
@@ -128,10 +158,12 @@ type StoredEvent = Exclude<DeviceEvent, { type: 'upsert' }> | { type: 'upsert'; 
 export interface SyncResult {
   /**
    * Everything the product has not confirmed yet, oldest first, including
-   * events from earlier calls. Act on them, then call handled(): only then
+   * events from earlier calls. Act on them, then call handled(token): only then
    * are they dropped, and only then does the node hear that deletions were done.
    */
   events: DeviceEvent[];
+  /** Names exactly these events. Pass it to handled() when they have been acted on. */
+  token: number;
   /** Set when the relay could not be reached or refused. State is saved; call sync again later. */
   problem?: string;
 }
@@ -170,6 +202,19 @@ export interface ProposalInput {
   replaces?: string;
 }
 
+/**
+ * Text from a memory as one quoted line. JSON escaping takes care of quotes and control characters;
+ * the three other characters that software treats as line ends are escaped as well.
+ */
+/** A relay that cannot be reached is expected and retried on the next sync. Anything else is a defect and is not hidden. */
+function ignoreRelayTrouble(err: unknown): void {
+  if (!(err instanceof RelayError)) throw err;
+}
+
+function oneLine(text: string): string {
+  return JSON.stringify(text).replace(/[\u0085\u2028\u2029]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`);
+}
+
 /** A relay address the person or an invitation gave, checked. A bad one is the caller's to show, not a network failure. */
 function relayAddress(url: string): string {
   try {
@@ -198,8 +243,6 @@ export class PaiDevice {
   private readonly clients = new Map<string, RelayClient>();
   private inboxReady = false;
   private busy: Promise<unknown> = Promise.resolve();
-  /** How many stored events the last sync() handed out: the ones handled() will drop. */
-  private handedOut = 0;
 
   private constructor(opts: DeviceOptions, state: DeviceState) {
     this.opts = opts;
@@ -232,6 +275,54 @@ export class PaiDevice {
     return client;
   }
 
+  /**
+   * Stores the state as the next revision. If the storage says another instance saved in between,
+   * this instance drops what it holds and loads what is stored, and the call fails: nothing an
+   * out-of-date instance worked out is written.
+   */
+  private async save(): Promise<void> {
+    const previous = this.state.rev ?? 0;
+    this.state.rev = previous + 1;
+    try {
+      await this.opts.storage.save(this.state);
+    } catch (err) {
+      this.state.rev = previous;
+      if (err instanceof StaleStateError) {
+        const stored = await this.opts.storage.load();
+        this.state = stored ? { ...stored, events: stored.events ?? [] } : fresh();
+        this.inboxReady = false;
+        throw new DeviceError('Another instance is working with this stored state. This one has reloaded it; there must be only one.');
+      }
+      throw err;
+    }
+  }
+
+  private cachePut(m: AgentView): boolean {
+    const st = this.state;
+    const size = Buffer.byteLength(JSON.stringify(m));
+    const old = st.cache[m.id];
+    const freed = old ? Buffer.byteLength(JSON.stringify(old)) : 0;
+    if (size > DEVICE_LIMITS.memoryBytes) return false;
+    if (!old && Object.keys(st.cache).length >= DEVICE_LIMITS.cacheEntries) return false;
+    if ((st.cache_bytes ?? 0) - freed + size > DEVICE_LIMITS.cacheBytes) return false;
+    st.cache[m.id] = m;
+    st.cache_bytes = (st.cache_bytes ?? 0) - freed + size;
+    return true;
+  }
+
+  private cacheDrop(id: string): void {
+    const st = this.state;
+    const old = st.cache[id];
+    if (!old) return;
+    delete st.cache[id];
+    st.cache_bytes = Math.max(0, (st.cache_bytes ?? 0) - Buffer.byteLength(JSON.stringify(old)));
+  }
+
+  /** An empty state that continues this one: the pending events, their numbering and the revision carry over. */
+  private blank(): DeviceState {
+    return { ...fresh(this.state.events), rev: this.state.rev, events_done: this.state.events_done };
+  }
+
   private relayAllowed(url: string): boolean {
     if (this.opts.devMap?.has(url)) return true;
     return (this.opts.allowRelay ?? isPublicRelayHost)(url);
@@ -261,8 +352,11 @@ export class PaiDevice {
   /** The cached memories that are still valid (spec 2.4, rule 2), newest first. */
   memories(): AgentView[] {
     const now = this.now();
+    const grants = this.state.paired?.grants ?? [];
+    // Rules 1 and 2 hold at the moment of reading, not only after the next sync: a memory past its
+    // valid_until, or under a grant that has run out, is not returned even if the relay cannot be reached.
     return Object.values(this.state.cache)
-      .filter((m) => !isExpired(m, now))
+      .filter((m) => !isExpired(m, now) && this.mayCache(m, grants))
       .sort((a, b) => (a.updated_at < b.updated_at ? 1 : a.updated_at > b.updated_at ? -1 : 0))
       .map((m) => structuredClone(m));
   }
@@ -292,7 +386,7 @@ export class PaiDevice {
     const picked = this.memories()
       .filter((m) => (opts.categories ? opts.categories.some((f) => filterMatches(f, m.category)) : !isRestrictedCategory(m.category) && m.sensitivity !== 'restricted'))
       .slice(0, opts.limit ?? 20);
-    const lines = picked.map((m) => `- [${m.category}${m.key ? `#${m.key}` : ''}] ${JSON.stringify(m.content)} (from ${m.source.name}${m.confirmed ? ', confirmed by the user' : ''})`);
+    const lines = picked.map((m) => `- [${m.category}${m.key ? `#${m.key}` : ''}] ${oneLine(m.content)} (from ${oneLine(m.source.name)}${m.confirmed ? ', confirmed by the user' : ''})`);
     return [NOTICE, ...lines].join('\n');
   }
 
@@ -349,12 +443,12 @@ export class PaiDevice {
       // The keys are stored before the request goes out. If they were lost between the two, the owner
       // could approve a device that can never read the answer.
       this.state = {
-        ...fresh(before.events),
+        ...this.blank(),
         keys: { sign_pk: b64u(sign.publicKey), sign_sk: b64u(sign.privateKey), enc_pk: b64u(enc.publicKey), enc_sk: b64u(enc.privateKey) },
         inbox,
         pairing: { invite, requested: structuredClone(opts.request), started_ms: now, request_hash: requestHash(request) },
       };
-      await this.opts.storage.save(this.state);
+      await this.save();
       try {
         await client.createInbox(inbox, sign);
         await client.deliver(invite.inbox, sealEnvelope(JSON.stringify(request), fromB64u(invite.node_enc_pk)));
@@ -364,7 +458,7 @@ export class PaiDevice {
         // state, and a later sync() finds the answer or gives up after a day.
         if (err instanceof RelayError && err.status >= 400 && err.status < 500) {
           this.state = before;
-          await this.opts.storage.save(this.state);
+          await this.save();
           // An invitation is good for one request; its inbox is deleted once the node has one (spec 7.4).
           if (err.status === 404) throw new DeviceError('This invitation was already used or has run out. Ask for a new one.');
         }
@@ -375,11 +469,11 @@ export class PaiDevice {
   }
 
   /** Forgets the pairing and everything cached, on this side only. The owner removes the device on the node. */
-  unpair(): Promise<DeviceEvent[]> {
+  unpair(): Promise<SyncResult> {
     return this.exclusive(async () => {
       this.wipe();
-      await this.opts.storage.save(this.state);
-      return this.pendingEvents();
+      await this.save();
+      return this.pending();
     });
   }
 
@@ -388,38 +482,42 @@ export class PaiDevice {
     const had = this.state.paired !== undefined;
     const events = this.state.events;
     if (had) events.push({ type: 'purge', ids: 'all', reason: 'unpaired' }, { type: 'unpaired' });
-    this.state = fresh(events);
+    this.state = this.blank();
     this.inboxReady = false;
   }
 
   /** The stored events as the product receives them. A received memory that has since been deleted again is left out. */
-  private pendingEvents(): DeviceEvent[] {
-    const out: DeviceEvent[] = [];
+  private pending(problem?: string): SyncResult {
+    const events: DeviceEvent[] = [];
     for (const e of this.state.events) {
       if (e.type !== 'upsert') {
-        out.push(structuredClone(e));
+        events.push(structuredClone(e));
         continue;
       }
       const memories = e.ids.map((id) => this.state.cache[id]).filter((m) => m !== undefined).map((m) => structuredClone(m));
-      if (memories.length > 0) out.push({ type: 'upsert', memories });
+      if (memories.length > 0) events.push({ type: 'upsert', memories });
     }
-    this.handedOut = this.state.events.length;
-    return out;
+    return { events, token: (this.state.events_done ?? 0) + this.state.events.length, ...(problem !== undefined && { problem }) };
   }
 
   /**
-   * Call this when the product has acted on the events sync() returned, in
+   * Call this when the product has acted on the events a sync() returned, in
    * particular when it has deleted what it was told to delete from every copy
-   * it keeps. The events are dropped, and the node is sent the acknowledgement
-   * it counts as "deleted on this device" (spec 8.5).
+   * it keeps. Pass that result's token: exactly those events are dropped, and
+   * the node is sent the acknowledgement it counts as "deleted on this device"
+   * (spec 8.5). Events that arrived since are kept for the next sync().
    */
-  handled(): Promise<void> {
+  handled(token: number): Promise<void> {
     return this.exclusive(async () => {
-      this.state.events.splice(0, this.handedOut);
-      this.handedOut = 0;
+      const done = this.state.events_done ?? 0;
+      const count = Math.min(Math.floor(token) - done, this.state.events.length);
+      // An old token, or one that names nothing: there is nothing to confirm.
+      if (!(count > 0)) return;
+      this.state.events.splice(0, count);
+      this.state.events_done = done + count;
       this.acknowledge();
-      await this.opts.storage.save(this.state);
-      await this.flush().catch(() => undefined);
+      await this.save();
+      await this.flush().catch(ignoreRelayTrouble);
     });
   }
 
@@ -459,8 +557,8 @@ export class PaiDevice {
   propose(proposals: ProposalInput[]): Promise<string> {
     return this.exclusive(async () => {
       const id = this.queue('propose', { proposals });
-      await this.opts.storage.save(this.state);
-      await this.flush().catch(() => undefined);
+      await this.save();
+      await this.flush().catch(ignoreRelayTrouble);
       return id;
     });
   }
@@ -469,8 +567,8 @@ export class PaiDevice {
   forget(target: { id?: string; slot?: string; reason?: string }): Promise<string> {
     return this.exclusive(async () => {
       const id = this.queue('forget', { ...target });
-      await this.opts.storage.save(this.state);
-      await this.flush().catch(() => undefined);
+      await this.save();
+      await this.flush().catch(ignoreRelayTrouble);
       return id;
     });
   }
@@ -489,7 +587,7 @@ export class PaiDevice {
       item.last_sent_ms = now;
       // Acknowledgements and resync requests need no answer. Proposals and forgets wait for their result.
       if (item.type === 'ack' || item.type === 'resync') this.state.queue = this.state.queue.filter((q) => q !== item);
-      await this.opts.storage.save(this.state);
+      await this.save();
     }
   }
 
@@ -504,7 +602,13 @@ export class PaiDevice {
     return this.exclusive(async () => {
       const { keys, inbox } = this.state;
       const relayUrl = this.state.paired?.cert.relay ?? this.state.pairing?.invite.relay;
-      if (!keys || !inbox || relayUrl === undefined) return { events: this.pendingEvents() };
+      if (!keys || !inbox || relayUrl === undefined) return this.pending();
+      // What has run out is dropped first, and stored, whether or not the relay can be reached afterwards.
+      this.expire();
+      await this.save();
+      if (!this.state.keys) return this.pending();
+      // A product that does not confirm events gets no new ones: nothing is fetched, so nothing piles up here.
+      if (this.state.events.length >= DEVICE_LIMITS.pendingEvents) return this.pending('events_not_handled');
       const client = this.relay(normalizeRelayUrl(relayUrl));
       const sign = { publicKey: fromB64u(keys.sign_pk), privateKey: fromB64u(keys.sign_sk) };
       try {
@@ -526,36 +630,37 @@ export class PaiDevice {
             if (!this.state.keys) break;
           }
           // State and the events it produced are stored together, before the relay is told the messages arrived.
-          await this.opts.storage.save(this.state);
+          await this.save();
           if (!this.state.keys) {
             await client.deleteInbox(inbox, sign.privateKey).catch(() => undefined);
-            return { events: this.pendingEvents() };
+            return this.pending();
           }
           await client.ack(inbox, sign.privateKey, messages.map((m) => m.msg_id));
           if (messages.length < 20) break;
         }
         this.housekeeping();
-        await this.opts.storage.save(this.state);
+        await this.save();
         await this.flush();
       } catch (err) {
-        await this.opts.storage.save(this.state);
+        await this.save();
         if (err instanceof RelayError) {
           if (err.status === 404) this.inboxReady = false;
-          return { events: this.pendingEvents(), problem: err.status === 0 ? 'unreachable' : `relay_${err.status}` };
+          return this.pending(err.status === 0 ? 'unreachable' : `relay_${err.status}`);
         }
         throw err;
       }
-      return { events: this.pendingEvents() };
+      return this.pending();
     });
   }
 
-  private housekeeping(): void {
+  /** Drops what time has ended: a pairing nobody answered, memories past their valid_until, memories under a grant that ran out. */
+  private expire(): void {
     const now = this.now();
     const st = this.state;
     const events = st.events;
     if (st.pairing && now - st.pairing.started_ms > DEVICE_LIMITS.pairingWaitMs) {
       events.push({ type: 'declined', reason: 'timeout' });
-      this.state = fresh(events);
+      this.state = this.blank();
       this.inboxReady = false;
       return;
     }
@@ -563,15 +668,22 @@ export class PaiDevice {
     // Rule 2: a memory past its valid_until is not used, and is removed here.
     const expired = Object.values(st.cache).filter((m) => isExpired(m, now)).map((m) => m.id);
     if (expired.length > 0) {
-      for (const id of expired) delete st.cache[id];
+      for (const id of expired) this.cacheDrop(id);
       events.push({ type: 'purge', ids: expired, reason: 'expired' });
     }
     // Rule 1 again: a grant that ran out no longer covers anything, whether or not the node has said so yet.
     const uncovered = Object.values(st.cache).filter((m) => !this.mayCache(m, st.paired!.grants)).map((m) => m.id);
     if (uncovered.length > 0) {
-      for (const id of uncovered) delete st.cache[id];
+      for (const id of uncovered) this.cacheDrop(id);
       events.push({ type: 'purge', ids: uncovered, reason: 'grant' });
     }
+  }
+
+  private housekeeping(): void {
+    this.expire();
+    const now = this.now();
+    const st = this.state;
+    if (!st.paired) return;
     const gapTooOld = st.down_gap_since_ms !== undefined && now - st.down_gap_since_ms > DEVICE_LIMITS.downlinkGapMs;
     const silentTooLong = st.last_contact_ms !== undefined && now - st.last_contact_ms > DEVICE_LIMITS.silenceMs;
     if ((gapTooOld || silentTooLong) && (st.last_resync_ms === undefined || now - st.last_resync_ms > DEVICE_LIMITS.downlinkGapMs)) {
@@ -612,7 +724,7 @@ export class PaiDevice {
       } else if (type === 'pair_decline' && verifyPairDecline(value, fromB64u(invite.secret), ownRequest)) {
         // Only the node that received the invitation secret can decline this request (spec 7.4).
         events.push({ type: 'declined', reason: 'owner' });
-        this.state = fresh(events);
+        this.state = this.blank();
         this.inboxReady = false;
       }
       return;
@@ -724,17 +836,13 @@ export class PaiDevice {
 
     const bodies = Array.from({ length: parts }, (_, i) => st.snapshot!.got[String(i + 1)]);
     const grants = bodies[parts - 1].grants;
-    const next: Record<string, AgentView> = {};
-    let kept = 0;
-    for (const body of bodies) {
-      for (const m of body.memories) {
-        if (!this.mayCache(m, grants) || (!(m.id in next) && kept >= DEVICE_LIMITS.cacheEntries)) continue;
-        if (!(m.id in next)) kept++;
-        next[m.id] = m;
-      }
-    }
-    const removed = Object.keys(st.cache).filter((id) => !(id in next));
-    st.cache = next;
+    // The snapshot replaces the cache. It is rebuilt through the same door as any other memory, so the limits hold.
+    const before = Object.keys(st.cache);
+    st.cache = {};
+    st.cache_bytes = 0;
+    for (const body of bodies) for (const m of body.memories) if (this.mayCache(m, grants)) this.cachePut(m);
+    const next = st.cache;
+    const removed = before.filter((id) => !(id in next));
     st.paired!.grants = grants;
     st.snapshot = undefined;
     st.awaiting_snapshot = undefined;
@@ -755,15 +863,13 @@ export class PaiDevice {
     switch (message.type) {
       case 'upsert': {
         // Rule 1: cache only what a current read grant covers.
-        let room = DEVICE_LIMITS.cacheEntries - Object.keys(st.cache).length;
-        const kept = (body.memories as AgentView[]).filter((m) => this.mayCache(m, st.paired!.grants) && (m.id in st.cache || room-- > 0));
-        for (const m of kept) st.cache[m.id] = m;
+        const kept = (body.memories as AgentView[]).filter((m) => this.mayCache(m, st.paired!.grants) && this.cachePut(m));
         if (kept.length > 0) events.push({ type: 'upsert', ids: kept.map((m) => m.id) });
         break;
       }
       case 'tombstone': {
         // Rule 3. Every id is reported, cached here or not: the product may hold a copy elsewhere.
-        for (const id of body.ids as string[]) delete st.cache[id];
+        for (const id of body.ids as string[]) this.cacheDrop(id);
         events.push({ type: 'purge', ids: [...(body.ids as string[])], reason: 'deleted' });
         break;
       }
@@ -772,7 +878,7 @@ export class PaiDevice {
         const purge = body.purge as string[];
         // Rule 4, and rule 1 again under the new grants.
         const removed = Object.values(st.cache).filter((m) => purge.some((f) => filterMatches(f, m.category)) || !this.mayCache(m, grants)).map((m) => m.id);
-        for (const id of removed) delete st.cache[id];
+        for (const id of removed) this.cacheDrop(id);
         st.paired!.grants = grants;
         if (removed.length > 0) events.push({ type: 'purge', ids: removed, reason: 'grant' });
         events.push({ type: 'grants', grants: structuredClone(grants) });
