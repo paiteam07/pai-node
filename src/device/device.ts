@@ -450,7 +450,13 @@ export class PaiDevice {
         inbox,
         pairing: { invite, requested: structuredClone(opts.request), started_ms: now, request_hash: requestHash(request) },
       };
-      await this.save();
+      try {
+        await this.save();
+      } catch (err) {
+        // Nothing was stored and nothing was sent: this pairing never began. (After a refusal as stale, save() has already reloaded.)
+        if (!(err instanceof DeviceError)) this.state = before;
+        throw err;
+      }
       try {
         await client.createInbox(inbox, sign);
         await client.deliver(invite.inbox, sealEnvelope(JSON.stringify(request), fromB64u(invite.node_enc_pk)));
@@ -459,6 +465,8 @@ export class PaiDevice {
         // not be reached, the request may still have arrived; the device then stays in the waiting
         // state, and a later sync() finds the answer or gives up after a day.
         if (err instanceof RelayError && err.status >= 400 && err.status < 500) {
+          // What was there before becomes the next revision after the one just stored.
+          before.rev = this.state.rev;
           this.state = before;
           await this.save();
           // An invitation is good for one request; its inbox is deleted once the node has one (spec 7.4).

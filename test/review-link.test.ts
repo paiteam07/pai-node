@@ -439,6 +439,28 @@ describe('review: both device SDKs', () => {
     assert.deepEqual(second.memories(), []);
   });
 
+  it('a pairing the relay refuses leaves the end point as it was, and usable', async () => {
+    const invite = b.link.createInvite('qr');
+    await b.tick();
+    const qr = b.link.presentation(b.link.getInvite(invite.id)!).qr!;
+    const first = await b.newDevice();
+    await first.device.pair({ invitation: qr, request: [{ category: 'goal.*', actions: ['read'] }] });
+    await b.tick(); // the node has the request: the pairing inbox is gone
+    const late = await b.newDevice();
+    await assert.rejects(late.device.pair({ invitation: qr, request: [] }), /already used/);
+    assert.equal(late.device.status, 'unpaired');
+    const stored = (await late.storage.load()) as DeviceState;
+    assert.equal(stored.keys, undefined, 'the keys of the refused pairing are not kept');
+    // It can still save: the next pairing goes through.
+    const again = b.link.createInvite('qr');
+    await b.tick();
+    await late.device.pair({ invitation: b.link.presentation(b.link.getInvite(again.id)!).qr!, request: [] });
+    assert.equal(late.device.status, 'waiting');
+    b.link.decline(invite.id);
+    b.link.decline(again.id);
+    await b.tick();
+  });
+
   it('confirms exactly the events a caller was given, and no later ones', async () => {
     const one = b.t.owner.addMemory({ category: 'interest.music', content: 'Likes jazz.' });
     const two = b.t.owner.addMemory({ category: 'interest.films', content: 'Likes old films.' });
