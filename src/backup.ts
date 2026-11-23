@@ -1,8 +1,11 @@
 // Encrypted backups (spec 7.2, 10.3).
 //
 // A backup file is one line of JSON (the header) followed by a libsodium
-// secretstream (XChaCha20-Poly1305) under the backup key, which is derived
-// from the recovery key:
+// secretstream (XChaCha20-Poly1305) under the backup key of the node
+// certificate the backup was written under. The header names that certificate
+// by its `seq`, and carries the identity key's signature over it (`seq_sig`),
+// so that a reader can tell, before decrypting anything, that the identity
+// really issued that `seq`:
 //
 //   <header JSON>\n
 //   <24-byte secretstream header>
@@ -13,10 +16,11 @@
 // line (without its newline) as additional data, so the header cannot be altered
 // or swapped. What only this implementation needs goes in the archive's
 // `ext["pai-node"]`; another node ignores it.
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import type { LinkConfig } from './certificate.ts';
 import { sodium, utf8 } from './crypto.ts';
-import type { Identity } from './identity.ts';
+import { type Identity, verifySeqSig } from './identity.ts';
 import type { AuditEntry, DeviceInfo, ForgetRequest, Grant, Memory, MemoryInternal, Principal, Tombstone } from './model.ts';
 import { PROTOCOL_VERSION } from './protocol.ts';
 import type { Store } from './store.ts';
@@ -29,14 +33,33 @@ const STREAM_HEADER_BYTES = sodium.crypto_secretstream_xchacha20poly1305_HEADERB
 
 /** Settings that describe this machine, not the user's node. They are not carried into a backup. */
 const LOCAL_SETTINGS = new Set(['backup_dir', 'last_backup_ms', 'last_sweep_ms']);
+const HEADER_MAX_BYTES = 4096;
+const DAY = 24 * 60 * 60 * 1000;
+/** `answered` holds the results of the past 30 days (spec 10.3). */
+const ANSWERED_DAYS = 30;
 
 export class BackupError extends Error {}
+
+/**
+ * A backup from before the header carried `seq` and `seq_sig`. That format
+ * was changed before any release (protocol commit 4a2acec), and it cannot be
+ * told which certificate such a file belongs to, so it is never restored.
+ */
+export class OldBackupFormatError extends BackupError {
+  constructor() {
+    super('This backup was written in an older format, whose header does not say which node certificate it belongs to (no "seq"). That format was replaced before the first release, and this node does not restore it.');
+  }
+}
 
 export interface BackupHeader {
   format: 'pai-backup';
   v: string;
   /** The identity fingerprint, so a node can check the recovery key before it decrypts anything. */
   fp: string;
+  /** The `seq` of the node certificate the backup was written under. It names the backup key (spec 7.2). */
+  seq: number;
+  /** The identity key's signature over that `seq` (spec 10.3). */
+  seq_sig: string;
   created_at: string;
 }
 
@@ -51,7 +74,26 @@ export interface ArchivePrincipal {
   created_at: string;
   always_ask?: boolean;
   confirm_in_conversation?: boolean;
-  [deviceField: string]: unknown;
+  /** Devices and maker clouds only. */
+  device_category?: string;
+  maker?: string;
+  model?: string;
+  sign_pk?: string;
+  enc_pk?: string;
+  inbox?: string;
+  /** Every `key_update` the node accepted from this device, oldest first (spec 7.6). */
+  key_updates?: Record<string, unknown>[];
+  /** Set while a device that was sent `unpaired` has not acknowledged it (spec 7.6). */
+  unpaired_at?: string;
+}
+
+/** One device's stream positions, and the results it was sent in the past 30 days (spec 8.5, 10.3). */
+export interface ArchiveStream {
+  principal: string;
+  uplink_last: number;
+  downlink_last: number;
+  downlink_acked: number;
+  answered?: { ref: string; answered_at: string; results: Record<string, unknown>[] }[];
 }
 
 /** What this implementation needs to restore itself exactly. Another node may drop it. */
@@ -61,6 +103,11 @@ export interface NodeExt {
   memories: Record<string, { lineage: string; internal?: MemoryInternal }>;
   forget_requests: ForgetRequest[];
   forget_events: { principal: string; at_ms: number }[];
+  /**
+   * When each device was last heard from. A restore shows it to the owner
+   * (spec 10.3, "Checking devices"); the standard fields have no place for it.
+   */
+  device_last_seen?: Record<string, string>;
 }
 
 /** What the secretstream holds (spec 10.3, schemas/backup-archive.schema.json). */
@@ -75,16 +122,30 @@ export interface BackupArchive {
   principals: ArchivePrincipal[];
   grants: Grant[];
   /** The positions of every device stream (spec 8.5). */
-  streams: { principal: string; uplink_last: number; downlink_last: number; downlink_acked: number }[];
-  /** The current node certificate, or null if the node has not issued one. */
-  node_cert: Record<string, unknown> | null;
+  streams: ArchiveStream[];
+  /** The current node certificate. Every node has one from setup (spec 7.2). Its `seq` equals the header's. */
+  node_cert: Record<string, unknown>;
   audit: Omit<AuditEntry, 'seq'>[];
   settings: Record<string, unknown>;
   ext?: Record<string, Record<string, unknown>>;
 }
 
 export function buildArchive(store: Store, identity: Identity, createdAt: string): BackupArchive {
+  const cert = store.getSecret<LinkConfig>('link_config')?.cert;
+  if (!cert) throw new BackupError('This node has no certificate yet, so it cannot write a backup.');
   const stored = store.listAllStored();
+  const principals = store.listPrincipals();
+  const devices = new Set(principals.filter((p) => p.device).map((p) => p.id));
+  const streams = store.linkStreams<{ up_last: number; down_seq: number; down_acked: number; last_seen_ms?: number }>().filter((s) => devices.has(s.device));
+  const lastSeen = Object.fromEntries(streams.filter((s) => s.state.last_seen_ms !== undefined).map((s) => [s.device, new Date(s.state.last_seen_ms!).toISOString()]));
+  // What the node stores today for answered uplink messages: the results it keeps for a device that asks again.
+  const answered = new Map<string, NonNullable<ArchiveStream['answered']>>();
+  for (const r of store.linkAnswered(Date.parse(createdAt) - ANSWERED_DAYS * DAY)) {
+    // The schema allows 1 to 20 results per message; anything else could not be restored.
+    if (!devices.has(r.device) || !Array.isArray(r.results) || r.results.length < 1 || r.results.length > 20) continue;
+    if (!answered.has(r.device)) answered.set(r.device, []);
+    answered.get(r.device)!.push({ ref: r.ref, answered_at: new Date(r.at_ms).toISOString(), results: r.results });
+  }
   const ext: NodeExt = {
     state_version: 2,
     memories: Object.fromEntries(stored.map((s) => {
@@ -94,26 +155,29 @@ export function buildArchive(store: Store, identity: Identity, createdAt: string
     })),
     forget_requests: store.listForgetRequests(),
     forget_events: store.listForgetEvents(),
+    ...(Object.keys(lastSeen).length > 0 && { device_last_seen: lastSeen }),
   };
-  const devices = new Set(store.listPrincipals().filter((p) => p.device).map((p) => p.id));
   return {
     format: 'pai-backup-archive',
     v: PROTOCOL_VERSION,
     created_at: createdAt,
     user_id: identity.user_id,
     memories: stored.map((s) => (s.kind === 'memory' ? s.memory : s.tombstone)),
-    principals: store.listPrincipals().map((p) => ({
+    principals: principals.map((p) => ({
       id: p.id, kind: p.kind, name: p.name, created_at: p.created_at, always_ask: p.always_ask,
       ...(p.confirm_in_conversation === false && { confirm_in_conversation: false }),
       // Public keys and the inbox id only: a device's private keys never leave the device (spec 7.1).
       ...(p.device && { device_category: p.device.category, maker: p.device.maker, model: p.device.model, sign_pk: p.device.sign_pk, enc_pk: p.device.enc_pk, inbox: p.device.inbox }),
+      // This node accepts no key_update itself yet. It only hands on those a restored backup held, so the signed chain is not broken.
+      ...(p.device?.key_updates && p.device.key_updates.length > 0 && { key_updates: p.device.key_updates }),
     })),
     grants: store.listGrants(),
-    streams: store.linkStreams<{ up_last: number; down_seq: number; down_acked: number }>()
-      .filter((s) => devices.has(s.device))
-      .map((s) => ({ principal: s.device, uplink_last: s.state.up_last, downlink_last: s.state.down_seq, downlink_acked: s.state.down_acked })),
+    streams: streams.map((s) => ({
+      principal: s.device, uplink_last: s.state.up_last, downlink_last: s.state.down_seq, downlink_acked: s.state.down_acked,
+      ...(answered.has(s.device) && { answered: answered.get(s.device)! }),
+    })),
     // The certificate is public. The node's own private keys are never in a backup (spec 10.3).
-    node_cert: store.getSecret<{ cert: Record<string, unknown> }>('link_config')?.cert ?? null,
+    node_cert: cert as unknown as Record<string, unknown>,
     audit: store.allAudit().map(({ seq: _seq, ...entry }) => entry),
     settings: Object.fromEntries(Object.entries(store.listSettings()).filter(([k]) => !LOCAL_SETTINGS.has(k))),
     ext: { [EXT_KEY]: ext as unknown as Record<string, unknown> },
@@ -142,9 +206,9 @@ export function encodeBackup(header: BackupHeader, archive: BackupArchive, backu
   return out;
 }
 
-/** Reads and checks the one-line header. Needs no key. */
+/** Reads and checks the one-line header. Needs no key. Says nothing yet about who wrote it: see `headerIsSigned`. */
 export function readBackupHeader(bytes: Uint8Array): { header: BackupHeader; bodyOffset: number } {
-  const newline = bytes.subarray(0, 4096).indexOf(10);
+  const newline = bytes.subarray(0, HEADER_MAX_BYTES).indexOf(10);
   if (newline < 0) throw new BackupError('Not a PAI backup: the header line is missing.');
   let header: unknown;
   try {
@@ -152,9 +216,33 @@ export function readBackupHeader(bytes: Uint8Array): { header: BackupHeader; bod
   } catch {
     throw new BackupError('Not a PAI backup: the header is not JSON.');
   }
+  if (legacyHeader(header)) throw new OldBackupFormatError();
   const problem = validateWith('export.schema.json#/$defs/backupHeader', header);
   if (problem) throw new BackupError(`Not a PAI backup: ${problem}`);
   return { header: header as BackupHeader, bodyOffset: newline + 1 };
+}
+
+/** The header of a backup written before `seq` and `seq_sig` existed, if that is what this is. */
+function legacyHeader(header: unknown): { fp: string; created_at: string } | undefined {
+  const h = header as Record<string, unknown> | null;
+  if (h === null || typeof h !== 'object' || h.format !== 'pai-backup' || 'seq' in h || 'seq_sig' in h) return undefined;
+  if (typeof h.fp !== 'string' || typeof h.created_at !== 'string' || Number.isNaN(Date.parse(h.created_at))) return undefined;
+  return { fp: h.fp, created_at: h.created_at };
+}
+
+/**
+ * Whether the identity key signed the header's `seq` (spec 10.3). A header
+ * that fails is ignored everywhere: it cannot stop a node, raise the next
+ * certificate's `seq`, or be offered for a restore.
+ *
+ * What this does NOT show is that the file is a backup: `seq_sig` is public
+ * and covers neither the date nor the contents, so a real header can be
+ * copied onto anything. Such a file changes nothing a node decides by `seq`,
+ * and a restore finds out when it fails to decrypt (it then counts as a
+ * newer backup that cannot be read). The date is only proven by decrypting.
+ */
+export function headerIsSigned(header: BackupHeader, identity: Identity): boolean {
+  return header.fp === identity.fingerprint && verifySeqSig(identity.identity_pk, header.seq, header.seq_sig);
 }
 
 export function decodeBackup(bytes: Uint8Array, backupKey: Uint8Array): { header: BackupHeader; archive: BackupArchive } {
@@ -169,6 +257,8 @@ export function decodeBackup(bytes: Uint8Array, backupKey: Uint8Array): { header
   }
   checkArchive(archive);
   if (archive.created_at !== header.created_at || archive.user_id !== `usr_${header.fp}`) throw new BackupError('The backup header does not belong to its contents.');
+  // The header's seq picked the key. It must be the seq of the certificate inside (spec 10.3).
+  if (archive.node_cert.seq !== header.seq) throw new BackupError('The backup header names another node certificate than the one inside the backup.');
   return { header, archive };
 }
 
@@ -240,7 +330,10 @@ export function restoreArchive(store: Store, archive: BackupArchive): RestoreSum
       const principal: Principal = { id: p.id, kind: p.kind, name: p.name, created_at: p.created_at, always_ask: p.always_ask === true, has_key: false, ...(p.confirm_in_conversation === false && { confirm_in_conversation: false }) };
       if (p.kind !== 'agent') {
         // The archive schema requires these for devices and maker clouds.
-        principal.device = { category: p.device_category as DeviceInfo['category'], maker: String(p.maker ?? 'Unknown'), model: String(p.model ?? 'Unknown'), sign_pk: String(p.sign_pk), enc_pk: String(p.enc_pk), inbox: String(p.inbox) };
+        principal.device = {
+          category: p.device_category as DeviceInfo['category'], maker: String(p.maker ?? 'Unknown'), model: String(p.model ?? 'Unknown'), sign_pk: String(p.sign_pk), enc_pk: String(p.enc_pk), inbox: String(p.inbox),
+          ...(p.key_updates && p.key_updates.length > 0 && { key_updates: p.key_updates }),
+        };
         summary.devices++;
       } else {
         summary.agents++;
@@ -298,35 +391,105 @@ export interface BackupFile {
   bytes: number;
 }
 
-/** The PAI backups in a folder, oldest first. Files that are not backups are ignored. */
-export function listBackupFiles(dir: string): BackupFile[] {
-  if (!existsSync(dir)) return [];
-  const found: BackupFile[] = [];
+/** A file in the old format, known only by what its header says. */
+export interface OldBackupFile {
+  path: string;
+  fp: string;
+  created_at: string;
+}
+
+function readHeaderLine(path: string): Uint8Array {
+  // Only the first bytes: a folder is scanned at every start and before every backup.
+  const fd = openSync(path, 'r');
+  try {
+    const buffer = new Uint8Array(HEADER_MAX_BYTES);
+    return buffer.subarray(0, readSync(fd, buffer, 0, HEADER_MAX_BYTES, 0));
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Backups come in the order of their certificates, and within one certificate in the order they were written (spec 10.3). */
+export function compareBackups(a: BackupFile, b: BackupFile): number {
+  return a.header.seq - b.header.seq || Date.parse(a.header.created_at) - Date.parse(b.header.created_at) || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+}
+
+/**
+ * Everything in a folder that calls itself a PAI backup, by what its header
+ * says: backups in the current format, oldest first, and files in the old
+ * format. Nothing here is verified. Other files are ignored.
+ */
+export function scanBackupFolder(dir: string): { backups: BackupFile[]; old: OldBackupFile[] } {
+  const backups: BackupFile[] = [];
+  const old: OldBackupFile[] = [];
+  if (!existsSync(dir)) return { backups, old };
   for (const name of readdirSync(dir)) {
     if (!name.endsWith(BACKUP_SUFFIX)) continue;
     const path = join(dir, name);
     try {
-      const bytes = readFileSync(path);
-      found.push({ path, header: readBackupHeader(bytes).header, bytes: bytes.length });
+      const head = readHeaderLine(path);
+      const newline = head.indexOf(10);
+      const parsed: unknown = newline < 0 ? undefined : JSON.parse(utf8.decode(head.subarray(0, newline)));
+      const legacy = legacyHeader(parsed);
+      if (legacy) old.push({ path, ...legacy });
+      else backups.push({ path, header: readBackupHeader(head).header, bytes: statSync(path).size });
     } catch { /* not a backup, or unreadable */ }
   }
-  return found.sort((a, b) => Date.parse(a.header.created_at) - Date.parse(b.header.created_at));
+  return { backups: backups.sort(compareBackups), old };
+}
+
+/** The PAI backups in a folder, oldest first. Their headers are not verified. Files that are not backups are ignored. */
+export function listBackupFiles(dir: string): BackupFile[] {
+  return scanBackupFolder(dir).backups;
+}
+
+/** This identity's backups in a folder whose `seq_sig` verifies, oldest first. All others are ignored (spec 10.3). */
+export function signedBackups(dir: string, identity: Identity): BackupFile[] {
+  return listBackupFiles(dir).filter((f) => headerIsSigned(f.header, identity));
+}
+
+/**
+ * "Only one node writes" (spec 10.3): the newest backup in the folder that
+ * the identity signed for a higher `seq` than this node's own certificate,
+ * if there is one. Another node has then replaced this one. A header someone
+ * merely wrote into the folder cannot pass for one, because only the identity
+ * key can make its `seq_sig`.
+ */
+export function backupOfNewerCertificate(dir: string, identity: Identity, ownSeq: number): BackupFile | undefined {
+  return signedBackups(dir, identity).filter((f) => f.header.seq > ownSeq).pop();
 }
 
 /**
  * Deletes this identity's backups older than `keepDays`, always keeping the
- * newest one. With a backup written every day, anything forgotten is gone
- * from every backup within `keepDays` (spec 3.5, 10.3). Other identities'
- * backups in the same folder are never touched.
+ * newest one by its header (the node cannot decrypt backups of earlier
+ * certificates, so the header's date is all it has). With a backup written every day, anything forgotten is gone
+ * from every backup within `keepDays` (spec 3.5, 10.3).
+ *
+ * Only files this identity vouches for are deleted: those whose `seq_sig`
+ * verifies, under this node's certificate or an earlier one, and files in
+ * the old format that carry this identity's fingerprint (they hold content
+ * too, and no node can read them any more). A file with a forged header,
+ * another identity's backups, and anything under a newer certificate are
+ * never touched.
  */
-export function rotateBackups(dir: string, fingerprint: string, nowMs: number, keepDays: number): string[] {
-  const own = listBackupFiles(dir).filter((f) => f.header.fp === fingerprint);
-  const cutoff = nowMs - keepDays * 24 * 60 * 60 * 1000;
+export function rotateBackups(dir: string, identity: Identity, ownSeq: number, nowMs: number, keepDays: number): string[] {
+  const { backups, old } = scanBackupFolder(dir);
+  const own = backups.filter((f) => headerIsSigned(f.header, identity) && f.header.seq <= ownSeq);
+  const cutoff = nowMs - keepDays * DAY;
   const deleted: string[] = [];
+  const remove = (path: string): void => {
+    try {
+      unlinkSync(path);
+      deleted.push(path);
+    } catch { /* gone already, or not ours to delete: the next backup tries again */ }
+  };
   for (const f of own.slice(0, -1)) {
-    if (Date.parse(f.header.created_at) < cutoff) {
-      unlinkSync(f.path);
-      deleted.push(f.path);
+    if (Date.parse(f.header.created_at) < cutoff) remove(f.path);
+  }
+  // An old-format file is the newest only if there is nothing else; then it is all the owner has, and it stays.
+  if (own.length > 0) {
+    for (const f of old) {
+      if (f.fp === identity.fingerprint && Date.parse(f.created_at) < cutoff) remove(f.path);
     }
   }
   return deleted;

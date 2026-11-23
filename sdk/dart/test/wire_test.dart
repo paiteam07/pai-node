@@ -320,10 +320,22 @@ void main() {
       final memory = {...((message['body'] as Map)['memories'] as List).last as Map<String, dynamic>};
       expect(memory.containsKey('key'), isFalse);
       Map<String, dynamic> withValue(int levels) => {...message, 'body': {'memories': [{...memory, 'value': nested(levels)}]}};
-      // The message, its body, the list and the memory are four levels; the value may add sixty more.
-      expect(matches('inbox', withValue(60)), isTrue);
-      expect(matches('inbox', withValue(61)), isFalse);
+      // The message, its body, the list and the memory are four levels; the value may add 28 more.
+      expect(maxDepth, 32);
+      expect(matches('inbox', withValue(28)), isTrue);
+      expect(matches('inbox', withValue(29)), isFalse);
       expect(() => parseJson('${'[' * 5000}${']' * 5000}'), throwsA(isA<WireFormatError>()));
+    });
+
+    test('knows checkpoint, and a seq is below 2^53', () {
+      final base = <String, dynamic>{
+        'type': 'checkpoint', 'v': '0.1', 'from': 'node', 'to': 'dev_${'0' * 26}', 'id': 'msg_${'0' * 26}', 'seq': 1,
+        'sent_at': '2026-12-01T00:00:00Z', 'sig': 'A' * 86, 'body': <String, dynamic>{},
+      };
+      expect(matches('inbox', base), isTrue);
+      expect(matches('inbox', {...base, 'body': {'x': 1}}), isFalse);
+      expect(matches('inbox', {...base, 'seq': 9007199254740991}), isTrue);
+      expect(matches('inbox', {...base, 'seq': 9007199254740992}), isFalse);
     });
 
     test('an unknown schema name is a mistake in the program', () {

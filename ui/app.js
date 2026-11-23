@@ -94,6 +94,11 @@ function when(iso) {
   const date = new Date(iso);
   return Number.isNaN(date.getTime()) ? iso : date.toLocaleString(locale(), { dateStyle: 'medium', timeStyle: 'short' });
 }
+/** With seconds: backups follow each other within minutes, and the owner has to tell them apart. */
+function whenExact(iso) {
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime()) ? iso : date.toLocaleString(locale(), { dateStyle: 'medium', timeStyle: 'medium' });
+}
 function size(bytes) {
   return bytes < 1024 ? `${bytes} B` : bytes < 1048576 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1048576).toFixed(1)} MB`;
 }
@@ -344,43 +349,120 @@ function showRecoveryKey(recoveryKey) {
   display();
 }
 
+/**
+ * Restoring is two steps (spec 10.3). First the node works out a plan from the folder, the
+ * recovery key and the choices made here, and the owner reads it: which backup, what newer
+ * backups make it forget or remove, which devices come back. Only then is it applied, and only
+ * if the backups still give the plan that was shown.
+ */
 function showRestore() {
   redraw = showRestore;
   const keys = keyStoreControls(nodeState);
   const path = h('input', { type: 'text', placeholder: '~/Documents/pai-backups', spellcheck: false });
   const key = h('input', { type: 'text', class: 'mono', autocomplete: 'off', spellcheck: false, placeholder: 'XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX' });
-  const list = h('div', { class: 'stack' });
+  const found = h('div', { class: 'stack' });
   const rest = h('div', { class: 'stack hidden' });
-  let chosen;
-  const scan = () => attempt(async () => {
-    const found = await post('/api/restore/scan', { path: path.value });
-    chosen = found.backups[0]?.path;
-    list.replaceChildren(found.backups.length === 0
-      ? h('p', { class: 'note' }, t('restore.none'))
-      : field(t('restore.pick'), h('div', { class: 'stack' }, found.backups.map((b, i) => h('label', { class: 'radio' },
-        h('input', { type: 'radio', name: 'backup', checked: i === 0, onchange: () => { chosen = b.path; } }),
-        h('span', {}, `${when(b.created_at)} · ${size(b.bytes)} · ${b.user_id}`),
-      )))));
-    rest.classList.toggle('hidden', found.backups.length === 0);
+  const review = h('div', { class: 'stack' });
+  // The owner's choices. Each change asks the node for the plan again.
+  const choices = { backup: undefined, exclude: new Set(), stolen: false, keep: new Set(), remove: new Set(), acceptUnreadable: false };
+  const body = () => ({
+    path: path.value, recovery_key: key.value, backup: choices.backup, exclude: [...choices.exclude], stolen: choices.stolen,
+    keep: [...choices.keep], remove_devices: [...choices.remove],
   });
-  const restore = button(t('restore.go'), () => attempt(async () => {
-    const done = await post('/api/restore', { file: chosen, recovery_key: key.value, ...keys.read() });
-    redraw = null;
-    standalone(
-      h('h1', {}, t('restore.done.title')),
-      h('p', { class: 'lead' }, t('restore.done.summary', { ...done.summary, when: when(done.created_at) })),
-      done.agents.length > 0 && h('p', {}, t('restore.done.agents')),
-      h('p', {}, t('restore.done.backup')),
-      h('div', { class: 'row' }, button(t('common.continue'), start, 'primary big')),
+  const check = (checked, onchange, text, hint) => h('label', { class: 'radio' },
+    h('input', { type: 'checkbox', checked, onchange: (event) => onchange(event.currentTarget.checked) }),
+    h('span', {}, text, hint && h('span', { class: 'field-hint' }, ' ', hint)),
+  );
+  const deviceLine = (d) => `${d.name} · ${d.maker} ${d.model}`;
+  const toggle = (set, id, on) => { if (on) set.add(id); else set.delete(id); };
+
+  const scan = () => attempt(async () => {
+    const result = await post('/api/restore/scan', { path: path.value });
+    review.replaceChildren();
+    // add() leaves out what is absent; replaceChildren alone would print a missing part as the word "false".
+    found.replaceChildren();
+    add(found,
+      result.backups.length === 0
+        ? h('p', { class: 'note' }, t('restore.none'))
+        : h('p', { class: 'note' }, t('restore.found', { n: result.backups.length, when: when(result.backups[0].created_at) })),
+      result.old_format.length > 0 && h('p', { class: 'warn-text' }, t('restore.old_format', { n: result.old_format.length })),
     );
-  }), 'primary big');
-  rest.append(field(t('restore.key'), key, t('restore.key.hint')), keys.el, h('div', { class: 'row' }, restore));
+    rest.classList.toggle('hidden', result.backups.length === 0);
+  });
+
+  const plan = () => attempt(async () => {
+    const { plan: p } = await post('/api/restore/plan', body());
+    const replan = () => plan();
+    const restore = button(t('restore.go'), () => attempt(async () => {
+      if (p.unreadable.length > 0 && !choices.acceptUnreadable) throw new Error(t('restore.unreadable.confirm.needed'));
+      const done = await post('/api/restore', { ...body(), token: p.token, accept_unreadable: choices.acceptUnreadable, ...keys.read() });
+      redraw = null;
+      standalone(
+        h('h1', {}, t('restore.done.title')),
+        h('p', { class: 'lead' }, t('restore.done.summary', { ...done.summary, when: when(done.created_at) })),
+        done.agents.length > 0 && h('p', {}, t('restore.done.agents')),
+        done.link.reconnected > 0 && h('p', {}, t('restore.done.devices', { n: done.link.reconnected })),
+        done.link.unpaired > 0 && h('p', {}, t('restore.done.unpaired', { n: done.link.unpaired })),
+        done.pair_again.length > 0 && h('p', {}, t('restore.done.pair_again', { n: done.pair_again.length })),
+        h('p', {}, t('restore.done.backup')),
+        h('div', { class: 'row' }, button(t('common.continue'), start, 'primary big')),
+      );
+    }), 'primary big');
+
+    const backups = [...p.backups].reverse().map((b) => h('div', { class: 'stack' },
+      h('label', { class: 'radio' },
+        h('input', { type: 'radio', name: 'backup', checked: b.role === 'chosen', disabled: b.role === 'excluded', onchange: () => { choices.backup = b.path; choices.keep.clear(); replan(); } }),
+        h('span', {}, `${whenExact(b.created_at)} · ${size(b.bytes)}`,
+          b.under_stolen_certificate && h('span', { class: 'warn-text' }, ` · ${t('restore.plan.stolen_cert')}`),
+          b.readable === false && h('span', { class: 'bad-text' }, ` · ${t('restore.plan.unreadable')}`),
+          b.role === 'newer' && h('span', { class: 'field-hint' }, ` · ${t('restore.plan.newer')}`)),
+      ),
+      b.role !== 'chosen' && check(b.role === 'excluded', (on) => { toggle(choices.exclude, b.path, on); choices.keep.clear(); replan(); }, t('restore.plan.exclude')),
+    ));
+    const carried = p.carry_over.map((c) => h('div', { class: 'stack' },
+      h('p', {}, `${label('restore.action', `${c.kind}.${c.action}`)}: ${c.label}`, c.detail && h('span', { class: 'field-hint' }, ` · ${c.detail}`)),
+      c.optional && check(c.kept, (on) => { toggle(choices.keep, c.id, on); replan(); }, t('restore.plan.keep'), t('restore.plan.keep.hint')),
+    ));
+    review.replaceChildren();
+    add(review,
+      h('h2', {}, t('restore.plan.title')),
+      h('p', { class: 'lead' }, t('restore.plan.chosen', { when: whenExact(p.chosen.created_at) })),
+      p.newest.path !== p.chosen.path && h('p', { class: 'warn-text' }, t('restore.plan.not_newest', { when: whenExact(p.newest.created_at) })),
+      h('p', { class: 'note' }, t('restore.plan.lost', { when: whenExact(p.newest.created_at) })),
+      field(t('restore.pick'), h('div', { class: 'stack' }, backups)),
+      p.ignored.length > 0 && h('p', { class: 'note' }, t('restore.plan.ignored', { n: p.ignored.length })),
+      check(choices.stolen, (on) => { choices.stolen = on; choices.backup = undefined; choices.keep.clear(); replan(); }, t('restore.plan.stolen'), t('restore.plan.stolen.hint')),
+      p.stolen && !p.stolen.earlier_certificate && h('p', { class: 'warn-text' }, t('restore.plan.stolen.nothing_earlier')),
+      p.unreadable.length > 0 && h('div', { class: 'stack' },
+        h('p', { class: 'bad-text' }, t('restore.unreadable', { n: p.unreadable.length })),
+        check(choices.acceptUnreadable, (on) => { choices.acceptUnreadable = on; }, t('restore.unreadable.confirm')),
+      ),
+      carried.length > 0 && h('div', { class: 'stack' }, h('h3', {}, t('restore.plan.carry')), h('p', { class: 'note' }, t('restore.plan.carry.hint')), carried),
+      (p.devices.reconnect.length > 0 || p.devices.unpair.length > 0) && h('div', { class: 'stack' },
+        h('h3', {}, t('restore.plan.devices')),
+        h('p', { class: 'note' }, t('restore.plan.devices.hint')),
+        p.devices.reconnect.map((d) => check(true, (on) => { toggle(choices.remove, d.id, !on); replan(); }, deviceLine(d),
+          t('restore.plan.device.facts', { paired: when(d.paired_at), heard: d.last_heard_at ? when(d.last_heard_at) : t('restore.plan.device.unknown') }))),
+        p.devices.unpair.map((d) => d.reason === 'removed_by_owner'
+          ? check(false, (on) => { toggle(choices.remove, d.id, !on); replan(); }, deviceLine(d), t('restore.plan.device.unpair'))
+          : h('p', {}, deviceLine(d), h('span', { class: 'field-hint' }, ` · ${t('restore.plan.device.unpair')}`))),
+      ),
+      p.devices.pair_again.length > 0 && h('div', { class: 'stack' }, h('h3', {}, t('restore.plan.pair_again')), p.devices.pair_again.map((d) => h('p', {}, deviceLine(d)))),
+      p.devices.flagged.length > 0 && h('div', { class: 'stack' }, h('h3', { class: 'warn-text' }, t('restore.plan.flagged')), p.devices.flagged.map((f) => h('p', {}, `${f.name}: ${f.reason}`))),
+      h('p', { class: 'note' }, t('restore.plan.counts', p.counts)),
+      keys.el,
+      h('div', { class: 'row' }, restore),
+    );
+  });
+
+  rest.append(field(t('restore.key'), key, t('restore.key.hint')), h('div', { class: 'row' }, button(t('restore.review'), () => { choices.backup = undefined; choices.exclude.clear(); choices.keep.clear(); choices.remove.clear(); plan(); }, 'primary')));
   standalone(
     h('h1', {}, t('restore.title')),
     h('p', { class: 'lead' }, t('restore.lead')),
     h('div', { class: 'row end' }, field(t('restore.path'), path), button(t('restore.scan'), scan)),
-    list,
+    found,
     rest,
+    review,
     h('div', { class: 'row' }, button(t('common.back'), showSetup, 'ghost')),
   );
 }
@@ -422,7 +504,11 @@ function renderShell() {
         h('button', { class: 'lang', type: 'button', onclick: switchLanguage }, t('lang.switch')),
       ),
     ),
-    h('main', { id: 'view' }),
+    h('main', {},
+      // A node that another node has replaced says so on every page (spec 10.3).
+      nodeState?.moved && h('article', { class: 'card risky', id: 'moved' }, h('h2', {}, t('moved.title')), h('p', {}, t('moved.text')), h('p', { class: 'dim' }, t('moved.when', { when: when(nodeState.moved.noticed_at) }))),
+      h('div', { id: 'view' }),
+    ),
   ));
 }
 
@@ -459,6 +545,8 @@ async function poll() {
   if (document.hidden || openDialogs > 0) return;
   try {
     const overview = await get('/api/overview');
+    // The node found, while this page was open, that it has been replaced: draw everything again, with the notice.
+    if (overview.moved && !nodeState.moved) return void start();
     setBadge(overview.counts);
     const counts = JSON.stringify(overview.counts);
     // Something changed on the node, for example an assistant proposed a memory: show it.
@@ -1140,8 +1228,18 @@ async function devicesView(page) {
     return true;
   }
 
-  const problem = data.link && (!data.link.active ? t('devices.link.elsewhere') : data.link.problem ? t('devices.link.problem') : null);
-  add(page, h('p', { class: 'dim' }, t('devices.relay.using', { relay: data.relay }), problem && ' · ', problem && h('span', { class: 'warn-text' }, problem)));
+  const problem = data.link && (data.link.problem === 'moved' ? t('moved.title') : !data.link.active ? t('devices.link.elsewhere') : data.link.problem ? t('devices.link.problem') : null);
+  // Another relay means a new node certificate, which only the recovery key can sign (spec 8.7).
+  const changeRelay = () => {
+    const url = h('input', { type: 'text', spellcheck: false, placeholder: t('devices.relay.placeholder') });
+    const key = h('input', { type: 'text', class: 'mono', autocomplete: 'off', spellcheck: false, placeholder: 'XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX' });
+    dialog({
+      title: t('devices.relay.change'),
+      body: [h('p', {}, t('devices.relay.change.text')), field(t('devices.relay.url'), url), field(t('restore.key'), key, t('restore.key.hint'))],
+      actions: [{ label: t('common.save'), kind: 'primary', run: async () => { await post('/api/devices/relay', { url: url.value.trim(), recovery_key: key.value }); await renderView(); return true; } }],
+    });
+  };
+  add(page, h('p', { class: 'dim' }, t('devices.relay.using', { relay: data.relay }), ' · ', h('button', { class: 'btn small ghost', type: 'button', onclick: changeRelay }, t('devices.relay.change')), problem && ' · ', problem && h('span', { class: 'warn-text' }, problem)));
 
   for (const invite of data.requests) {
     const r = invite.request;

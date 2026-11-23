@@ -54,14 +54,21 @@ final ref = await device.propose([{'category': 'preference.travel', 'content': '
 |---|---|
 | `PaiDevice.open(storage:, profile:, ...)` | Opens the end point for one user with the state the storage holds |
 | `pair(request, invitation:)` or `pair(request, code:, relay:)` | Answers an invitation and sends the pairing request |
-| `sync()` | Fetches, checks, applies and sends. Returns a `SyncResult` with `events`, `token` and `problem` (null when there is none) |
+| `sync()` | Fetches, checks, applies and sends. Returns a `SyncResult` with `events`, `token` and `problem` (null when there is none). Besides the events of the guide it reports `cache_stale`, `cache_current` and `unanswered` |
 | `handled(token)` | Confirms that the product acted on the events of the result that carried this token, and on no others |
-| `memories()`, `search(query, limit)`, `context(limit:, categories:)` | Read the cache. They do not wait for anything |
+| `memories()`, `search(query, limit)`, `context(limit:, categories:)` | Read the cache. They do not wait for anything, and return nothing while `cacheCurrent` is false |
 | `propose(list)`, `forget(id:)` or `forget(slot:)` | Send a request. The answer comes as a `result` event |
 | `status`, `deviceId`, `grants` | `'unpaired'`, `'waiting'` or `'paired'`; the id and access once paired |
+| `cacheCurrent` | Whether the cache may be used: the node was heard from, in order, within the past 7 days |
 | `unpair()` | Forgets the pairing, the keys and the cache on this side. Returns what `sync()` returns; if the end point was paired, the events end with the instruction to delete everything |
 
 Events and memories are JSON maps (`Map<String, dynamic>`) with the fields the guide lists.
+
+**A cache that is no longer current.** A cache is current for 7 days after the last message from the node that was processed in order. After that `cacheCurrent` is false, the reads return nothing, and `sync()` reports `cache_stale` once: stop using every copy of this user's memories. `sync()` also asks the node for its whole state. When the node is heard from again, `sync()` reports `cache_current`, and the memories can be read again with `memories()`.
+
+**A request without an answer.** A proposal or a forget request is sent again after an hour, then at growing intervals, at least once a day. After 30 days without an answer it is given up, and `sync()` reports `{'type': 'unanswered', 'ref': id}`: its outcome is not known.
+
+**Removed by the owner.** When the node sends `unpaired`, the cache is emptied at once, `status` becomes `'unpaired'`, and `sync()` returns the instruction to delete everything, followed by `unpaired`. The keys stay until `handled(token)`: only then is the node sent the acknowledgement that the deletions were done, and the keys and the inbox are deleted. If the relay cannot be reached at that moment, the next `sync()` sends it. `pair()` can be called again at any time.
 
 Calls that change state (`pair`, `sync`, `handled`, `propose`, `forget`, `unpair`) run one at a time, in the order they were made.
 

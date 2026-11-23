@@ -5,10 +5,11 @@
 // relay is the worker's job (worker.ts). That keeps every rule testable
 // without a network, and every state change inside one transaction.
 import type { Access } from '../access.ts';
+import { CertificateError, checkedRelay, issueCertificate, type LinkConfig, type NodeKeys } from '../certificate.ts';
 import { b64u, fromB64u, randomBytes, sodium } from '../crypto.ts';
 import { ToolError } from '../errors.ts';
 import { newId } from '../ids.ts';
-import type { IdentitySecrets } from '../identity.ts';
+import { type RecoveryKeys, withRecoveryKey } from '../identity.ts';
 import { type Grant, isExpired, type Memory, type Principal, timestamp } from '../model.ts';
 import { AskOwner, type PaiNode } from '../node.ts';
 import type { GrantInput, Owner } from '../owner.ts';
@@ -18,10 +19,9 @@ import { EnvelopeError, MAX_PLAINTEXT_BYTES, openEnvelope, sealEnvelope } from '
 import { canonicalize } from '../wire/jcs.ts';
 import { buildMessage, placeInStream, verifyMessage } from '../wire/message.ts';
 import {
-  accessWithin, buildNodeCert, buildPairConfirm, buildPairDecline, type CodeDerived, deriveFromCode, encodeInvitation, formatPairingCode, INVITE_LIFETIME_MS,
+  accessWithin, buildPairConfirm, buildPairDecline, type CodeDerived, deriveFromCode, encodeInvitation, formatPairingCode, INVITE_LIFETIME_MS,
   newPairingCode, requestHash, sealDrop, verifyPairRequest,
 } from '../wire/pairing.ts';
-import { normalizeRelayUrl } from '../wire/relay-client.ts';
 import { matches } from '../wire/schema.ts';
 import type { KeyPair } from '../wire/signed.ts';
 import {
@@ -71,6 +71,8 @@ export const LINK_LIMITS = {
   cleanupRetryMs: DAY,
   /** The largest memory, in its agent view, that is sent to a device. */
   memoryBytes: 32 * 1024,
+  /** A new certificate is sent again this often to a device that has not answered under it (spec 7.3, step 5). */
+  certResendMs: 7 * DAY,
 } as const;
 
 export class LinkError extends Error {}
@@ -87,18 +89,9 @@ export function pairingNotice(kind: 'device' | 'cloud', maker: string): string {
     : `What this device reads may be sent to \u201c${maker}\u201d\u2019s AI service to answer you.`;
 }
 
-interface StoredKeys {
-  sign_pk: string;
-  sign_sk: string;
-  enc_pk: string;
-  enc_sk: string;
-}
+type StoredKeys = NodeKeys;
 
-export interface LinkConfig {
-  relay: string;
-  inbox: string;
-  cert: NodeCert;
-}
+export type { LinkConfig };
 
 export interface Invite {
   id: string;
@@ -254,75 +247,167 @@ export class Link {
   }
 
   /**
-   * Turns the link on: generates the node keys if there are none, picks a new
-   * inbox, and has the identity key sign a node certificate that names them
-   * and the relay (spec 7.3). Calling it again with the same relay changes nothing.
+   * Every certificate after the first needs the identity key, which the node
+   * does not keep (spec 7.2): the owner enters the recovery key each time.
+   * Runs `fn` with its keys and erases them afterwards. A key of another
+   * identity is refused before anything is touched.
    */
-  enable(relayUrl: string): LinkConfig {
-    const identity = this.store.getSecret<IdentitySecrets>('identity');
-    if (!identity) throw new LinkError('Set up a recovery key first: devices trust the identity it creates.');
-    let relay: string;
-    try {
-      relay = normalizeRelayUrl(relayUrl);
-    } catch {
-      throw new LinkError('A relay address must be an https URL, for example https://relay.example.');
-    }
-    return this.store.tx(() => {
-      const existing = this.config();
-      if (existing && existing.relay === relay) return existing;
-      if (existing && this.owner.listDevices().length > 0) throw new LinkError('Changing the relay while devices are paired is not supported yet. Remove the devices first.');
-      let keys = this.storedKeys();
-      if (!keys) {
-        const sign = sodium.crypto_sign_keypair();
-        const enc = sodium.crypto_box_keypair();
-        keys = { sign_pk: b64u(sign.publicKey), sign_sk: b64u(sign.privateKey), enc_pk: b64u(enc.publicKey), enc_sk: b64u(enc.privateKey) };
-        this.store.setSecret('link_keys', keys);
+  private withOwnerKey<T>(recoveryKey: string | undefined, why: string, fn: (keys: RecoveryKeys) => T): T {
+    if (recoveryKey === undefined || recoveryKey.trim() === '') throw new LinkError(`${why} needs a new node certificate, and only your recovery key can sign one. Enter your recovery key.`);
+    const identity = this.owner.identity();
+    if (!identity) throw new LinkError('This node has no identity yet. Run "pai-node recovery setup".');
+    return withRecoveryKey(recoveryKey, (keys) => {
+      if (keys.identity.identity_pk !== identity.identity_pk) throw new LinkError('That is not this node\'s recovery key.');
+      try {
+        return fn(keys);
+      } catch (err) {
+        throw err instanceof CertificateError ? new LinkError(err.message) : err;
       }
-      const config = this.issueCertificate(identity, keys, relay, newInboxId(), (existing?.cert.seq ?? this.store.getSecret<number>('link_cert_base') ?? 0) + 1);
-      this.node.audit('user', 'owner.link.enable', [], 'ok', { cert_seq: config.cert.seq });
-      return config;
     });
-  }
-
-  private issueCertificate(identity: IdentitySecrets, keys: StoredKeys, relay: string, inbox: string, seq: number): LinkConfig {
-    const seed = fromB64u(identity.identity_seed);
-    const pair = sodium.crypto_sign_seed_keypair(seed);
-    const cert = buildNodeCert({
-      user_id: identity.user_id, identity_pk: identity.identity_pk, node_sign_pk: keys.sign_pk, node_enc_pk: keys.enc_pk,
-      inbox, relay, seq, issued_at: timestamp(this.node.now()),
-    }, pair.privateKey);
-    sodium.memzero(seed);
-    sodium.memzero(pair.privateKey);
-    const config: LinkConfig = { relay, inbox, cert };
-    this.store.setSecret('link_config', config);
-    return config;
   }
 
   /**
-   * After a backup was restored (spec 7.3, steps 3 to 5): new node keys, a new
-   * inbox and a certificate with the next seq. Every device is sent the
-   * certificate, and then a snapshot. `previous` is the certificate from the backup.
+   * Chooses the relay. Every node has a certificate from setup, which names
+   * a relay already; naming the same relay again changes nothing and needs
+   * no key. Another relay means a new certificate (spec 8.7): the owner
+   * enters the recovery key, the node keeps both its keys, and takes a new
+   * inbox on the new relay.
    */
-  adoptAfterRestore(previous: NodeCert): LinkConfig {
-    const identity = this.store.getSecret<IdentitySecrets>('identity');
-    if (!identity) throw new LinkError('The node has no identity.');
-    if (previous.identity_pk !== identity.identity_pk) throw new LinkError('The backup names another identity.');
-    return this.store.tx(() => {
-      if (this.config()) throw new LinkError('This node already has a relay set up.');
-      const sign = sodium.crypto_sign_keypair();
-      const enc = sodium.crypto_box_keypair();
-      const keys: StoredKeys = { sign_pk: b64u(sign.publicKey), sign_sk: b64u(sign.privateKey), enc_pk: b64u(enc.publicKey), enc_sk: b64u(enc.privateKey) };
-      this.store.setSecret('link_keys', keys);
-      const config = this.issueCertificate(identity, keys, previous.relay, newInboxId(), previous.seq + 1);
-      for (const p of this.owner.listDevices()) {
-        // The certificate first, as it is: it is signed by the identity key, which is all the device trusts.
-        this.push(p.device!.inbox, p.id, JSON.stringify(config.cert), p.device!.enc_pk);
-        // Streams belong to the node signing key (spec 8.5): under the new key both start again at 1.
-        this.saveStream(p.id, this.freshStream());
-        this.db.prepare('DELETE FROM link_sent WHERE device = ?').run(p.id);
+  enable(relayUrl: string, opts: { recoveryKey?: string } = {}): LinkConfig {
+    let relay: string;
+    try {
+      relay = checkedRelay(relayUrl);
+    } catch {
+      throw new LinkError('A relay address must be an https URL, for example https://relay.example.');
+    }
+    const existing = this.config();
+    if (!existing) throw new LinkError('Set up a recovery key first: devices trust the identity it creates.');
+    if (existing.relay === relay) return existing;
+    // Each device would have to follow with a key_update that names its inbox on the new relay (spec 8.7), which this node cannot read yet.
+    if (this.owner.listDevices().length > 0) throw new LinkError('Changing the relay while devices are paired is not supported yet. Remove the devices first.');
+    return this.withOwnerKey(opts.recoveryKey, 'Changing the relay', (keys) => this.store.tx(() => {
+      const config = issueCertificate(this.store, keys, { relay, nowMs: this.node.now(), newNodeKeys: false });
+      this.node.audit('user', 'owner.link.enable', [], 'ok', { cert_seq: config.cert.seq });
+      return config;
+    }));
+  }
+
+  /**
+   * Sends every paired device the node's new certificate, and starts both
+   * streams again under the new node keys (spec 7.3 step 5, 8.5). A device in
+   * `unpair` gets the certificate and then `unpaired`, and no snapshot (spec
+   * 10.3, "Checking devices"); it is removed like any unpaired device.
+   */
+  private announceNewKeys(config: LinkConfig, unpair: ReadonlySet<string>): void {
+    const announced: Record<string, number> = {};
+    for (const p of this.owner.listDevices()) {
+      // The certificate first, as it is: it is signed by the identity key, which is all the device trusts.
+      this.push(p.device!.inbox, p.id, JSON.stringify(config.cert), p.device!.enc_pk);
+      // Streams belong to the node signing key (spec 8.5): under the new key both start again at 1.
+      const st = this.freshStream();
+      this.db.prepare('DELETE FROM link_sent WHERE device = ?').run(p.id);
+      this.db.prepare('DELETE FROM link_buffer WHERE device = ?').run(p.id);
+      if (unpair.has(p.id)) {
+        this.enqueue(p, st, 'unpaired', {});
+        this.store.deletePrincipal(p.id);
+        this.node.audit('user', 'owner.device.unpair', [], 'ok', { principal: p.id, at: 'restore' });
+      } else {
+        this.saveStream(p.id, st);
+        announced[p.id] = this.node.now();
       }
+    }
+    this.store.setSecret('cert_announced', { seq: config.cert.seq, sent: announced });
+  }
+
+  /**
+   * Until a device's first uplink message under the new node keys arrives, the
+   * node sends it the certificate again every 7 days (spec 7.3, step 5). A
+   * relay keeps messages for at most 30 days, so a device that was offline
+   * for longer still finds a recent copy. Returns how many were sent again.
+   */
+  resendCertificate(): number {
+    return this.store.tx(() => {
+      const state = this.store.getSecret<{ seq: number; sent: Record<string, number> }>('cert_announced');
+      const config = this.config();
+      if (!state || !config || state.seq !== config.cert.seq) return 0;
+      const now = this.node.now();
+      const sent: Record<string, number> = {};
+      let again = 0;
+      for (const [id, at] of Object.entries(state.sent)) {
+        const p = this.store.getPrincipal(id);
+        // Unpaired since, or heard from under the new keys (its stream started again with the certificate): done.
+        if (!p?.device || this.stream(id).last_seen_ms !== undefined) continue;
+        if (now - at >= LINK_LIMITS.certResendMs) {
+          this.push(p.device.inbox, p.id, JSON.stringify(config.cert), p.device.enc_pk);
+          sent[id] = now;
+          again++;
+        } else {
+          sent[id] = at;
+        }
+      }
+      if (JSON.stringify(sent) !== JSON.stringify(state.sent)) this.store.setSecret('cert_announced', { seq: state.seq, sent });
+      return again;
+    });
+  }
+
+  /**
+   * Node key rotation (spec 7.6): the owner enters the recovery key; the node
+   * generates both node keys and a new inbox, issues a certificate with a
+   * higher seq, and sends it to every device, followed by a snapshot.
+   */
+  rotateNodeKeys(recoveryKey: string | undefined): LinkConfig {
+    const existing = this.requireConfig();
+    return this.withOwnerKey(recoveryKey, 'Replacing this node\'s keys', (keys) => this.store.tx(() => {
+      const config = issueCertificate(this.store, keys, { relay: existing.relay, nowMs: this.node.now(), newNodeKeys: true });
+      this.announceNewKeys(config, new Set());
+      this.node.audit('user', 'owner.link.rotate_keys', [], 'ok', { cert_seq: config.cert.seq });
+      return config;
+    }));
+  }
+
+  /**
+   * After a backup was restored (spec 7.3, steps 4 and 5): new node keys, a
+   * new inbox, and a certificate whose seq is above `previousSeq`, the
+   * highest seq the identity ever signed for a backup in the folder. Every
+   * device in the store is sent the certificate; those in `unpair` are then
+   * told `unpaired` and removed, the others get a snapshot with the next sync.
+   * `keys` are the recovery key's, still open from reading the backups; the
+   * caller erases them.
+   */
+  adoptAfterRestore(keys: RecoveryKeys, opts: { relay: string; previousSeq: number; unpair?: Iterable<string> }): LinkConfig {
+    const identity = this.owner.identity();
+    if (identity && identity.identity_pk !== keys.identity.identity_pk) throw new LinkError('The backup names another identity.');
+    return this.store.tx(() => {
+      if (this.config()) throw new LinkError('This node already has a certificate.');
+      const config = issueCertificate(this.store, keys, { relay: opts.relay, nowMs: this.node.now(), previousSeq: opts.previousSeq, newNodeKeys: true });
+      this.announceNewKeys(config, new Set(opts.unpair ?? []));
       return config;
     });
+  }
+
+  /**
+   * Puts back the results a backup held for a device (spec 10.3, `answered`),
+   * where the node keeps the results it has sent, so that a device that
+   * resends a message the old node already answered can get that answer again.
+   */
+  restoreAnswered(device: string, answered: { ref: string; answered_at: string; results: Record<string, unknown>[] }[]): number {
+    return this.store.tx(() => {
+      if (!this.store.getPrincipal(device)?.device) return 0;
+      const insert = this.db.prepare('INSERT INTO link_results (device, ref, at_ms, sealed) VALUES (?, ?, ?, ?) ON CONFLICT (device, ref) DO NOTHING');
+      let kept = 0;
+      for (const a of answered) {
+        const at = Date.parse(a.answered_at);
+        if (Number.isNaN(at)) continue;
+        kept += Number(insert.run(device, a.ref, at, this.store.sealValue(`link_results:${device}:${a.ref}`, a.results)).changes);
+      }
+      return kept;
+    });
+  }
+
+  /** True while nothing needs the relay: no device, no invitation, nothing waiting to be sent or cleaned up. */
+  idle(): boolean {
+    return this.owner.listDevices().length === 0 && this.listInvites().length === 0 && this.cleanups().length === 0
+      && (this.db.prepare('SELECT COUNT(*) AS n FROM link_outbox').get() as { n: number }).n === 0;
   }
 
   // ---- the lease: one process talks to the relay at a time -------------------------

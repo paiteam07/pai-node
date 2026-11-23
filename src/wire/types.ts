@@ -55,6 +55,8 @@ export interface PairInvite {
 export interface RequestedAccess {
   category: string;
   actions: Action[];
+  /** The ceiling the device asks for. Absent means medium, the default ceiling (spec 7.4). */
+  max_sensitivity?: Sensitivity;
 }
 
 export interface GrantedAccess {
@@ -62,7 +64,8 @@ export interface GrantedAccess {
   actions: Action[];
   max_sensitivity: Sensitivity;
   auto_accept_up_to?: AutoAccept;
-  expires_at?: string;
+  /** When the grant ends. Absent or null: no end. */
+  expires_at?: string | null;
 }
 
 export interface PairRequest {
@@ -104,7 +107,7 @@ export interface PairDecline {
 }
 
 export type UplinkType = 'propose' | 'forget' | 'ack' | 'resync';
-export type DownlinkType = 'result' | 'upsert' | 'tombstone' | 'grant_update' | 'snapshot' | 'unpaired';
+export type DownlinkType = 'result' | 'upsert' | 'tombstone' | 'grant_update' | 'snapshot' | 'checkpoint' | 'unpaired';
 export type StreamType = UplinkType | DownlinkType;
 
 export const UPLINK_TYPES: readonly string[] = ['propose', 'forget', 'ack', 'resync'];

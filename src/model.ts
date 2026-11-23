@@ -115,6 +115,12 @@ export interface DeviceInfo {
   enc_pk: string;
   /** The device's own inbox on the relay. */
   inbox: string;
+  /**
+   * Every `key_update` the node accepted from this device, oldest first (spec 7.6). This node
+   * accepts none itself yet; it keeps those that came with a restored backup, so that a later
+   * restore can still follow the signed chain (spec 10.3).
+   */
+  key_updates?: Record<string, unknown>[];
 }
 
 export interface Principal {

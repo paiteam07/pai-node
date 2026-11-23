@@ -29,8 +29,8 @@ def new_message_id(now_ms: int) -> str:
     return "msg_" + "".join(CROCKFORD[(value >> (5 * i)) & 31] for i in range(25, -1, -1))
 
 
-def build_message(*, type: str, sender: str, to: str, seq: int, body: dict[str, Any], sign_sk: bytes, now_ms: int, id: str | None = None) -> dict[str, Any]:
-    unsigned = {"type": type, "v": WIRE_VERSION, "from": sender, "to": to, "id": id or new_message_id(now_ms), "seq": seq, "sent_at": timestamp(now_ms), "body": body}
+def build_message(*, type: str, sender: str, to: str, seq: int, body: dict[str, Any], sign_sk: bytes, now_ms: int, id: str | None = None, sent_at: str | None = None) -> dict[str, Any]:
+    unsigned = {"type": type, "v": WIRE_VERSION, "from": sender, "to": to, "id": id or new_message_id(now_ms), "seq": seq, "sent_at": sent_at or timestamp(now_ms), "body": body}
     return sign_object(unsigned, sign_sk)
 
 

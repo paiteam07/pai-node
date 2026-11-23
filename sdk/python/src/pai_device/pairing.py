@@ -10,7 +10,7 @@ from .message import WIRE_VERSION, parse_timestamp
 from .relay import DROP_MAX_BYTES
 from .schema import WireFormatError, matches, parse_json
 from .signed import covered_bytes, public_key_from, verify_object
-from .taxonomy import filter_covers
+from .taxonomy import filter_covers, rank
 
 INVITE_PREFIX = "pai-pair:"
 _CODE_RE = re.compile(r"^[0-9A-HJKMNP-TV-Z]{12}\Z")
@@ -138,8 +138,14 @@ def access_within(granted: list[dict[str, Any]], requested: list[dict[str, Any]]
     The owner approves all, some or none of a request (spec 6.4), never more.
     A device refuses a confirmation that goes beyond what it asked for.
     """
+    # "More" is a category or an action that was not requested, or a ceiling above the requested one
+    # (spec 7.4). An expiry or an auto-accept level never counts.
     return all(
-        any(action in r["actions"] and filter_covers(r["category"], g["category"]) for r in requested)
+        any(
+            action in r["actions"] and filter_covers(r["category"], g["category"])
+            and rank(g.get("max_sensitivity") or "medium") <= rank(r.get("max_sensitivity") or "medium")
+            for r in requested
+        )
         for g in granted
         for action in g["actions"]
     )

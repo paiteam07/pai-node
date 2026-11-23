@@ -77,6 +77,9 @@ function describe(event: DeviceEvent): string {
     case 'result': return `answer to ${event.ref}: ${event.results.map((r) => (r.error ? `error ${(r.error as { code: string }).code}` : `${String(r.status)} (${String(r.id)})`)).join(', ')}`;
     case 'node_moved': return `the home node moved (certificate ${event.cert_seq})`;
     case 'unpaired': return 'unpaired by the owner';
+    case 'unanswered': return `no answer to ${event.ref} in 30 days; its outcome is unknown`;
+    case 'cache_stale': return 'nothing heard from the node for 7 days: memories are not used until it is heard from again';
+    case 'cache_current': return 'heard from the node again: memories are in use';
   }
 }
 

@@ -9,12 +9,14 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { initNode, launchConfig, type OpenNode, openNode, restoreNode, type ServerCommand } from './app.ts';
 import { BackupError } from './backup.ts';
+import { CertificateError } from './certificate.ts';
+import { planRestore, type RestoreChoices, type RestorePlan } from './restore.ts';
 import { RecoveryKeyError } from './identity.ts';
 import { ToolError } from './errors.ts';
 import { defaultKeyStore, type KeyStoreKind, NodeLockedError, NotInitializedError, readConfig, resolveHome } from './keystore.ts';
 import type { Action, Grant, Memory } from './model.ts';
 import type { ProposalInput } from './node.ts';
-import { BRIDGE_WARNING, EXPORT_WARNING, GRANT_NOTICE, type GrantInput, OwnerError, PRESETS, RECOVERY_NOTICE } from './owner.ts';
+import { BRIDGE_WARNING, EXPORT_WARNING, GRANT_NOTICE, type GrantInput, MOVED_NOTICE, OwnerError, PRESETS, RECOVERY_NOTICE } from './owner.ts';
 import { protocolSource } from './protocol.ts';
 import { NODE_VERSION, serve } from './server.ts';
 import { cleanLabel, cleanText, type Invite, Link, LinkError, pairingNotice } from './link/link.ts';
@@ -28,9 +30,9 @@ const HELP = `pai-node ${NODE_VERSION} — a PAI home node (PAI Protocol 0.1, lo
 Usage: pai-node [--home DIR] <command>
 
 Setup
-  init [--key-store keychain|file|passphrase] [--backup-dir DIR]
-                                                Create the node (default home: ~/.pai-node, or $PAI_NODE_HOME)
-                                                and show your recovery key, once
+  init [--key-store keychain|file|passphrase] [--backup-dir DIR] [--relay URL]
+                                                Create the node (default home: ~/.pai-node, or $PAI_NODE_HOME),
+                                                issue its first certificate, and show your recovery key, once
   status                                        Show the node, its agents and its queues
   ui [--port N] [--no-open]                     Open the node's interface in your browser (this computer only)
   serve                                         Run the MCP server over stdio (reads PAI_CLIENT_KEY)
@@ -73,16 +75,28 @@ Export and import
   bridge export [--categories FILTER,...] [--out FILE] [--yes]
 
 Recovery key and backups
-  backup set-folder <dir>                       Pick the folder for encrypted backups (one is written every day)
+  backup set-folder <dir>                       Pick the folder for encrypted backups (one a day, and within
+                                                minutes of a forget, a grant change or a device change)
   backup now [--out DIR]                        Write a backup now
   backup list                                   Show the backups in your folder
   recovery verify [--recovery-key-env VAR]      Check that the recovery key you wrote down is right
-  recovery setup                                Create a recovery key for a node that has none
-  restore <backup-file> [--key-store KIND] [--recovery-key-env VAR]
-                                                Restore a backup into a new home (--home), with your recovery key
+  recovery setup [--relay URL]                  Create a recovery key for a node that has none
+  node rotate-keys [--recovery-key-env VAR]     Replace this node's own keys (needs your recovery key)
+  restore <backup-folder|backup-file> [--key-store KIND] [--recovery-key-env VAR]
+          [--backup FILE] [--exclude FILE]... [--stolen] [--keep ID]... [--remove-device ID]...
+          [--accept-unreadable] [--backup-dir DIR] [--yes]
+                                                Restore into a new home (--home), with your recovery key.
+                                                The plan is shown first: which backup, what newer backups make
+                                                it forget or remove, and which devices are reconnected.
+                                                --backup picks another backup than the newest; --exclude leaves
+                                                one out altogether; --stolen says the old computer was stolen;
+                                                --keep leaves out a removal only the stolen node's backups record;
+                                                --remove-device does not reconnect a device (it is told to unpair).
 
 Devices (AI hardware and maker clouds, through a relay)
-  relay set <https-url>                         Choose the relay devices reach this node through
+  relay set <https-url> [--recovery-key-env VAR]
+                                                Choose the relay devices reach this node through. Another relay
+                                                than the current one needs your recovery key
   relay show
   run                                           Keep devices in sync without the interface (Ctrl-C to stop)
   device invite [--code] [--no-wait]            Show a pairing code for a device (QR text, or 12 characters with --code)
@@ -99,6 +113,13 @@ Housekeeping
 `;
 
 class UsageError extends Error {}
+
+/**
+ * How often a process that keeps the node open looks for due backups and for a node that replaced
+ * it. Once a minute keeps a backup well within the 10 minutes of spec 10.3. PAI_HOUSEKEEPING_MS
+ * can only make it more frequent (tests do), never less.
+ */
+const HOUSEKEEPING_MS = Math.min(60_000, Math.max(100, Number(process.env.PAI_HOUSEKEEPING_MS) || 60_000));
 
 const { values: flags, positionals } = parseArgs({
   allowPositionals: true,
@@ -137,6 +158,13 @@ const { values: flags, positionals } = parseArgs({
     'no-open': { type: 'boolean' },
     code: { type: 'boolean' },
     'no-wait': { type: 'boolean' },
+    relay: { type: 'string' },
+    backup: { type: 'string' },
+    exclude: { type: 'string', multiple: true },
+    stolen: { type: 'boolean' },
+    keep: { type: 'string', multiple: true },
+    'remove-device': { type: 'string', multiple: true },
+    'accept-unreadable': { type: 'boolean' },
   },
 });
 
@@ -151,6 +179,47 @@ async function confirm(question: string): Promise<void> {
   const answer = (await rl.question(`${question} [y/N] `)).trim().toLowerCase();
   rl.close();
   if (answer !== 'y' && answer !== 'yes') throw new UsageError('Cancelled.');
+}
+
+/** A yes/no question at the terminal, with a default for an empty answer. Only called when there is a terminal. */
+async function ask(question: string, byDefault: boolean): Promise<boolean> {
+  const rl = createInterface({ input: process.stdin, output: process.stderr });
+  const answer = (await rl.question(`${question} ${byDefault ? '[Y/n]' : '[y/N]'} `)).trim().toLowerCase();
+  rl.close();
+  return answer === '' ? byDefault : answer === 'y' || answer === 'yes';
+}
+
+/** What a restore would do, for the owner to read before it happens (spec 10.3). */
+function showRestorePlan(plan: RestorePlan): void {
+  const tell = err;
+  tell(`Backups of ${plan.user_id} in ${plan.folder}:`);
+  for (const b of plan.backups) {
+    const notes = [b.role === 'chosen' ? 'TO BE RESTORED' : b.role === 'newer' ? 'newer: carried over' : b.role === 'excluded' ? 'excluded' : 'older: not used', b.under_stolen_certificate ? 'under the stolen certificate' : '', b.readable === false ? 'CANNOT BE READ' : ''].filter(Boolean);
+    tell(`  ${b.created_at}  certificate ${b.seq}  ${b.path}  (${notes.join('; ')})`);
+  }
+  for (const i of plan.ignored) tell(`  ignored: ${i.path} (${i.reason === 'old_format' ? 'written in the old backup format, which is no longer read' : 'its certificate number is not signed by your identity'})`);
+  tell(`Restoring the backup of ${plan.chosen.created_at}.`);
+  if (plan.newest.path !== plan.chosen.path) tell(`It is not the newest. The newest is of ${plan.newest.created_at}.`);
+  tell(`Anything you changed after ${plan.newest.created_at} is not in any backup. If you forgot something after that, forget it again afterwards.`);
+  if (plan.stolen) {
+    tell(`You said the old node was stolen. Backups under certificate ${plan.stolen.seq} may have been written by whoever has it.`);
+    if (!plan.stolen.earlier_certificate) tell('There is no backup under an earlier certificate to compare with: check the devices below yourself.');
+  }
+  for (const u of plan.unreadable) tell(`! A newer backup cannot be read: ${u.path} (${u.problem}) What it records will NOT be carried over.`);
+  if (plan.carry_over.length > 0) tell('Carried over from newer backups (a restore never brings back what was forgotten or removed later):');
+  for (const c of plan.carry_over) {
+    const what = c.action === 'forget' ? 'forget memory' : c.action === 'delete' ? 'delete waiting proposal' : c.action === 'remove' ? `remove ${c.kind}` : c.action === 'narrow' ? 'narrow grant' : c.action === 'unpair' ? 'unpair' : 'stricter settings for';
+    tell(`  ${c.kept ? '(left out) ' : ''}${what} ${c.id}  ${c.label}${c.detail ? `: ${cleanText(c.detail, 200)}` : ''}${c.optional ? '  [only the stolen node\'s backups record this; leave it out with --keep ' + c.id + ']' : ''}`);
+  }
+  const device = (d: { id: string; name: string; maker: string; model: string }): string => `${d.id}  ${cleanLabel(d.name)} — ${cleanLabel(d.maker)} ${cleanLabel(d.model)}`;
+  if (plan.devices.reconnect.length > 0) tell('Devices that will be reconnected (each gets this node\'s new certificate and a fresh copy of what it may read):');
+  for (const d of plan.devices.reconnect) tell(`  ${device(d)}; paired ${d.paired_at}; last heard from ${d.last_heard_at ?? 'unknown'}  [do not reconnect: --remove-device ${d.id}]`);
+  if (plan.devices.unpair.length > 0) tell('Devices that will be told to unpair and delete what they hold:');
+  for (const d of plan.devices.unpair) tell(`  ${device(d)} (${d.reason === 'removed_by_owner' ? 'removed by you' : d.reason === 'unpaired_before' ? 'was being unpaired' : 'removed after this backup'})`);
+  if (plan.devices.pair_again.length > 0) tell('Devices paired after this backup. They are not restored; pair them again:');
+  for (const d of plan.devices.pair_again) tell(`  ${device(d)}`);
+  for (const f of plan.devices.flagged) tell(`! ${f.id}  ${cleanLabel(f.name)}: ${f.reason}`);
+  tell(`The restored node will hold ${plan.counts.memories} memory records, ${plan.counts.tombstones} tombstones, ${plan.counts.agents} agents, ${plan.counts.devices} devices and ${plan.counts.grants} grants.`);
 }
 
 /** The recovery key, from the named environment variable or typed at the terminal. Never from an argument. */
@@ -268,24 +337,61 @@ async function main(): Promise<void> {
 
   if (cmd === 'init') {
     const kind = keyStoreFlag();
-    const n = initNode(home, kind);
+    const n = initNode(home, kind, process.env, { relay: flags.relay });
     n.node.audit('user', 'owner.init', [], 'ok', { key_store: kind });
     const backupDir = flags['backup-dir'] ? n.owner.setBackupDir(flags['backup-dir']) : undefined;
+    const relay = n.owner.certificate()!.relay;
+    // The first certificate was just issued: it goes into the first backup at once (spec 10.3).
+    if (backupDir) {
+      try { n.owner.backupIfDue(); } catch (e) { err(`pai-node: the first backup could not be written: ${e instanceof Error ? e.message : 'unexpected error'}`); }
+    }
     n.store.close();
     out(`Created a PAI node in ${home}`);
     out(`Database key: ${kind === 'keychain' ? 'macOS keychain' : kind === 'file' ? join(home, 'node.key') + ' (readable only by you)' : 'wrapped under your passphrase'}`);
     showRecoveryKey(n.recoveryKey);
     out(backupDir ? `Encrypted backups go to ${backupDir}, one a day.` : 'No backup folder is set yet. Pick one, ideally on another disk or in a synced folder: pai-node backup set-folder DIR');
+    out(`Devices will reach this node through ${relay}. To use another relay: pai-node relay set https://...`);
     out('Next: pai-node agent add --name "My assistant" --preset general');
     return;
   }
 
   if (cmd === 'restore') {
-    const file = resolve(need(sub, 'the backup file'));
-    if (!existsSync(file)) throw new UsageError(`No such file: ${file}`);
+    const source = resolve(need(sub, 'the backup folder or file'));
+    if (!existsSync(source)) throw new UsageError(`No such file or folder: ${source}`);
     const kind = keyStoreFlag();
-    const r = restoreNode(home, kind, file, await askRecoveryKey());
+    const recoveryKey = await askRecoveryKey();
+    const choices: RestoreChoices = {
+      ...(flags.backup !== undefined && { backup: resolve(flags.backup) }),
+      exclude: (flags.exclude ?? []).map((path) => resolve(path)),
+      stolen: flags.stolen === true,
+      keep: [...(flags.keep ?? [])],
+      removeDevices: [...(flags['remove-device'] ?? [])],
+    };
+    let plan = planRestore(source, recoveryKey, choices);
+    const interactive = !flags.yes && process.stdin.isTTY === true;
+    if (interactive) {
+      // Whatever only the stolen node's backups would remove, and every device about to be reconnected, is the owner's call.
+      for (const c of plan.carry_over.filter((x) => x.optional && !x.kept)) {
+        if (!(await ask(`Only backups under the stolen certificate record this: ${c.action} ${c.label}${c.detail ? ` ("${cleanText(c.detail, 120)}")` : ''}. Carry it over?`, true))) choices.keep!.push(c.id);
+      }
+      // What was left out can bring a device back: the devices are asked about as the plan stands now.
+      plan = planRestore(source, recoveryKey, choices);
+      for (const d of plan.devices.reconnect) {
+        if (!(await ask(`Reconnect ${cleanLabel(d.name)} (${cleanLabel(d.maker)} ${cleanLabel(d.model)}; paired ${d.paired_at}; last heard from ${d.last_heard_at ?? 'unknown'})?`, true))) choices.removeDevices!.push(d.id);
+      }
+      plan = planRestore(source, recoveryKey, choices);
+    }
+    showRestorePlan(plan);
+    let acceptUnreadable = flags['accept-unreadable'] === true;
+    if (plan.unreadable.length > 0 && !acceptUnreadable) {
+      if (!interactive) throw new UsageError('A newer backup cannot be read, so what it records would not be carried over. Wait until it is complete, leave it out with --exclude FILE, or confirm with --accept-unreadable.');
+      acceptUnreadable = await ask('A newer backup cannot be read. Something you forgot or removed since could come back. Restore anyway?', false);
+      if (!acceptUnreadable) throw new UsageError('Cancelled.');
+    }
+    await confirm(`Restore the backup of ${plan.chosen.created_at} into ${home}?`);
+    const r = restoreNode(home, kind, source, recoveryKey, { ...choices, approved: plan.token, acceptUnreadable, ...(flags['backup-dir'] !== undefined && { backupDir: flags['backup-dir'] }) });
     const agents = r.owner.listAgents();
+    const backupDir = r.owner.backupDir();
     r.store.close();
     out(`Restored the backup of ${r.header.created_at} into ${home}`);
     out(`${r.summary.memories} memories (all versions and waiting items), ${r.summary.tombstones} tombstones, ${r.summary.grants} grants, ${r.summary.audit} audit entries.`);
@@ -293,25 +399,38 @@ async function main(): Promise<void> {
       out(`${agents.length} agent(s) came back with their grants but without a client key. Give each a new key:`);
       for (const a of agents) out(`  pai-node agent rotate-key "${a.name}"`);
     }
-    if (r.summary.devices > 0) out(`${r.summary.devices} paired device(s) restored. They stay paired: each is told about this node the next time the PAI app or "pai-node run" is running.`);
-    out('Your recovery key stays the same. Pick a backup folder for this node: pai-node backup set-folder DIR');
+    out(`This node has a new certificate (${r.link.cert_seq}). The old node, if it still runs, can no longer reach your devices.`);
+    if (r.link.reconnected > 0) out(`${r.link.reconnected} paired device(s) restored. They stay paired: each is told about this node the next time the PAI app or "pai-node run" is running.`);
+    if (r.link.unpaired > 0) out(`${r.link.unpaired} device(s) will be told to unpair.`);
+    if (r.plan.devices.pair_again.length > 0) out(`${r.plan.devices.pair_again.length} device(s) were paired after this backup: pair them again with "pai-node device invite".`);
+    out(backupDir
+      ? `Your recovery key stays the same. Backups of this node go to ${backupDir}.`
+      : 'Your recovery key stays the same. Pick a backup folder for this node: pai-node backup set-folder DIR');
+    if (!backupDir) out('Use the folder your old node used, if it may still be running: it stops by itself when it sees this node\'s first backup there.');
     return;
   }
 
   if (cmd === 'serve') {
     if (!readConfig(home)) throw new NotInitializedError(home);
     let opened: OpenNode | undefined;
-    // Housekeeping and the daily backup: when the server opens the node, and hourly while it runs.
+    // Housekeeping when the server opens the node, and every minute while it runs: whether another node
+    // has replaced this one, the daily sweep, the daily backup, and any backup that a change made due
+    // (spec 10.3: within 10 minutes), whichever process made that change.
+    let told = false;
     const daily = (): void => {
       if (!opened) return;
       try {
-        opened.owner.sweepIfDue();
-        opened.owner.backupIfDue();
+        opened.owner.housekeeping();
       } catch (e) {
-        err(`pai-node: the daily backup or housekeeping failed: ${e instanceof OwnerError || e instanceof BackupError ? e.message : 'unexpected error'}`);
+        err(`pai-node: a backup or housekeeping failed: ${e instanceof OwnerError || e instanceof BackupError ? e.message : 'unexpected error'}`);
+      }
+      // Said once, when the node opens stopped or stops while this server runs. Agents get it with every call.
+      if (!told && opened.owner.replaced()) {
+        told = true;
+        err(`pai-node: ${MOVED_NOTICE}`);
       }
     };
-    setInterval(daily, 60 * 60 * 1000).unref();
+    setInterval(daily, HOUSEKEEPING_MS).unref();
     serve({
       // Opened lazily and retried while locked, so the owner can unlock a running node.
       getNode: () => {
@@ -353,19 +472,23 @@ async function main(): Promise<void> {
     const link = new Link(n.owner);
     if (!link.config()) {
       n.store.close();
-      throw new UsageError('No relay is set up yet. Choose one first: pai-node relay set https://...');
+      throw new UsageError('This node has no identity yet. Run "pai-node recovery setup".');
     }
     const worker = new LinkWorker(link, n.node, { log: (line) => err(`pai-node: ${line}`) });
+    let told = false;
     const daily = (): void => {
       try {
-        n.owner.sweepIfDue();
-        n.owner.backupIfDue();
+        n.owner.housekeeping();
       } catch (e) {
-        err(`pai-node: the daily backup or housekeeping failed: ${e instanceof OwnerError || e instanceof BackupError ? e.message : 'unexpected error'}`);
+        err(`pai-node: a backup or housekeeping failed: ${e instanceof OwnerError || e instanceof BackupError ? e.message : 'unexpected error'}`);
+      }
+      if (!told && n.owner.replaced()) {
+        told = true;
+        err(MOVED_NOTICE);
       }
     };
     daily();
-    setInterval(daily, 60 * 60 * 1000).unref();
+    setInterval(daily, HOUSEKEEPING_MS).unref();
     worker.start();
     out(`pai-node ${NODE_VERSION}: keeping ${n.owner.listDevices().length} device(s) in sync through ${link.config()!.relay}`);
     out('Press Ctrl-C to stop.');
@@ -380,9 +503,15 @@ async function main(): Promise<void> {
   const n = openNode(home);
   const { owner } = n;
   const link = new Link(owner);
+  // A node that has been replaced tells its owner with every command (spec 10.3).
+  if (owner.replaced()) err(MOVED_NOTICE);
+  /** Commands that reach devices do nothing on a node that has been replaced. */
+  const notMoved = (): void => {
+    if (owner.replaced()) throw new UsageError('This node has stopped, so it does not talk to devices any more.');
+  };
   /** Sends what is waiting for devices. If the PAI app is running it holds the link and sends it itself. */
   const sendToDevices = async (): Promise<void> => {
-    if (!link.config()) return;
+    if (!link.config() || owner.replaced()) return;
     const worker = new LinkWorker(link, n.node);
     try {
       for (let i = 0; i < 5; i++) {
@@ -404,7 +533,18 @@ async function main(): Promise<void> {
   try {
     switch (`${cmd} ${sub ?? ''}`.trim()) {
       case 'relay set': {
-        const config = link.enable(need(rest[0], 'the relay address'));
+        notMoved();
+        const url = need(rest[0], 'the relay address');
+        const current = link.config();
+        let config;
+        try {
+          // Naming the relay the node already uses changes nothing and needs no key.
+          config = link.enable(url);
+        } catch (e) {
+          if (!(e instanceof LinkError) || !/recovery key/.test(e.message) || !current) throw e;
+          err(`This node uses ${current.relay}. Another relay needs a new node certificate, which only your recovery key can sign.`);
+          config = link.enable(url, { recoveryKey: await askRecoveryKey() });
+        }
         out(`Devices reach this node through ${config.relay}`);
         out('Add one with: pai-node device invite');
         break;
@@ -412,12 +552,24 @@ async function main(): Promise<void> {
 
       case 'relay show': {
         const config = link.config();
-        out(config ? `${config.relay} (node certificate ${config.cert.seq})` : 'No relay is set up. Choose one: pai-node relay set https://...');
+        out(config ? `${config.relay} (node certificate ${config.cert.seq})` : 'This node has no identity yet. Run "pai-node recovery setup".');
+        break;
+      }
+
+      case 'node rotate-keys': {
+        notMoved();
+        err('This replaces the node\'s own signing and encryption keys and its inbox. Every paired device is sent the new certificate and a fresh copy of what it may read.');
+        const recoveryKey = await askRecoveryKey();
+        await confirm('Replace this node\'s keys?');
+        const config = link.rotateNodeKeys(recoveryKey);
+        out(`This node has new keys (node certificate ${config.cert.seq}).`);
+        await sendToDevices();
         break;
       }
 
       case 'device invite': {
-        if (!link.config()) throw new UsageError('No relay is set up yet. Choose one first: pai-node relay set https://...');
+        notMoved();
+        if (!link.config()) throw new UsageError('This node has no identity yet. Run "pai-node recovery setup".');
         const invite = link.createInvite(flags.code ? 'code' : 'qr');
         const worker = new LinkWorker(link, n.node);
         try {
@@ -462,6 +614,7 @@ async function main(): Promise<void> {
       }
 
       case 'device approve': {
+        notMoved();
         const invite = link.getInvite(need(rest[0], 'the invitation id'));
         if (!invite || invite.state !== 'requested' || !invite.request) throw new UsageError('There is no pairing request with this id. See: pai-node device requests');
         const grants: GrantInput[] = flags.grant ? flags.grant.map(parseGrantSpec) : invite.request.requested.map((g) => ({ category: g.category, actions: g.actions }));
@@ -509,8 +662,18 @@ async function main(): Promise<void> {
         out(`Home: ${home} · key store: ${config.key_store}`);
         const identity = owner.identity();
         out(identity ? `Identity: ${identity.user_id}` : 'Identity: none yet. Run "pai-node recovery setup" to get a recovery key and enable backups.');
+        const cert = owner.certificate();
+        if (cert) out(`Node certificate: ${cert.seq}, issued ${cert.issued_at} · relay ${cert.relay}`);
+        // After a restore: which backup this node came from, and where each device stood then (spec 10.3).
+        const from = n.store.getSecret<{ created_at: string; restored_at: string; streams: { principal: string; uplink_last: number; downlink_last: number; downlink_acked: number }[] }>('restored_from');
+        if (from) {
+          out(`Restored on ${from.restored_at} from the backup of ${from.created_at}`);
+          for (const st of from.streams) out(`  ${st.principal} stood at: received ${st.uplink_last}, sent ${st.downlink_last}, acknowledged ${st.downlink_acked}`);
+        }
+        const moved = owner.replaced();
+        if (moved) out(`STOPPED: a backup under the newer certificate ${moved.seq} was found on ${moved.noticed_at} (${moved.file}). This node serves nobody and writes no backups.`);
         const dir = owner.backupDir();
-        out(dir ? `Backups: ${dir} · last written ${owner.lastBackupAt() ?? 'never'} · ${owner.backups().length} on disk` : 'Backups: no folder set. If this computer is lost, so is your memory. Run "pai-node backup set-folder DIR".');
+        out(dir ? `Backups: ${dir} · last written ${owner.lastBackupAt() ?? 'never'} · ${owner.backups().length} on disk${owner.backupPending() && !moved ? ' · a change is waiting to be backed up' : ''}` : 'Backups: no folder set. If this computer is lost, so is your memory. Run "pai-node backup set-folder DIR".');
         out(`Memories: ${owner.listMemories().length} accepted · ${q.pending.length} pending · ${q.quarantined.length} quarantined · ${q.forgets.length} forget requests · ${owner.tombstones().length} tombstones`);
         const agents = owner.listAgents();
         out(`Agents: ${agents.length}`);
@@ -746,7 +909,7 @@ async function main(): Promise<void> {
 
       case 'backup set-folder': {
         const dir = owner.setBackupDir(need(rest[0], 'the folder'));
-        out(`Backups will go to ${dir}, one a day, encrypted under your backup key.`);
+        out(`Backups will go to ${dir}: one a day, and one within minutes of anything a restore must not lose. They are encrypted under this node's backup key.`);
         if (owner.identity()) {
           const b = owner.backupNow();
           out(`Wrote the first one: ${b.path}`);
@@ -766,12 +929,12 @@ async function main(): Promise<void> {
         if (!dir) throw new UsageError('No backup folder is set. Run "pai-node backup set-folder DIR".');
         const list = owner.backups();
         out(`${list.length} backup(s) of this identity in ${dir}`);
-        for (const b of list) out(`${b.header.created_at}  ${String(b.bytes).padStart(9)} bytes  ${b.path}`);
+        for (const b of list) out(`${b.header.created_at}  certificate ${b.header.seq}  ${String(b.bytes).padStart(9)} bytes  ${b.path}`);
         break;
       }
       case 'recovery setup': {
-        const r = owner.setupRecovery();
-        out(`Created the identity ${r.identity.user_id} for this node.`);
+        const r = owner.setupRecovery({ relay: flags.relay });
+        out(`Created the identity ${r.identity.user_id} for this node, and its first certificate (relay ${owner.certificate()!.relay}).`);
         showRecoveryKey(r.recoveryKey);
         break;
       }
@@ -811,13 +974,20 @@ async function main(): Promise<void> {
         throw new UsageError(`Unknown command "${[cmd, sub].filter(Boolean).join(' ')}". See "pai-node --help".`);
       }
     }
+    // Whatever this command changed that a restore must not lose goes into a backup before the
+    // command ends (spec 10.3), so it does not depend on another process running soon.
+    try {
+      owner.backupIfDue();
+    } catch (e) {
+      err(`pai-node: the backup could not be written (${e instanceof Error ? e.message : 'unexpected error'}). It will be tried again.`);
+    }
   } finally {
     n.store.close();
   }
 }
 
 main().catch((e: unknown) => {
-  if (e instanceof UsageError || e instanceof LinkError || e instanceof OwnerError || e instanceof ToolError || e instanceof BackupError || e instanceof RecoveryKeyError || e instanceof NotInitializedError || e instanceof NodeLockedError) {
+  if (e instanceof UsageError || e instanceof LinkError || e instanceof OwnerError || e instanceof ToolError || e instanceof BackupError || e instanceof CertificateError || e instanceof RecoveryKeyError || e instanceof NotInitializedError || e instanceof NodeLockedError) {
     err(e.message);
   } else {
     err(e instanceof Error ? (e.stack ?? e.message) : String(e));

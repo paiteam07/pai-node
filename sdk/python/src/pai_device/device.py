@@ -49,6 +49,11 @@ DOWNLINK_GAP_MS = _HOUR
 SILENCE_MS = 30 * _DAY
 #: An unanswered propose or forget is sent again after this long, with the same id and seq (spec 8.5).
 RESEND_MS = _HOUR
+#: It goes on resending at growing intervals, at least this often, and gives up after GIVE_UP_MS (spec 8.5).
+RESEND_AT_LEAST_MS = _DAY
+GIVE_UP_MS = 30 * _DAY
+#: A cache is current for this long after the last downlink message processed in order (spec 8.5, "Freshness").
+FRESH_MS = 7 * _DAY
 BUFFERED_MESSAGES = 64
 PAGES_PER_SYNC = 20
 #: Bounds on what a node can make this end point hold. A maker's cloud pairs with nodes it does not control.
@@ -314,7 +319,7 @@ class PaiDevice:
     def status(self) -> str:
         """"unpaired", "waiting" (for the owner's answer) or "paired"."""
         with self._mx:
-            if self._state.get("paired"):
+            if self._state.get("paired") and not self._state.get("leaving"):
                 return "paired"
             return "waiting" if self._state.get("pairing") else "unpaired"
 
@@ -322,7 +327,23 @@ class PaiDevice:
     def device_id(self) -> str | None:
         with self._mx:
             paired = self._state.get("paired")
-            return paired["device_id"] if paired else None
+            return paired["device_id"] if paired and not self._state.get("leaving") else None
+
+    @property
+    def cache_current(self) -> bool:
+        """Whether the cache may be used (spec 2.4, rule 6): the node was heard from, in order, within the past 7 days.
+
+        While it is false, memories(), search() and context() return nothing.
+        """
+        with self._mx:
+            return self._current()
+
+    def _current(self) -> bool:
+        st = self._state
+        # Only what the node sent, in order, moves fresh_ms. A state stored before this rule existed has
+        # none yet: the next sync gives it one.
+        since = st.get("fresh_ms")
+        return not st.get("paired") or since is None or self._now() - since <= FRESH_MS
 
     @property
     def grants(self) -> list[dict[str, Any]]:
@@ -350,6 +371,9 @@ class PaiDevice:
 
     def _valid(self) -> list[dict[str, Any]]:
         """The cached memories that may be used now, newest first. The state must be held."""
+        # Rule 6: a cache that is no longer current is not used at all.
+        if not self._current():
+            return []
         now = self._now()
         grants = (self._state.get("paired") or {}).get("grants", [])
         # Rules 1 and 2 hold at the moment of reading, not only after the next sync: a memory past its
@@ -413,8 +437,14 @@ class PaiDevice:
         or `declined`. What is wrong with the invitation, the code or a relay
         address is raised as DeviceError, with a message for the person.
         """
-        if self._state.get("paired"):
+        if self._state.get("paired") and not self._state.get("leaving"):
             raise DeviceError("This device is already paired. Unpair it first.")
+        if self._state.get("leaving"):
+            # Removed by the owner and pairing again: the acknowledgement still goes out first, if it can.
+            try:
+                self._leave()
+            except RelayError:
+                pass
         now = self._now()
         try:
             if invitation is not None:
@@ -511,7 +541,7 @@ class PaiDevice:
 
     def _wipe(self) -> None:
         """Drops keys, pairing and cache. The events still to be handled stay, with the instruction to delete everything added."""
-        if self._state.get("paired"):
+        if self._state.get("paired") and not self._state.get("leaving"):
             self._state["events"].append({"type": "purge", "ids": "all", "reason": "unpaired"})
             self._state["events"].append({"type": "unpaired"})
         self._state = self._blank()
@@ -532,7 +562,7 @@ class PaiDevice:
             # longer be used: the purge for it follows, and the product must not store it in between.
             now = self._now()
             grants = (st.get("paired") or {}).get("grants", [])
-            memories = [copy.deepcopy(cache[i]) for i in event["ids"] if i in cache and not _is_expired(cache[i], now) and self._may_cache(cache[i], grants)]
+            memories = [copy.deepcopy(cache[i]) for i in event["ids"] if i in cache and not _is_expired(cache[i], now) and self._may_cache(cache[i], grants)] if self._current() else []
             if memories:
                 events.append({"type": "upsert", "memories": memories})
         return {"events": events, "token": st.get("events_done", 0) + len(st["events"]), "problem": problem}
@@ -563,6 +593,13 @@ class PaiDevice:
             return
         del st["events"][:count]
         st["events_done"] = done + count
+        if st.get("leaving"):
+            self._save()
+            try:
+                self._leave()
+            except RelayError:
+                pass
+            return
         self._acknowledge()
         self._save()
         try:
@@ -573,7 +610,7 @@ class PaiDevice:
     def _acknowledge(self) -> None:
         """Queues an acknowledgement of what was processed, once nothing the product still has to delete is outstanding."""
         st = self._state
-        if not st.get("paired") or st["down_last"] <= st["acked"] or any(e["type"] == "purge" for e in st["events"]):
+        if not st.get("paired") or st.get("leaving") or st["down_last"] <= st["acked"] or any(e["type"] == "purge" for e in st["events"]):
             return
         self._queue("ack", {"up_to": st["down_last"]})
         st["acked"] = st["down_last"]
@@ -584,7 +621,8 @@ class PaiDevice:
         st = self._state
         paired = st.get("paired")
         keys = st.get("keys")
-        if not paired or not keys:
+        # After `unpaired` only the acknowledgement of it goes out.
+        if not paired or not keys or (st.get("leaving") and type_ != "ack"):
             raise DeviceError("This device is not paired.")
         seq = st["up_seq"] + 1
         try:
@@ -603,7 +641,7 @@ class PaiDevice:
         except EnvelopeError:
             raise DeviceError("The message is too large. Send fewer proposals at once.") from None
         st["up_seq"] = seq
-        st["queue"].append({"id": message["id"], "seq": seq, "type": type_, "body": body, "json": text, "delivered": False})
+        st["queue"].append({"id": message["id"], "seq": seq, "type": type_, "body": body, "json": text, "delivered": False, "sent_at": message["sent_at"]})
         return message["id"]
 
     @_operation
@@ -646,12 +684,16 @@ class PaiDevice:
         node_inbox = paired["cert"]["inbox"]
         node_enc_pk = crypto.from_b64u(paired["cert"]["node_enc_pk"])
         for item in list(self._state["queue"]):
-            due = not item["delivered"] or (item["type"] in ("propose", "forget") and now - item.get("last_sent_ms", 0) >= RESEND_MS)
+            # Unanswered after an hour, it is sent again; then at growing intervals, at least once a day (spec 8.5).
+            wait = min(RESEND_MS * 2 ** max(item.get("sends", 1) - 1, 0), RESEND_AT_LEAST_MS)
+            due = not item["delivered"] or (item["type"] in ("propose", "forget") and now - item.get("last_sent_ms", 0) >= wait)
             if not due:
                 continue
             self._net(client.deliver, node_inbox, seal_envelope(item["json"], node_enc_pk))
             item["delivered"] = True
             item["last_sent_ms"] = now
+            item.setdefault("first_sent_ms", now)
+            item["sends"] = item.get("sends", 0) + 1
             # Acknowledgements and resync requests need no answer. Proposals and forgets wait for their result.
             if item["type"] in ("ack", "resync"):
                 self._state["queue"] = [q for q in self._state["queue"] if q is not item]
@@ -677,6 +719,13 @@ class PaiDevice:
         keys, inbox = st.get("keys"), st.get("inbox")
         relay_url = (st.get("paired") or {}).get("cert", {}).get("relay") or (st.get("pairing") or {}).get("invite", {}).get("relay")
         if not keys or not inbox or relay_url is None:
+            return self._pending()
+        if st.get("leaving"):
+            # Removed by the owner. All that is left is to tell the node, once the product has deleted its copies.
+            try:
+                self._leave()
+            except RelayError as err:
+                return self._pending("unreachable" if err.status == 0 else f"relay_{err.status}")
             return self._pending()
         # What has run out is dropped first, and stored, whether or not the relay can be reached afterwards.
         self._expire()
@@ -706,8 +755,8 @@ class PaiDevice:
                         # A message that cannot be handled is ignored like any other that does not check out. It must not
                         # stop the rest, whatever went wrong: it would otherwise be fetched and fail again on every sync.
                         pass
-                    # An `unpaired` wiped the keys: nothing after it in this inbox is for us.
-                    if not self._state.get("keys"):
+                    # After `unpaired`, or a decline, nothing more in this inbox is for us.
+                    if not self._state.get("keys") or self._state.get("leaving"):
                         break
                 # State and the events it produced are stored together, before the relay is told the messages arrived.
                 self._save()
@@ -718,6 +767,9 @@ class PaiDevice:
                         pass
                     return self._pending()
                 self._net(client.ack, inbox, sign_sk, [msg_id for msg_id, _ in messages])
+                if self._state.get("leaving"):
+                    self._leave()
+                    return self._pending()
                 if len(messages) < 20:
                     drained = True
                     break
@@ -761,6 +813,14 @@ class PaiDevice:
         paired = st.get("paired")
         if not paired:
             return
+        st.setdefault("fresh_ms", st.get("last_contact_ms", now))
+        # Rule 6: the product is told when the cache stops being current, and when it is current again.
+        if not self._current() and not st.get("stale_told"):
+            events.append({"type": "cache_stale"})
+            st["stale_told"] = True
+        elif self._current() and st.get("stale_told"):
+            events.append({"type": "cache_current"})
+            del st["stale_told"]
         # Rule 2: a memory past its valid_until is not used, and is removed here.
         expired = [m["id"] for m in st["cache"].values() if _is_expired(m, now)]
         if expired:
@@ -785,9 +845,16 @@ class PaiDevice:
         resync = st.get("last_resync_ms")
         gap_too_old = gap is not None and now - gap > DOWNLINK_GAP_MS
         silent_too_long = contact is not None and now - contact > SILENCE_MS
-        if (gap_too_old or silent_too_long) and (resync is None or now - resync > DOWNLINK_GAP_MS):
+        # A request that got no answer in 30 days is given up, and the product is told its outcome is unknown.
+        lost = [q for q in st["queue"] if q["type"] in ("propose", "forget") and q.get("first_sent_ms") is not None and now - q["first_sent_ms"] > GIVE_UP_MS]
+        if lost:
+            st["queue"] = [q for q in st["queue"] if not any(q is x for x in lost)]
+            for q in lost:
+                st["events"].append({"type": "unanswered", "ref": q["id"]})
+        if (gap_too_old or silent_too_long or not self._current()) and (resync is None or now - resync > DOWNLINK_GAP_MS):
             self._queue("resync", {})
             st["last_resync_ms"] = now
+            # The silence rule starts counting again; freshness does not, it moves only with what the node sends.
             st["last_contact_ms"] = now
         # Acknowledged at once when there is nothing for the product to delete; otherwise when it calls handled().
         self._acknowledge()
@@ -797,6 +864,8 @@ class PaiDevice:
         st = self._state
         events = st["events"]
         keys = st["keys"]
+        if st.get("leaving"):
+            return
         try:
             value = parse_json(open_envelope(envelope, crypto.from_b64u(keys["enc_sk"])))
         except (EnvelopeError, WireFormatError, ValueError):
@@ -822,6 +891,7 @@ class PaiDevice:
                 st["paired"] = {"device_id": value["device_id"], "identity_pk": value["node_cert"]["identity_pk"], "cert": value["node_cert"], "grants": value["grants"]}
                 del st["pairing"]
                 st["last_contact_ms"] = self._now()
+                st["fresh_ms"] = self._now()
                 events.append({"type": "paired", "device_id": value["device_id"], "grants": copy.deepcopy(value["grants"])})
             elif type_ == "pair_decline" and verify_pair_decline(value, crypto.from_b64u(invite["secret"]), own_request):
                 # Only the node that received the invitation secret can decline this request (spec 7.4).
@@ -842,6 +912,9 @@ class PaiDevice:
             if not _same_relay(value["relay"], paired["cert"]["relay"]):
                 return
             new_key = value["node_sign_pk"] != paired["cert"]["node_sign_pk"]
+            # A certificate keeps both node keys or replaces both, never one alone (spec 7.3).
+            if new_key != (value["node_enc_pk"] != paired["cert"]["node_enc_pk"]):
+                return
             paired["cert"] = value
             # Whatever is queued goes to the inbox and the encryption key the new certificate names.
             for item in st["queue"]:
@@ -872,7 +945,7 @@ class PaiDevice:
 
         if message["type"] == "unpaired":
             # Acted on wherever it falls in the stream: deleting is always the safe direction.
-            self._wipe()
+            self._removed(message["seq"])
             return
         if message["type"] == "snapshot":
             self._snapshot_part(message)
@@ -892,7 +965,53 @@ class PaiDevice:
             return
         self._apply(message)
         st["down_last"] = message["seq"]
+        self._touch(message["sent_at"])
         self._drain()
+
+    def _touch(self, sent_at: str) -> None:
+        """Records that the cache is current as of a downlink message processed in order (spec 8.5, "Freshness")."""
+        now = self._now()
+        try:
+            sent = parse_timestamp(sent_at)
+        except ValueError:
+            sent = now
+        # A sent_at later than the time of receipt does not count for more than the receipt.
+        self._state["fresh_ms"] = int(min(sent, now))
+
+    def _removed(self, seq: int) -> None:
+        """The node removed this end point (spec 7.6).
+
+        Everything cached goes at once. The keys and the inbox stay until the
+        product has confirmed its own deletions and the acknowledgement has gone out.
+        """
+        st = self._state
+        st["events"].append({"type": "purge", "ids": "all", "reason": "unpaired"})
+        st["events"].append({"type": "unpaired"})
+        self._state = {**self._blank(), "keys": st["keys"], "inbox": st["inbox"], "paired": {**st["paired"], "grants": []}, "up_seq": st["up_seq"], "leaving": {"seq": seq}}
+
+    def _leave(self) -> None:
+        """Sends the acknowledgement of `unpaired`, then deletes the keys and the inbox. Does nothing while the product still has deletions to confirm."""
+        st = self._state
+        if not st.get("leaving") or not st.get("keys") or not st.get("inbox") or not st.get("paired"):
+            return
+        if any(e["type"] == "purge" for e in st["events"]):
+            return
+        if not st["queue"]:
+            self._queue("ack", {"up_to": st["leaving"]["seq"]})
+            self._save()
+        item = st["queue"][0]
+        cert = st["paired"]["cert"]
+        client = self._relay(normalize_relay_url(cert["relay"]))
+        self._net(client.deliver, cert["inbox"], seal_envelope(item["json"], crypto.from_b64u(cert["node_enc_pk"])))
+        sign_sk = crypto.from_b64u(st["keys"]["sign_sk"])
+        inbox = st["inbox"]
+        self._state = self._blank()
+        self._inbox_ready = False
+        self._save()
+        try:
+            self._net(client.delete_inbox, inbox, sign_sk)
+        except RelayError:
+            pass
 
     def _restart_uplink(self) -> None:
         """Starts the uplink again at seq 1 (spec 8.5).
@@ -908,8 +1027,12 @@ class PaiDevice:
         st["queue"] = []
         for q in unanswered:
             st["up_seq"] += 1
-            message = build_message(type=q["type"], sender=st["paired"]["device_id"], to="node", seq=st["up_seq"], body=q["body"], sign_sk=sign_sk, now_ms=self._now(), id=q["id"])
-            st["queue"].append({"id": q["id"], "seq": st["up_seq"], "type": q["type"], "body": q["body"], "json": json.dumps(message, ensure_ascii=False, separators=(",", ":")), "delivered": False})
+            # It keeps its id and its sent_at, and gets a new seq (spec 8.5).
+            message = build_message(type=q["type"], sender=st["paired"]["device_id"], to="node", seq=st["up_seq"], body=q["body"], sign_sk=sign_sk, now_ms=self._now(), id=q["id"], sent_at=q.get("sent_at"))
+            item = {"id": q["id"], "seq": st["up_seq"], "type": q["type"], "body": q["body"], "json": json.dumps(message, ensure_ascii=False, separators=(",", ":")), "delivered": False, "sent_at": message["sent_at"], "sends": 0}
+            if q.get("first_sent_ms") is not None:
+                item["first_sent_ms"] = q["first_sent_ms"]
+            st["queue"].append(item)
 
     def _drain(self) -> None:
         """Applies buffered messages that now follow in order (spec 8.5)."""
@@ -919,6 +1042,7 @@ class PaiDevice:
             nxt = st["down_buffer"].pop(0)
             self._apply(nxt)
             st["down_last"] = nxt["seq"]
+            self._touch(nxt["sent_at"])
         if not st["down_buffer"] and not st.get("down_dropped"):
             st.pop("down_gap_since_ms", None)
 
@@ -945,6 +1069,8 @@ class PaiDevice:
         if snapshot["base"] != base or snapshot["parts"] != parts:
             return
         snapshot["got"][str(part)] = body
+        if part == parts:
+            snapshot["last_sent_at"] = message["sent_at"]
         if len(snapshot["got"]) < parts:
             return
 
@@ -961,6 +1087,8 @@ class PaiDevice:
         nxt = st["cache"]
         removed = [i for i in before if i not in nxt]
         st["paired"]["grants"] = grants
+        # A snapshot counts for freshness once its last part is processed, even when it skipped ahead.
+        self._touch(snapshot.get("last_sent_at", message["sent_at"]))
         del st["snapshot"]
         st.pop("awaiting_snapshot", None)
         st.pop("down_dropped", None)

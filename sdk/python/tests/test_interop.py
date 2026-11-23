@@ -49,9 +49,8 @@ class Interop(unittest.TestCase):
                 break
             except OSError:
                 time.sleep(0.1)
-        init = cls.cli("init", "--key-store", "file")
+        init = cls.cli("init", "--key-store", "file", "--relay", RELAY_URL)
         cls.recovery_key = re.search(r"((?:[0-9A-HJKMNP-TV-Z]{4}-){7}[0-9A-HJKMNP-TV-Z]{4})", init).group(1)
-        cls.cli("relay", "set", RELAY_URL)
         cls.runner = cls.start_run(cls.home)
 
     @classmethod
@@ -222,7 +221,7 @@ class Interop(unittest.TestCase):
         # Something the end point sends in the meantime never reaches the old node.
         ref = device.propose([{"category": "goal.reading", "content": "Wants to read one book a month."}])
         new_home = os.path.join(self.dir, "home2")
-        self.cli("restore", backup, "--key-store", "file", "--recovery-key-env", "PAI_TEST_RECOVERY_KEY", home=new_home, extra_env={"PAI_TEST_RECOVERY_KEY": self.recovery_key})
+        self.cli("restore", backup, "--key-store", "file", "--recovery-key-env", "PAI_TEST_RECOVERY_KEY", "--yes", home=new_home, extra_env={"PAI_TEST_RECOVERY_KEY": self.recovery_key})
         self.add_memory("goal.travel", "Wants to visit Kyoto.", home=new_home)
         self.start_run(new_home)
         events = self.until(device, "node_moved")

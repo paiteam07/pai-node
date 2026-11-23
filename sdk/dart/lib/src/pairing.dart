@@ -136,8 +136,14 @@ Map<String, dynamic> openDrop(Uint8List body, CodeDerived derived, int nowMs) {
 
 /// Whether everything in `granted` was asked for in `requested`: the owner
 /// approves all, some or none of a request (spec 6.4), never more.
-bool accessWithin(List<dynamic> granted, List<dynamic> requested) => granted.every((g) => (g['actions'] as List).every(
-    (action) => requested.any((r) => (r['actions'] as List).contains(action) && filterCovers(r['category'] as String, g['category'] as String))));
+///
+/// "More" is a category or an action that was not requested, or a ceiling
+/// above the requested one (spec 7.4). An expiry or an auto-accept level
+/// never counts.
+bool accessWithin(List<dynamic> granted, List<dynamic> requested) => granted.every((g) => (g['actions'] as List).every((action) => requested.any((r) =>
+    (r['actions'] as List).contains(action) &&
+    filterCovers(r['category'] as String, g['category'] as String) &&
+    rank(g['max_sensitivity'] ?? 'medium') <= rank(r['max_sensitivity'] ?? 'medium'))));
 
 // ---- request, confirmation, decline (spec 7.4) ---------------------------------------------------
 

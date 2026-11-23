@@ -16,8 +16,12 @@ after(async () => { await Promise.all(running.map((ui) => ui.close())); });
 
 const tempHome = (): string => join(mkdtempSync(join(tmpdir(), 'pai-node-ui-')), 'home');
 
+// No node in these tests is set up for the real default relay: the name given here is mapped to a closed
+// loopback port, so the link worker that every node runs reaches nothing outside this machine.
+const OFFLINE = { PAI_DEFAULT_RELAY: 'https://relay.pai.test', PAI_RELAY_DEV_MAP: 'https://relay.pai.test=http://127.0.0.1:9,https://other.pai.test=http://127.0.0.1:9' };
+
 async function start(home = tempHome(), env: NodeJS.ProcessEnv = { PATH: process.env.PATH ?? '' }): Promise<RunningUi & { home: string }> {
-  const ui = await startUi({ home, port: 0, env, serverCommand: { command: 'node', args: ['cli.js', 'serve'] }, version: 'test' });
+  const ui = await startUi({ home, port: 0, env: { ...OFFLINE, ...env }, serverCommand: { command: 'node', args: ['cli.js', 'serve'] }, version: 'test' });
   running.push(ui);
   return { ...ui, home };
 }
@@ -188,6 +192,17 @@ describe('the interface: the owner\'s tasks', () => {
     assert.equal(overview.user_id, made.user_id);
     assert.deepEqual(overview.counts, { accepted: 0, pending: 0, quarantined: 0, forgets: 0, tombstones: 0, agents: 0, devices: 0, device_requests: 0 });
     assert.deepEqual(overview.backup, { dir: null, last: null, count: 0 });
+    // The node has its first certificate from setup, for the relay it was set up with (spec 7.2).
+    assert.equal(overview.certificate.relay, 'https://relay.pai.test');
+    assert.ok(overview.certificate.seq >= Math.floor(Date.now() / 1000) - 60);
+    assert.equal(overview.moved, false);
+    assert.equal((await get('/api/devices')).relay, 'https://relay.pai.test');
+    // Naming the same relay changes nothing; another needs the recovery key, and the right one (spec 8.7).
+    assert.deepEqual(await post('/api/devices/relay', { url: 'https://relay.pai.test' }), { relay: 'https://relay.pai.test' });
+    assert.match((await refused('/api/devices/relay', { url: 'https://other.pai.test' })).body.error.message, /recovery key/);
+    assert.match((await refused('/api/devices/relay', { url: 'https://other.pai.test', recovery_key: '0000-0000-0000-0000-0000-0000-0000-0000' })).body.error.message, /not this node's recovery key/);
+    assert.deepEqual(await post('/api/devices/relay', { url: 'https://other.pai.test', recovery_key: made.recovery_key }), { relay: 'https://other.pai.test' });
+    assert.ok((await get('/api/overview')).certificate.seq > overview.certificate.seq);
 
     // The key is not kept: nothing the interface serves afterwards holds it.
     for (const path of ['/api/state', '/api/overview', '/api/backups', '/api/audit', '/api/meta']) {
@@ -375,21 +390,66 @@ describe('the interface: the owner\'s tasks', () => {
     assert.deepEqual([backups.user_id, backups.dir, backups.backups.length], [made.user_id, dir, readdirSync(dir).length]);
     assert.equal(backups.backups[0].path, now.path, 'newest first');
 
+    assert.equal(backups.pending, false, 'nothing is waiting to be backed up');
+    assert.ok(backups.backups.every((b: any) => Number.isInteger(b.seq)));
+    // A change a restore must not lose is waiting until the next backup (spec 10.3), which the page can show.
+    const coffee = (await get('/api/memories')).memories.find((m: any) => m.content.includes('coffee'));
+    await post('/api/memories/forget', { id: coffee.id });
+    assert.equal((await get('/api/backups')).pending, true);
+    const afterForget = await post('/api/backups/now');
+    assert.equal((await get('/api/backups')).pending, false);
+
     const fresh = await start();
     const other = client(fresh);
     const scan = await other.post('/api/restore/scan', { path: dir });
-    assert.deepEqual([scan.backups.length, scan.backups[0].path, scan.backups[0].user_id], [backups.backups.length, now.path, made.user_id]);
+    assert.deepEqual([scan.backups.length, scan.backups[0].path, scan.backups[0].user_id], [readdirSync(dir).length, afterForget.path, made.user_id]);
     assert.equal((await other.post('/api/restore/scan', { path: now.path })).backups.length, 1);
     assert.equal((await other.refused('/api/restore/scan', { path: join(dir, 'missing') })).status, 400);
-    assert.match((await other.refused('/api/restore', { file: now.path, recovery_key: '0000-0000-0000-0000-0000-0000-0000-0000', key_store: 'file' })).body.error.message, /does not belong to this backup/);
+
+    // Step one: the plan. Nothing is created by asking for it.
+    const wrong = { path: dir, recovery_key: '0000-0000-0000-0000-0000-0000-0000-0000' };
+    assert.match((await other.refused('/api/restore/plan', wrong)).body.error.message, /does not belong to this backup/);
+    const newest = (await other.post('/api/restore/plan', { path: dir, recovery_key: made.recovery_key })).plan;
+    assert.deepEqual([newest.chosen.path, newest.newest.path, newest.carry_over.length], [afterForget.path, afterForget.path, 0]);
+    assert.deepEqual(newest.counts, { memories: 1, tombstones: 1, agents: 1, devices: 0, grants: 1, audit: newest.counts.audit });
+    // The owner picks the backup from before the forget: the plan says what the newer backup makes it forget.
+    const choice = { path: dir, recovery_key: made.recovery_key, backup: now.path };
+    const plan = (await other.post('/api/restore/plan', choice)).plan;
+    assert.equal(plan.chosen.path, now.path);
+    assert.equal(plan.newest.path, afterForget.path, 'the newest backup\'s date is shown, so the owner can repeat a later forget');
+    assert.deepEqual(plan.carry_over.map((c: any) => [c.kind, c.action, c.id, c.detail, c.optional]), [['memory', 'forget', coffee.id, 'The user likes coffee.', false]]);
+    assert.equal((await other.get('/api/state')).state, 'setup');
+
+    // Step two: apply. Only the plan that was reviewed, named by its token.
+    assert.equal((await other.refused('/api/restore', { ...choice, key_store: 'file' })).status, 400, 'no token: the owner has not reviewed a plan');
+    assert.match((await other.refused('/api/restore', { ...choice, backup: undefined, token: plan.token, key_store: 'file' })).body.error.message, /not the ones you reviewed/);
+    assert.match((await other.refused('/api/restore', { ...wrong, token: plan.token, key_store: 'file' })).body.error.message, /does not belong to this backup/);
     assert.equal((await other.get('/api/state')).state, 'setup', 'a failed restore leaves no node behind');
-    const restored = await other.post('/api/restore', { file: now.path, recovery_key: made.recovery_key, key_store: 'file' });
-    assert.deepEqual([restored.summary.memories, restored.agents], [2, ['Desk assistant']]);
+    const restored = await other.post('/api/restore', { ...choice, token: plan.token, key_store: 'file' });
+    assert.deepEqual([restored.summary.memories, restored.summary.tombstones, restored.agents], [1, 1, ['Desk assistant']]);
+    assert.equal(restored.created_at, plan.chosen.created_at);
+    assert.ok(restored.link.cert_seq > plan.chosen.seq, 'the restored node issued its own certificate');
     assert.equal((await other.get('/api/overview')).user_id, made.user_id);
-    assert.deepEqual((await other.get('/api/memories')).memories.map((m: any) => m.content).sort(), ['The user likes coffee.', 'The user likes tea.']);
+    assert.deepEqual((await other.get('/api/memories')).memories.map((m: any) => m.content), ['The user likes tea.'], 'what was forgotten after the chosen backup stays forgotten');
     assert.equal((await other.get('/api/agents')).agents[0].has_key, false, 'agents come back without their keys');
-    assert.equal((await other.refused('/api/restore', { file: now.path, recovery_key: made.recovery_key, key_store: 'file' })).status, 409);
-    assert.equal((await refused('/api/restore', { file: now.path, recovery_key: made.recovery_key, key_store: 'file' })).status, 409, 'never over an existing node');
+    assert.equal((await other.refused('/api/restore', { ...choice, token: plan.token, key_store: 'file' })).status, 409);
+    assert.equal((await refused('/api/restore', { ...choice, token: plan.token, key_store: 'file' })).status, 409, 'never over an existing node');
+    assert.equal((await refused('/api/restore/plan', choice)).status, 409);
+
+    // The restored node takes the same backup folder. The old node then finds a backup under a newer
+    // certificate, stops, and says so: on the page, and to devices and backups alike (spec 10.3).
+    await other.post('/api/backups/folder', { dir });
+    assert.equal((await get('/api/state')).moved, undefined, 'not noticed yet');
+    const stopped = await refused('/api/backups/now');
+    assert.match(stopped.body.error.message, /moved to another machine/);
+    const state = await get('/api/state');
+    assert.equal(state.state, 'ready');
+    assert.deepEqual([state.moved.seq, state.moved.own_seq < state.moved.seq], [restored.link.cert_seq, true]);
+    assert.match(state.moved.notice, /This node has stopped/);
+    assert.equal((await get('/api/overview')).moved, true);
+    assert.deepEqual([(await refused('/api/devices/invite', { mode: 'qr' })).status, (await refused('/api/devices/relay', { url: 'https://relay.pai.test' })).status], [409, 409]);
+    assert.equal((await other.get('/api/state')).moved, undefined, 'the node that replaced it carries on');
+    assert.equal((await other.post('/api/backups/now')).memories, 2);
   });
 
   it('stays locked without the passphrase, and unlocks with it', async () => {
@@ -414,7 +474,7 @@ describe('the interface: the owner\'s tasks', () => {
 describe('pai-node ui', () => {
   it('prints the address and serves the interface until it is stopped', async () => {
     const home = tempHome();
-    const child = spawn(process.execPath, [CLI, '--home', home, 'ui', '--port', '0', '--no-open'], { env: { PATH: process.env.PATH ?? '' }, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, [CLI, '--home', home, 'ui', '--port', '0', '--no-open'], { env: { PATH: process.env.PATH ?? '', ...OFFLINE }, stdio: ['ignore', 'pipe', 'pipe'] });
     try {
       const url = await new Promise<string>((resolve, reject) => {
         let seen = '';

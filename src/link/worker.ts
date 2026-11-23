@@ -38,6 +38,7 @@ export interface TickReport {
 
 const UPLINK_PAGES_PER_TICK = 10;
 const POISON_ATTEMPTS = 3;
+const IDLE_RETRY_MS = 10 * 60_000;
 
 /** Whether an error says the store was locked by another process, rather than that something is wrong. */
 function isBusy(err: unknown): boolean {
@@ -52,6 +53,7 @@ export class LinkWorker {
   private readonly holder = `worker_${b64u(randomBytes(9))}`;
   private client: RelayClient | undefined;
   private inboxReady = false;
+  private registeredInbox: string | undefined;
   private readonly failures = new Map<string, number>();
   private dropped: Record<string, number> = {};
   private lastDroppedLogMs = 0;
@@ -63,6 +65,8 @@ export class LinkWorker {
   private lastFetchMs = 0;
   private lastSyncMs = 0;
   private lastPruneMs = 0;
+  private lastUnreachableMs: number | undefined;
+  private unreachableInbox: string | undefined;
   private lastDataVersion = -1;
   private lastGeneration = -1;
   private status: TickReport = { active: false, received: 0, queued: 0, delivered: 0, pairingRequests: 0 };
@@ -118,14 +122,25 @@ export class LinkWorker {
   private async pass(): Promise<TickReport> {
     const report: TickReport = { active: false, received: 0, queued: 0, delivered: 0, pairingRequests: 0 };
     try {
+      // A node that another node has replaced serves no devices (spec 10.3): nothing is fetched, queued or sent.
+      if (this.node.stopped()) return (this.status = { ...report, problem: 'moved' });
       if (!this.link.config() || !this.link.acquireLease(this.holder, this.now())) return (this.status = report);
+      // With nothing paired, invited or waiting, the only reason to reach the relay is to register the
+      // node's inbox (spec 7.2: "when it can"). If the relay cannot be reached, that is tried again
+      // every ten minutes, not on every pass.
+      if (!this.inboxReady && this.unreachableInbox === this.link.config()!.inbox && this.lastUnreachableMs !== undefined && this.now() - this.lastUnreachableMs < IDLE_RETRY_MS && this.link.idle()) {
+        return (this.status = { ...report, active: true, problem: 'unreachable' });
+      }
       report.active = true;
       const relay = this.relay();
       const config = this.link.config()!;
       const key = this.link.signingKey();
+      // A new certificate (a relay change, a node key rotation) comes with a new inbox, which has to be registered too.
+      if (this.registeredInbox !== config.inbox) this.inboxReady = false;
       if (!this.inboxReady) {
         await relay.createInbox(config.inbox, key);
         this.inboxReady = true;
+        this.registeredInbox = config.inbox;
       }
       report.pairingRequests = await this.invitations(relay);
       report.received = await this.uplink(relay);
@@ -148,12 +163,17 @@ export class LinkWorker {
       if (now - this.lastPruneMs >= 3_600_000) {
         this.lastPruneMs = now;
         this.link.prune();
+        // A device that has not answered under a new certificate is sent it again every 7 days (spec 7.3, step 5).
+        this.link.resendCertificate();
       }
       report.delivered = await this.flush(relay);
     } catch (err) {
       // A relay that is down or slow is normal. Everything is still in the store and the next pass tries again.
       report.problem = err instanceof RelayError ? (err.status === 0 ? 'unreachable' : `relay_${err.status}`) : err instanceof LinkError ? err.message : 'internal';
       if (err instanceof RelayError && err.status === 404) this.inboxReady = false;
+      this.lastUnreachableMs = err instanceof RelayError && err.status === 0 ? this.now() : undefined;
+      // The back-off is for this inbox on this relay only: after a relay change the new one is tried at once.
+      this.unreachableInbox = this.link.config()?.inbox;
       if (!(err instanceof RelayError)) this.opts.log?.(`link: ${err instanceof Error ? err.message : 'error'}`);
     }
     return (this.status = report);

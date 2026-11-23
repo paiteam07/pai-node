@@ -13,9 +13,10 @@ from .device import DeviceError, DeviceStorage, MemoryStorage, PaiDevice, StaleS
 from .relay import RelayError, is_public_relay_host, parse_dev_map
 from .schema import NOTICE, PROTOCOL_COMMIT
 from .storage import FileStorage
+from .sqlite_storage import SqliteStorage
 
 __version__ = "0.1.0"
 __all__ = [
-    "DeviceError", "DeviceStorage", "FileStorage", "MemoryStorage", "NOTICE", "PROTOCOL_COMMIT", "PaiDevice", "RelayError", "StaleStateError",
+    "DeviceError", "DeviceStorage", "FileStorage", "MemoryStorage", "NOTICE", "PROTOCOL_COMMIT", "PaiDevice", "RelayError", "SqliteStorage", "StaleStateError",
     "is_public_relay_host", "parse_dev_map",
 ]

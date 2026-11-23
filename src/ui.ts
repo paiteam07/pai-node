@@ -11,13 +11,16 @@
 // gets nothing. Memory content is attacker-influenced text; the page only ever inserts it as
 // text, and a content security policy forbids inline and remote scripts.
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { homedir, platform } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { initNode, launchConfig, type OpenNode, openNode, readConfig, restoreNode, type ServerCommand } from './app.ts';
-import { BackupError, listBackupFiles, readBackupHeader } from './backup.ts';
+import { BackupError } from './backup.ts';
+import { CertificateError } from './certificate.ts';
+import { planRestore, type RestoreChoices, scanForRestore } from './restore.ts';
+import { parseDevMap } from './wire/relay-client.ts';
 import { b64u, randomBytes } from './crypto.ts';
 import { ToolError } from './errors.ts';
 import { RecoveryKeyError } from './identity.ts';
@@ -28,13 +31,14 @@ import qrcode from 'qrcode-generator';
 import { defaultKeyStore, type KeyStoreKind, NodeLockedError } from './keystore.ts';
 import type { Action, Memory } from './model.ts';
 import type { ProposalInput } from './node.ts';
-import { GRANT_NOTICE, type GrantInput, OwnerError, PRESETS, RECOVERY_NOTICE } from './owner.ts';
+import { GRANT_NOTICE, type GrantInput, MOVED_NOTICE, OwnerError, PRESETS, RECOVERY_NOTICE } from './owner.ts';
 import { protocolSource, taxonomyFile } from './protocol.ts';
 import { type AutoAccept, type Sensitivity } from './taxonomy.ts';
 
 export const DEFAULT_UI_PORT = 4724;
 const MAX_BODY_BYTES = 256 * 1024;
-const HOUR = 60 * 60 * 1000;
+/** How often the node looks for due backups and for a node that replaced it (spec 10.3). */
+const HOUSEKEEPING_MS = 60 * 1000;
 
 const STATIC_FILES: Record<string, { file: string; type: string }> = {
   '/': { file: 'index.html', type: 'text/html; charset=utf-8' },
@@ -98,6 +102,14 @@ function optStr(body: Body, name: string, max = 4096): string | undefined {
   if (typeof v !== 'string') throw bad(`"${name}" must be text.`);
   if (v.length > max) throw bad(`"${name}" is too long.`);
   return v;
+}
+
+/** A list of short texts, such as ids or paths. Absent means empty. */
+function strList(body: Body, name: string, max = 200): string[] {
+  const v = body[name];
+  if (v === undefined || v === null) return [];
+  if (!Array.isArray(v) || v.length > max || v.some((x) => typeof x !== 'string' || x.length === 0 || x.length > 4096)) throw bad(`"${name}" must be a list of texts.`);
+  return v as string[];
 }
 
 function bool(body: Body, name: string): boolean {
@@ -187,17 +199,18 @@ export async function startUi(opts: UiOptions): Promise<RunningUi> {
   let allowedHosts = new Set<string>();
   let allowedOrigins = new Set<string>();
 
-  // Housekeeping and the daily backup, as the MCP server does them: when the node opens, and hourly.
+  // Housekeeping, as the MCP server does it: when the node opens, and every minute. That covers the
+  // daily backup, a backup that a change made due (spec 10.3: within 10 minutes), and noticing that
+  // another node has replaced this one.
   const daily = (): void => {
     if (!opened) return;
     try {
-      opened.owner.sweepIfDue();
-      opened.owner.backupIfDue();
+      opened.owner.housekeeping();
     } catch (e) {
-      log(`the daily backup or housekeeping failed: ${e instanceof OwnerError || e instanceof BackupError ? e.message : 'unexpected error'}`);
+      log(`a backup or housekeeping failed: ${e instanceof OwnerError || e instanceof BackupError ? e.message : 'unexpected error'}`);
     }
   };
-  const timer = setInterval(daily, HOUR);
+  const timer = setInterval(daily, HOUSEKEEPING_MS);
   timer.unref();
 
   type State = { state: 'setup' } | { state: 'locked'; message: string } | { state: 'ready'; n: OpenNode };
@@ -216,15 +229,34 @@ export async function startUi(opts: UiOptions): Promise<RunningUi> {
     return { state: 'ready', n: opened };
   }
 
-  /** Starts keeping devices in sync, once the node is open and a relay is chosen. */
+  /** Starts keeping devices in sync, once the node is open. Every node has a relay from setup (spec 7.2). */
   function startWorker(n: OpenNode): void {
     if (worker || !new Link(n.owner).config()) return;
-    worker = new LinkWorker(new Link(n.owner), n.node, { log });
+    worker = new LinkWorker(new Link(n.owner), n.node, { log, devMap: parseDevMap(env.PAI_RELAY_DEV_MAP), ...(env.PAI_DEFAULT_RELAY && { defaultRelay: env.PAI_DEFAULT_RELAY }) });
     worker.start();
   }
 
   function linkOf(): Link {
     return new Link(ready().owner);
+  }
+
+  /** For everything that would reach a device: a node that has been replaced serves none (spec 10.3). */
+  function servingLink(): Link {
+    const n = ready();
+    if (n.owner.replaced()) throw new ApiError(409, 'moved', MOVED_NOTICE);
+    return new Link(n.owner);
+  }
+
+  /** The owner's choices for a restore, as the page sends them. */
+  function restoreChoices(body: Body): RestoreChoices {
+    const backup = optStr(body, 'backup');
+    return {
+      ...(backup !== undefined && { backup: userPath(backup) }),
+      exclude: strList(body, 'exclude').map(userPath),
+      stolen: body.stolen === true,
+      keep: strList(body, 'keep'),
+      removeDevices: strList(body, 'remove_devices'),
+    };
   }
 
   /** The QR code as rows of 0 and 1, drawn by the page. The text never goes to any other service. */
@@ -292,8 +324,10 @@ export async function startUi(opts: UiOptions): Promise<RunningUi> {
       };
     },
 
+    // Another relay than the current one needs a new certificate, so the owner sends the recovery key with it (spec 8.7).
     'POST /api/devices/relay': (body) => {
-      const config = linkOf().enable(str(body, 'url', 256));
+      const recoveryKey = optStr(body, 'recovery_key', 128);
+      const config = servingLink().enable(str(body, 'url', 256), { ...(recoveryKey !== undefined && { recoveryKey }) });
       startWorker(ready());
       return { relay: config.relay };
     },
@@ -301,7 +335,7 @@ export async function startUi(opts: UiOptions): Promise<RunningUi> {
     'POST /api/devices/invite': async (body) => {
       const mode = str(body, 'mode', 8);
       if (mode !== 'qr' && mode !== 'code') throw bad('mode must be qr or code.');
-      const link = linkOf();
+      const link = servingLink();
       if (!link.config() || !worker) throw new LinkError('Choose a relay first.');
       const invite = link.createInvite(mode);
       // Shown only once the relay has it, so the owner never sees a code no device can use.
@@ -320,7 +354,7 @@ export async function startUi(opts: UiOptions): Promise<RunningUi> {
 
     'POST /api/devices/approve': (body) => {
       if (!Array.isArray(body.grants) || body.grants.length > 20) throw bad('grants must be a list.');
-      const principal = linkOf().approve(str(body, 'id', 64), { name: optStr(body, 'name', 256), grants: body.grants.map(grantInput) });
+      const principal = servingLink().approve(str(body, 'id', 64), { name: optStr(body, 'name', 256), grants: body.grants.map(grantInput) });
       return { device: { id: principal.id, name: principal.name } };
     },
 
@@ -339,13 +373,15 @@ export async function startUi(opts: UiOptions): Promise<RunningUi> {
         home,
         platform: platform(),
         default_key_store: defaultKeyStore(),
+        // Set once this node found that another node has replaced it. The page then says so on every view.
+        ...(s.state === 'ready' && s.n.owner.replaced() && { moved: { ...s.n.owner.replaced(), notice: MOVED_NOTICE } }),
       };
     },
 
     'POST /api/setup': (body) => {
       if (current().state !== 'setup') throw new ApiError(409, 'exists', 'This node is already set up.');
       const kind = keyStore(body);
-      const n = initNode(home, kind, withPassphrase(body, kind));
+      const n = initNode(home, kind, withPassphrase(body, kind), { relay: optStr(body, 'relay', 256) });
       n.node.audit('user', 'owner.init', [], 'ok', { key_store: kind });
       opened = n;
       startWorker(n);
@@ -358,25 +394,29 @@ export async function startUi(opts: UiOptions): Promise<RunningUi> {
       return { state: s.state };
     },
 
-    // The backups in a folder (or one backup file), so the owner can pick the one to restore.
+    // The backups in a folder (or one backup file), by what their headers say. No key is needed yet.
     'POST /api/restore/scan': (body) => {
-      const path = userPath(str(body, 'path'));
-      if (!existsSync(path)) throw bad(`No such file or folder: ${path}`);
-      const describe = (f: { path: string; header: { fp: string; created_at: string }; bytes: number }) => ({ path: f.path, created_at: f.header.created_at, user_id: `usr_${f.header.fp}`, bytes: f.bytes });
-      if (statSync(path).isDirectory()) return { path, backups: listBackupFiles(path).map(describe).reverse() };
-      const bytes = readFileSync(path);
-      return { path, backups: [describe({ path, header: readBackupHeader(bytes).header, bytes: bytes.length })] };
+      const found = scanForRestore(userPath(str(body, 'path')));
+      return { path: found.folder, backups: found.backups, old_format: found.old_format };
     },
 
+    // The plan the owner reviews before anything is restored (spec 10.3): the chosen backup and its date,
+    // what newer backups make it forget or remove, and the devices to reconnect, to pair again, or flagged.
+    'POST /api/restore/plan': (body) => {
+      if (current().state !== 'setup') throw new ApiError(409, 'exists', 'This node is already set up. A backup is restored into a new, empty home.');
+      return { plan: planRestore(userPath(str(body, 'path')), str(body, 'recovery_key', 128), restoreChoices(body)) };
+    },
+
+    // Applies the plan the owner reviewed, named by its token. If the backups no longer give that plan, nothing is restored.
     'POST /api/restore': (body) => {
       if (current().state !== 'setup') throw new ApiError(409, 'exists', 'This node is already set up. A backup is restored into a new, empty home.');
-      const file = userPath(str(body, 'file'));
-      if (!existsSync(file)) throw bad(`No such file: ${file}`);
+      const path = userPath(str(body, 'path'));
+      if (!existsSync(path)) throw bad(`No such file or folder: ${path}`);
       const kind = keyStore(body);
-      const r = restoreNode(home, kind, file, str(body, 'recovery_key', 128), withPassphrase(body, kind));
+      const r = restoreNode(home, kind, path, str(body, 'recovery_key', 128), { ...restoreChoices(body), approved: str(body, 'token', 128), acceptUnreadable: body.accept_unreadable === true }, withPassphrase(body, kind));
       opened = r;
       startWorker(r);
-      return { created_at: r.header.created_at, summary: r.summary, agents: r.owner.listAgents().map((a) => a.name) };
+      return { created_at: r.header.created_at, summary: r.summary, agents: r.owner.listAgents().map((a) => a.name), link: r.link, pair_again: r.plan.devices.pair_again };
     },
 
     'GET /api/meta': () => ({
@@ -405,6 +445,8 @@ export async function startUi(opts: UiOptions): Promise<RunningUi> {
           device_requests: new Link(owner).listInvites().filter((i) => i.state === 'requested').length,
         },
         backup: { dir: owner.backupDir() ?? null, last: owner.lastBackupAt() ?? null, count: owner.backups().length },
+        certificate: { seq: owner.certificate()?.seq ?? null, relay: owner.certificate()?.relay ?? null },
+        moved: owner.replaced() !== undefined,
       };
     },
 
@@ -512,7 +554,9 @@ export async function startUi(opts: UiOptions): Promise<RunningUi> {
         user_id: owner.identity()?.user_id ?? null,
         dir: owner.backupDir() ?? null,
         last: owner.lastBackupAt() ?? null,
-        backups: owner.backups().map((b) => ({ path: b.path, created_at: b.header.created_at, bytes: b.bytes })).reverse(),
+        backups: owner.backups().map((b) => ({ path: b.path, created_at: b.header.created_at, seq: b.header.seq, bytes: b.bytes })).reverse(),
+        // True while a forget, a grant change or a device change is not in a backup yet (spec 10.3).
+        pending: owner.backupPending(),
       };
     },
     'POST /api/backups/folder': (body) => {
@@ -520,7 +564,7 @@ export async function startUi(opts: UiOptions): Promise<RunningUi> {
       const wanted = userPath(str(body, 'dir'));
       // The first backup is written at once, and before the folder is saved: a folder that
       // cannot be written to is refused here, not found out on the day a backup is needed.
-      const first = owner.identity() ? owner.backupNow({ dir: wanted }) : undefined;
+      const first = owner.identity() ? owner.backupNow({ dir: wanted, becomesFolder: true }) : undefined;
       return { dir: owner.setBackupDir(wanted), written: first?.path ?? null };
     },
     'POST /api/backups/now': () => {
@@ -546,7 +590,7 @@ export async function startUi(opts: UiOptions): Promise<RunningUi> {
   function fail(res: ServerResponse, e: unknown): void {
     if (e instanceof ApiError) return send(res, e.status, { error: { code: e.code, message: e.message } });
     if (e instanceof ToolError) return send(res, 400, { error: { code: e.body.code, message: e.body.message } });
-    if (e instanceof OwnerError || e instanceof LinkError || e instanceof BackupError || e instanceof RecoveryKeyError) return send(res, 400, { error: { code: 'refused', message: e.message } });
+    if (e instanceof OwnerError || e instanceof LinkError || e instanceof BackupError || e instanceof CertificateError || e instanceof RecoveryKeyError) return send(res, 400, { error: { code: 'refused', message: e.message } });
     if (e instanceof NodeLockedError) return send(res, 409, { error: { code: 'locked', message: e.message } });
     // A folder or file the owner typed that cannot be read or written: say so, in the system's terms.
     const fsError = e as NodeJS.ErrnoException;

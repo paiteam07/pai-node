@@ -27,6 +27,8 @@ export interface TestDevice {
 
 export interface LinkBench {
   t: TestNode;
+  /** The node's recovery key, as the owner wrote it down at setup. The node does not have it. */
+  recoveryKey: string;
   link: Link;
   worker: LinkWorker;
   relay: Relay;
@@ -44,15 +46,15 @@ export interface LinkBench {
   close(): Promise<void>;
 }
 
-export async function linkBench(opts: { enable?: boolean; limits?: Partial<RelayLimits> } = {}): Promise<LinkBench> {
+export async function linkBench(opts: { limits?: Partial<RelayLimits> } = {}): Promise<LinkBench> {
   const t = makeNode();
   const relay = new Relay({ dbPath: ':memory:', now: () => t.now(), limits: { ...OPEN, ...opts.limits } });
   const { port } = await relay.listen(0);
   const base = `http://127.0.0.1:${port}`;
   const devMap = new Map([[RELAY_URL, base]]);
-  t.owner.setupRecovery();
+  // The relay is chosen at setup: the node's first certificate names it (spec 7.2).
+  const { recoveryKey } = t.owner.setupRecovery({ relay: RELAY_URL });
   const link = new Link(t.owner);
-  if (opts.enable !== false) link.enable(RELAY_URL);
   const net = { down: false };
   const netFetch: typeof fetch = (...args) => (net.down ? Promise.reject(new Error('network down')) : fetch(...args));
   const worker = new LinkWorker(link, t.node, { devMap, pollEveryMs: 0, fetch: netFetch });
@@ -79,7 +81,7 @@ export async function linkBench(opts: { enable?: boolean; limits?: Partial<Relay
     };
   };
   return {
-    t, link, worker, relay, base, devMap, net, client, newDevice, tick,
+    t, recoveryKey, link, worker, relay, base, devMap, net, client, newDevice, tick,
     async pair(request, o = {}) {
       const d = await newDevice(o.profile);
       const invite = link.createInvite('qr');

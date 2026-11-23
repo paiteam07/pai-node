@@ -10,9 +10,11 @@ import { fileURLToPath } from 'node:url';
 import { restoreNode } from '../src/app.ts';
 import { type BackupArchive, BackupError, buildArchive, checkArchive, decodeBackup, encodeBackup, restoreArchive } from '../src/backup.ts';
 import { b64u, deriveKeys, fromB64u, passphraseKey, randomBytes, sodium, utf8 } from '../src/crypto.ts';
-import { backupKeyOf, deriveIdentity, formatRecoveryKey, parseRecoveryKey } from '../src/identity.ts';
+import { backupKeyFor, deriveIdentity, formatRecoveryKey, openRecoveryKey, parseRecoveryKey, seqSigMessage, verifySeqSig } from '../src/identity.ts';
 import { OwnerError } from '../src/owner.ts';
 import { Store } from '../src/store.ts';
+import { verifyNodeCert } from '../src/wire/pairing.ts';
+import { openBackup, ownerKeys } from './backup-helpers.ts';
 import { iso, makeNode } from './helpers.ts';
 
 const vectors = JSON.parse(readFileSync(fileURLToPath(new URL('../protocol/conformance/crypto-vectors.json', import.meta.url)), 'utf8'));
@@ -22,7 +24,7 @@ const temp = (): string => mkdtempSync(join(tmpdir(), 'pai-node-vectors-'));
 describe('protocol vector: the recovery key (spec 7.2)', () => {
   const v = vectors.recovery_key;
 
-  it('derives the identity key, the fingerprint and the backup key from the 20 bytes the characters encode', () => {
+  it('derives the identity key, the fingerprint and the backup root from the 20 bytes the characters encode', () => {
     const bytes = parseRecoveryKey(v.recovery_key_shown);
     assert.equal(hex(bytes), v.recovery_key_hex);
     assert.equal(formatRecoveryKey(bytes), v.recovery_key_shown);
@@ -31,7 +33,29 @@ describe('protocol vector: the recovery key (spec 7.2)', () => {
     assert.equal(id.identity_pk, v.identity_public_key_b64u);
     assert.equal(id.fingerprint, v.fingerprint);
     assert.equal(id.user_id, v.user_id);
-    assert.equal(hex(backupKeyOf(id)), v.backup_key_hex);
+    assert.equal(hex(fromB64u(id.backup_root)), v.backup_root_hex);
+  });
+
+  it('derives one backup key per certificate from the backup root, and signs the certificate seq for backups', () => {
+    const b = vectors.backup;
+    const root = sodium.from_hex(v.backup_root_hex);
+    assert.equal(hex(backupKeyFor(root, b.seq)), b.backup_key_hex);
+    assert.notEqual(hex(backupKeyFor(root, b.seq + 1)), b.backup_key_hex, 'another certificate, another key');
+    // The subkey id is the whole 64-bit seq, not its low 32 bits.
+    assert.notEqual(hex(backupKeyFor(root, b.seq + 2 ** 32)), b.backup_key_hex);
+    assert.equal(utf8.decode(seqSigMessage(v.fingerprint, b.seq)), b.seq_sig_message);
+    const header = JSON.parse(b.header_line);
+    assert.equal(verifySeqSig(v.identity_public_key_b64u, header.seq, header.seq_sig), true);
+    assert.equal(verifySeqSig(v.identity_public_key_b64u, header.seq + 1, header.seq_sig), false, 'the signature covers the seq');
+    // Ed25519 is deterministic: the node's own signing reproduces the vector's signature and key.
+    const keys = openRecoveryKey(parseRecoveryKey(v.recovery_key_shown));
+    assert.equal(keys.seqSig(b.seq), header.seq_sig);
+    assert.equal(hex(keys.backupKey(b.seq)), b.backup_key_hex);
+    assert.deepEqual(keys.identity, { user_id: v.user_id, fingerprint: v.fingerprint, identity_pk: v.identity_public_key_b64u });
+    keys.erase();
+    assert.throws(() => keys.seqSig(b.seq), /erased/, 'nothing can be derived once the keys are erased');
+    assert.throws(() => keys.backupKey(b.seq), /erased/);
+    assert.throws(() => keys.identitySk, /erased/);
   });
 
   it('reads the key the way spec 7.1 says typed input is read', () => {
@@ -102,6 +126,13 @@ describe('protocol vector: a backup file (spec 10.3)', () => {
     assert.deepEqual(header, JSON.parse(v.header_line));
     assert.deepEqual(archive, v.archive);
     assert.equal(utf8.decode(bytes.subarray(0, bytes.indexOf(10))), v.header_line);
+    // The header's seq is the seq of the certificate inside, and the identity signed both.
+    assert.equal(header.seq, v.seq);
+    assert.equal(archive.node_cert.seq, v.seq);
+    assert.ok(verifyNodeCert(archive.node_cert));
+    assert.equal(verifySeqSig(vectors.recovery_key.identity_public_key_b64u, header.seq, header.seq_sig), true);
+    // A restore finds the key from the recovery key and the header alone.
+    assert.deepEqual(openBackup(bytes, vectors.recovery_key.recovery_key_shown).archive, v.archive);
   });
 
   it('restores into a new node with the vector\'s recovery key', () => {
@@ -114,6 +145,11 @@ describe('protocol vector: a backup file (spec 10.3)', () => {
     assert.deepEqual([agent.id, agent.name, agent.always_ask, agent.has_key], [v.archive.principals[0].id, 'Desktop assistant', false, false]);
     assert.deepEqual(restored.owner.listGrants().map((g) => g.id), [v.archive.grants[0].id]);
     assert.ok(restored.owner.auditLog({ limit: 100 }).some((e) => e.action === 'memory_propose' && e.principal === agent.id));
+    // The restored node issued its own certificate, above the one in the backup, for the same relay.
+    const cert = restored.owner.certificate()!;
+    assert.ok(cert.seq > v.seq);
+    assert.equal(cert.relay, v.archive.node_cert.relay);
+    assert.notEqual(cert.node_sign_pk, v.archive.node_cert.node_sign_pk);
     restored.store.close();
   });
 
@@ -144,6 +180,7 @@ describe('the backup archive against the protocol\'s schema (spec 10.3)', () => 
   const key = sodium.from_hex(v.backup_key_hex);
   const header = JSON.parse(v.header_line);
   const file = (archive: object): Uint8Array => encodeBackup(header, archive as BackupArchive, key);
+  const bytesAfterHeader = (bytes: Uint8Array): Uint8Array => bytes.subarray(bytes.indexOf(10) + 1);
 
   it('refuses a top-level field the schema does not have, and an archive that names another user', () => {
     assert.throws(() => checkArchive({ ...v.archive, node_state: { implementation: 'pai-node' } } as never), /archive schema/);
@@ -153,6 +190,34 @@ describe('the backup archive against the protocol\'s schema (spec 10.3)', () => 
     // An agent never carries device keys, and an audit entry never carries a sequence number.
     assert.throws(() => checkArchive({ ...v.archive, principals: [{ ...v.archive.principals[0], sign_pk: 'A'.repeat(43) }] } as never), /archive schema/);
     assert.throws(() => checkArchive({ ...v.archive, audit: [{ ...v.archive.audit[0], seq: 1 }] } as never), /archive schema/);
+  });
+
+  it('refuses an archive with no certificate, and a header that names another certificate than the archive holds', () => {
+    // Every node has a certificate from setup (spec 7.2), so an archive without one is not a backup.
+    assert.throws(() => checkArchive({ ...v.archive, node_cert: null } as never), /archive schema/);
+    const { node_cert: _cert, ...without } = v.archive;
+    assert.throws(() => checkArchive(without as never), /archive schema/);
+    // The header's seq picks the key and decides the order of backups. It must be the certificate's (spec 10.3).
+    const other = { ...v.archive, node_cert: { ...v.archive.node_cert, seq: v.seq + 1 } };
+    assert.throws(() => decodeBackup(file(other), key), /another node certificate/);
+    // Even with a header signed for that other seq and the matching key, the stream still binds the header it was written with.
+    const owner = ownerKeys(vectors.recovery_key.recovery_key_shown);
+    const moved = Buffer.concat([Buffer.from(JSON.stringify(owner.header(v.seq + 1, header.created_at)) + '\n'), bytesAfterHeader(file(v.archive))]);
+    assert.throws(() => decodeBackup(moved, owner.backupKey(v.seq + 1)), /cannot be decrypted/);
+    assert.throws(() => decodeBackup(moved, key), /cannot be decrypted/);
+  });
+
+  it('carries unpaired_at, key updates and answered results in the standard fields', () => {
+    const device = {
+      id: 'dev_01JD8H0000000000000000000D', kind: 'device', name: 'Glasses', created_at: v.archive.created_at, device_category: 'ai_glasses', maker: 'Example', model: 'A',
+      sign_pk: v.archive.node_cert.node_sign_pk, enc_pk: v.archive.node_cert.node_enc_pk, inbox: 'ibx_01JD8H0000000000000000000D', unpaired_at: v.archive.created_at,
+    };
+    const answered = [{ ref: 'msg_01JD8H0000000000000000000M', answered_at: v.archive.created_at, results: [{ status: 'accepted' }] }];
+    const archive = { ...v.archive, principals: [...v.archive.principals, device], streams: [{ principal: device.id, uplink_last: 3, downlink_last: 5, downlink_acked: 4, answered }] };
+    const decoded = decodeBackup(file(archive), key).archive;
+    assert.equal(decoded.principals[1].unpaired_at, v.archive.created_at);
+    assert.deepEqual(decoded.streams[0].answered, answered);
+    assert.throws(() => checkArchive({ ...archive, streams: [{ ...archive.streams[0], answered: [{ ...answered[0], results: [] }] }] } as never), /archive schema/, 'an answer has at least one result');
   });
 
   it('ignores other implementations\' data in ext, and reads the two per-principal settings from the standard fields', () => {
@@ -181,8 +246,8 @@ describe('the backup archive against the protocol\'s schema (spec 10.3)', () => 
     assert.equal(waiting.status, 'pending');
     const kept = t.owner.addMemory({ category: 'preference.food', content: 'The user likes tea.' });
     assert.equal(t.call(other, 'memory_forget', { id: kept.id }).status, 'pending');
-    const secrets = deriveIdentity(parseRecoveryKey(recoveryKey));
-    const archive = buildArchive(t.store, secrets, iso(t.now()));
+    const owner = ownerKeys(recoveryKey);
+    const archive = buildArchive(t.store, t.owner.identity()!, iso(t.now()));
     checkArchive(archive);
     assert.deepEqual(archive.principals.map((p) => [p.name, p.always_ask, p.confirm_in_conversation]), [['Writer', true, undefined], ['Other', false, false]]);
     const ext = archive.ext!['pai-node'] as any;
@@ -190,7 +255,8 @@ describe('the backup archive against the protocol\'s schema (spec 10.3)', () => 
     assert.ok(!('principals' in ext), 'nothing a standard field carries is repeated in ext');
 
     const store = new Store(':memory:', deriveKeys(randomBytes(32)));
-    restoreArchive(store, decodeBackup(encodeBackup({ format: 'pai-backup', v: '0.1', fp: secrets.fingerprint, created_at: archive.created_at }, archive, fromB64u(secrets.backup_key)), fromB64u(secrets.backup_key)).archive);
+    const seq = t.owner.certificate()!.seq;
+    restoreArchive(store, decodeBackup(encodeBackup(owner.header(seq, archive.created_at), archive, owner.backupKey(seq)), owner.backupKey(seq)).archive);
     assert.deepEqual(store.listPrincipals().map((p) => [p.name, p.always_ask, p.confirm_in_conversation]), [['Writer', true, undefined], ['Other', false, false]]);
     assert.deepEqual(store.getMemory(waiting.id)!.internal.reasons, t.store.getMemory(waiting.id)!.internal.reasons);
     assert.equal(store.listForgetRequests().length, 1);

@@ -12,7 +12,7 @@ from pai_device import DeviceError, MemoryStorage, PaiDevice, RelayError, crypto
 from pai_device.envelope import seal_envelope
 from pai_device.jcs import canonicalize
 from pai_device.message import build_message
-from pai_device.pairing import request_hash, verify_node_cert
+from pai_device.pairing import access_within, request_hash, verify_node_cert
 from pai_device.signed import covered_bytes, sign_object
 
 from .fake import RELAY_URL, FakeNode, FakeRelay, memory
@@ -548,7 +548,7 @@ class EventsAndRequests(Bench):
 
     def test_the_prompt_text_opens_with_the_notice_and_leaves_restricted_memories_out(self):
         grants = [{"category": "goal.*", "actions": ["read"], "max_sensitivity": "medium"}, {"category": "health.*", "actions": ["read"], "max_sensitivity": "restricted"}]
-        self.device.pair([{"category": "goal.*", "actions": ["read"]}, {"category": "health.*", "actions": ["read"]}], invitation=self.node.invite())
+        self.device.pair([{"category": "goal.*", "actions": ["read"]}, {"category": "health.*", "actions": ["read"], "max_sensitivity": "restricted"}], invitation=self.node.invite())
         self.node.take_request()
         self.node.confirm(grants)
         tricky = memory(M1, "goal.fitness", 'Says "hi"\nand\u2028more\u0085and\u2029more.')
@@ -561,6 +561,161 @@ class EventsAndRequests(Bench):
         self.assertNotIn("six hours", text)
         self.assertIn("six hours", self.device.context(categories=["health.*"]))
         self.assertEqual([m["id"] for m in self.device.search("sleeps")], [M2])
+
+
+class Protocol4a2acec(Bench):
+    """The rules protocol commit 4a2acec added: freshness and checkpoint, the resend schedule, unpaired with its acknowledgement, ceilings."""
+
+    def test_stops_using_its_cache_7_days_after_the_last_message_processed_in_order_and_says_so(self):
+        self.pair(memories=[memory(M1, "goal.fitness", "Runs.")])
+        self.clock += 7 * DAY - MINUTE
+        self.assertTrue(self.device.cache_current)
+        self.assertEqual(len(self.device.memories()), 1)
+        self.clock += 2 * MINUTE
+        # Without any call to the relay: the rule holds at the moment of reading.
+        self.assertFalse(self.device.cache_current)
+        self.assertEqual(self.device.memories(), [])
+        self.assertEqual(self.device.search("runs"), [])
+        self.assertNotIn("Runs.", self.device.context())
+        self.relay.down = True
+        blind = self.device.sync()
+        self.relay.down = False
+        self.assertEqual(self.types(blind["events"]), ["cache_stale"], "the product is told, even with the relay out of reach")
+        self.device.handled(blind["token"])
+        self.assertEqual(self.sync(), [], "told once")
+        self.assertIn("resync", self.types(self.node.received()), "and the node is asked for the whole state")
+        # A checkpoint is enough to make the cache current again: nothing was missed.
+        self.node.send("checkpoint", {})
+        self.assertEqual(self.types(self.sync()), ["cache_current"])
+        self.assertEqual(len(self.device.memories()), 1)
+
+    def test_a_checkpoint_a_day_keeps_a_quiet_cache_current(self):
+        self.pair(memories=[memory(M1, "goal.fitness", "Runs.")])
+        for _ in range(10):
+            self.clock += DAY
+            self.node.send("checkpoint", {})
+            self.assertEqual(self.sync(), [])
+        self.assertTrue(self.device.cache_current)
+        self.assertEqual(len(self.device.memories()), 1)
+        state = self.storage.load()
+        self.assertEqual(state["down_last"], state["acked"], "checkpoints are acknowledged like any other message")
+
+    def test_messages_that_are_only_buffered_do_not_keep_the_cache_current(self):
+        self.pair(memories=[memory(M1, "goal.fitness", "Runs.")])
+        last = self.storage.load()["down_last"]
+        self.clock += 6 * DAY
+        # The relay holds one message back and lets later ones through.
+        self.node.send("checkpoint", {}, seq=last + 2)
+        self.sync()
+        self.clock += 2 * DAY
+        self.node.send("checkpoint", {}, seq=last + 3)
+        self.device.sync()
+        self.assertFalse(self.device.cache_current)
+        self.assertEqual(self.device.memories(), [])
+
+    def test_a_sent_at_ahead_of_the_device_clock_counts_as_the_time_of_receipt(self):
+        self.pair()
+        ahead = self.clock
+        self.clock += 30 * DAY
+        late = self.node.message("upsert", {"memories": [memory(M1, "goal.fitness", "Runs.")]})
+        self.clock = ahead
+        self.node.to_device(late)
+        self.sync()
+        self.assertEqual(self.storage.load()["fresh_ms"], self.clock)
+        self.clock += 7 * DAY + MINUTE
+        self.assertFalse(self.device.cache_current)
+
+    def test_resends_after_an_hour_then_at_growing_intervals_at_least_daily_and_gives_up_after_30_days(self):
+        self.pair()
+        ref = self.device.propose([{"category": "goal.fitness", "content": "Wants to swim."}])
+        first = [m for m in self.node.received() if m["id"] == ref]
+        self.assertEqual(len(first), 1)
+        sent_after, start = [], self.clock
+        for hour in range(1, 5 * 24 + 1):
+            self.clock += HOUR
+            if hour % 24 == 0:
+                self.node.send("checkpoint", {})  # kept current, so that only the resend schedule is at work
+            self.device.sync()
+            for m in self.node.received():
+                if m["id"] == ref:
+                    self.assertEqual((m["seq"], m["sent_at"]), (first[0]["seq"], first[0]["sent_at"]), "the same message, not a new one")
+                    sent_after.append(round((self.clock - start) / HOUR))
+        self.assertEqual(sent_after, [1, 3, 7, 15, 31, 55, 79, 103], "after 1 hour, then 2, 4, 8, 16, and from there every 24")
+        self.clock += 26 * DAY
+        self.node.send("checkpoint", {})
+        result = self.device.sync()
+        self.assertEqual([e for e in result["events"] if e["type"] == "unanswered"], [{"type": "unanswered", "ref": ref}])
+        self.assertEqual([q for q in self.storage.load()["queue"] if q["id"] == ref], [])
+
+    def test_a_request_resent_under_a_new_node_key_keeps_its_id_and_its_sent_at(self):
+        self.pair()
+        ref = self.device.propose([{"category": "goal.fitness", "content": "Wants to swim."}])
+        first = [m for m in self.node.received() if m["id"] == ref][0]
+        self.clock += 3 * DAY
+        cert = self.node.new_keys()
+        self.node.to_device(cert)
+        self.device.sync()
+        again = [m for m in self.node.received() if m["id"] == ref]
+        self.assertEqual([(m["seq"], m["sent_at"]) for m in again], [(1, first["sent_at"])])
+
+    def test_on_unpaired_deletes_at_once_keeps_its_keys_until_the_product_has_deleted_acknowledges_then_deletes_keys_and_inbox(self):
+        self.pair(memories=[memory(M1, "goal.fitness", "Runs.")])
+        before = self.storage.load()
+        unpaired = self.node.send("unpaired", {}, seq=40)  # far out of order, and acted on all the same
+        result = self.device.sync()
+        self.assertEqual(result["events"], [{"type": "purge", "ids": "all", "reason": "unpaired"}, {"type": "unpaired"}])
+        self.assertEqual((self.device.status, self.device.device_id, self.device.memories()), ("unpaired", None, []))
+        waiting = self.storage.load()
+        self.assertEqual(waiting["cache"], {})
+        self.assertIsNotNone(waiting.get("keys"), "the keys are still there: the acknowledgement has to be signed")
+        self.assertEqual(self.node.received(), [], "nothing is acknowledged before the product has deleted its own copies")
+        with self.assertRaisesRegex(DeviceError, "not paired"):
+            self.device.propose([{"category": "goal.x", "content": "x"}])
+        self.assertEqual(len(self.device.sync()["events"]), 2, "syncing again changes nothing while the product has not confirmed")
+        self.relay.down = True
+        self.device.handled(result["token"])
+        self.relay.down = False
+        self.assertIsNotNone(self.storage.load().get("keys"), "the acknowledgement could not be sent yet")
+        self.device.sync()
+        acks = [m for m in self.node.received() if m["type"] == "ack"]
+        self.assertEqual([(m["from"], m["body"]) for m in acks], [(before["paired"]["device_id"], {"up_to": unpaired["seq"]})])
+        gone = self.storage.load()
+        self.assertEqual((gone.get("keys"), gone.get("inbox"), gone.get("paired"), gone.get("leaving")), (None, None, None, None))
+        self.assertNotIn(before["inbox"], self.relay.inboxes, "its inbox is deleted")
+        # It can pair again.
+        self.pair()
+
+    def test_refuses_a_certificate_that_replaces_one_node_key_alone(self):
+        self.pair()
+        cert = self.storage.load()["paired"]["cert"]
+        enc_pk, _ = crypto.new_encryption_key()
+        half = sign_object({**{k: v for k, v in cert.items() if k != "sig"}, "seq": cert["seq"] + 1, "node_enc_pk": crypto.b64u(enc_pk)}, self.node.identity_sk)
+        self.assertTrue(verify_node_cert(half))
+        self.node.to_device(half)
+        self.assertEqual(self.sync(), [])
+        self.assertEqual(self.storage.load()["paired"]["cert"]["seq"], cert["seq"])
+
+    def test_a_grant_with_no_end_may_say_so_with_null(self):
+        self.pair()
+        self.node.send("grant_update", {"grants": [{**READ_GOALS[0], "expires_at": None}], "purge": []})
+        self.node.send("upsert", {"memories": [memory(M1, "goal.fitness", "Runs.")]})
+        self.sync()
+        self.assertEqual(len(self.device.memories()), 1)
+
+    def test_a_confirmation_may_not_raise_the_ceiling_above_the_one_asked_for(self):
+        asked = [{"category": "place.*", "actions": ["read"], "max_sensitivity": "high"}, {"category": "goal.*", "actions": ["read"]}]
+
+        def within(category, ceiling=None):
+            return access_within([{"category": category, "actions": ["read"], **({"max_sensitivity": ceiling} if ceiling else {})}], asked)
+
+        self.assertEqual([within("place.home", "high"), within("place.home", "medium"), within("place.home", "restricted")], [True, True, False])
+        self.assertEqual([within("goal.fitness", "medium"), within("goal.fitness", "low"), within("goal.fitness", "high"), within("goal.fitness")], [True, True, False, True])
+        # And in a real pairing: a confirmation above the ceiling asked for is not accepted.
+        self.device.pair([{"category": "goal.*", "actions": ["read"]}], invitation=self.node.invite())
+        self.node.take_request()
+        self.node.confirm([{"category": "goal.*", "actions": ["read"], "max_sensitivity": "high"}])
+        self.assertEqual(self.sync(), [])
+        self.assertEqual(self.device.status, "waiting")
 
 
 if __name__ == "__main__":

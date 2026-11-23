@@ -2,9 +2,10 @@
 // adding agents and grants (6.2, 7.5), the pending and quarantine queues (9.6),
 // forgetting, history (3.6), export and import (chapter 10), and the audit log (6.7).
 import { resolve } from 'node:path';
-import { type BackupFile, type BackupHeader, buildArchive, checkArchive, encodeBackup, listBackupFiles, rotateBackups, writeBackupFile } from './backup.ts';
-import { b64u, blake2b, constantTimeEqual, fromB64u, passphraseKey, PWHASH_MEMLIMIT, PWHASH_OPSLIMIT, randomBytes, sodium, utf8 } from './crypto.ts';
-import { backupKeyOf, deriveIdentity, formatRecoveryKey, type Identity, type IdentitySecrets, parseRecoveryKey, publicIdentity } from './identity.ts';
+import { type BackupFile, type BackupHeader, backupOfNewerCertificate, buildArchive, checkArchive, encodeBackup, rotateBackups, signedBackups, writeBackupFile } from './backup.ts';
+import { type BackupCredential, credentialForExisting, issueCertificate, type LinkConfig, setupRelay } from './certificate.ts';
+import { b64u, blake2b, fromB64u, passphraseKey, PWHASH_MEMLIMIT, PWHASH_OPSLIMIT, randomBytes, sodium, utf8 } from './crypto.ts';
+import { formatRecoveryKey, type Identity, type LegacyIdentitySecrets, openLegacySecrets, openRecoveryKey, withRecoveryKey } from './identity.ts';
 import { ToolError } from './errors.ts';
 import { AGENT_ID_RE, MEMORY_ID_RE, newId } from './ids.ts';
 import { DEVICE_ID_RE } from './wire/types.ts';
@@ -45,7 +46,20 @@ export const RECOVERY_NOTICE = [
   'This is your recovery key. It is shown only this once.',
   'Write it down and keep it somewhere safe, away from this computer. Do not store it in a file here or send it to anyone.',
   'Anyone who has it can read your backups and take over your PAI identity. Without it, a backup cannot be restored.',
+  'This computer does not keep it. You will be asked for it when you restore a backup, change the relay, or replace this node\'s keys.',
 ].join('\n');
+/** What a node that has been replaced tells its owner (spec 2.2, 10.3). */
+export const MOVED_NOTICE = 'Your PAI has moved to another machine: the backup folder holds a backup written under a newer node certificate than this one\'s. This node has stopped. It serves no assistants and no devices, and writes no more backups. Use the PAI on the other machine. If you did not move it, restore your newest backup there with your recovery key.';
+
+/** Persisted once a node finds it has been replaced. It never goes back to serving. */
+export interface Replaced {
+  /** The `seq` of the newer certificate. */
+  seq: number;
+  own_seq: number;
+  /** The backup that showed it. */
+  file: string;
+  noticed_at: string;
+}
 /** What the manual-bridge screen must state (spec 2.7, 10.4). */
 export const BRIDGE_WARNING = 'A copy pasted into another assistant is outside PAI\'s control: grants, revocation and forgetting do not reach it.';
 
@@ -606,44 +620,131 @@ export class Owner {
 
   // ---- identity and the recovery key (spec 7.1, 7.2) ------------------------------
 
-  private secrets(): IdentitySecrets | undefined {
-    return this.store.getSecret<IdentitySecrets>('identity');
+  /** The user's identity on this node: public values only. Undefined if the node has not been set up. */
+  identity(): Identity | undefined {
+    const s = this.store.getSecret<Identity>('identity');
+    return s ? { user_id: s.user_id, fingerprint: s.fingerprint, identity_pk: s.identity_pk } : undefined;
   }
 
-  /** The user's identity on this node, or undefined if the node has no recovery key yet. */
-  identity(): Identity | undefined {
-    const s = this.secrets();
-    return s ? publicIdentity(s) : undefined;
+  /** The node's current certificate. Every node has one from setup (spec 7.2). */
+  certificate(): LinkConfig['cert'] | undefined {
+    return this.store.getSecret<LinkConfig>('link_config')?.cert;
   }
 
   /**
-   * Creates the user's identity: a fresh recovery key, and from it the
-   * identity key and the backup key. The node keeps the derived keys sealed
-   * in its store; the recovery key itself is returned once and not kept.
+   * Sets the node up (spec 7.2, "At setup"): a fresh recovery key, and at once
+   * the first node certificate for the chosen relay, with the node's keys and
+   * inbox, and the backup key of that certificate. The recovery key is
+   * returned once and not kept, and neither is anything else derived from it.
+   * The relay is `relay` if given, else PAI_DEFAULT_RELAY, else the default.
    */
-  setupRecovery(): { recoveryKey: string; identity: Identity } {
-    if (this.secrets()) throw new OwnerError('This node already has an identity and a recovery key. A recovery key is shown only once.');
+  setupRecovery(opts: { relay?: string; env?: NodeJS.ProcessEnv } = {}): { recoveryKey: string; identity: Identity } {
+    if (this.store.getSecret('identity')) throw new OwnerError('This node already has an identity and a recovery key. A recovery key is shown only once.');
+    const relay = setupRelay(opts.relay, opts.env);
     const bytes = randomBytes(20);
-    const secrets = deriveIdentity(bytes);
-    this.store.setSecret('identity', secrets);
-    const recoveryKey = formatRecoveryKey(bytes);
-    sodium.memzero(bytes);
-    this.node.audit(OWNER, 'owner.recovery.setup', [], 'ok', { user_id: secrets.user_id });
-    return { recoveryKey, identity: publicIdentity(secrets) };
-  }
-
-  /** Adopts an identity derived from a recovery key the owner entered. Used when restoring a backup. */
-  adoptIdentity(secrets: IdentitySecrets): void {
-    if (this.secrets()) throw new OwnerError('This node already has an identity.');
-    this.store.setSecret('identity', secrets);
+    const keys = openRecoveryKey(bytes);
+    try {
+      this.store.tx(() => {
+        const issued = issueCertificate(this.store, keys, { relay, nowMs: this.node.now(), newNodeKeys: true });
+        this.node.audit(OWNER, 'owner.recovery.setup', [], 'ok', { user_id: keys.identity.user_id, cert_seq: issued.cert.seq });
+      });
+      return { recoveryKey: formatRecoveryKey(bytes), identity: { ...keys.identity } };
+    } finally {
+      sodium.memzero(bytes);
+      keys.erase();
+    }
   }
 
   /** Lets the owner check that the recovery key they wrote down is the right one. Nothing is stored. */
   verifyRecoveryKey(text: string): boolean {
-    const mine = this.secrets();
+    const mine = this.identity();
     if (!mine) throw new OwnerError('This node has no recovery key yet. Run "pai-node recovery setup".');
-    const theirs = deriveIdentity(parseRecoveryKey(text));
-    return constantTimeEqual(fromB64u(theirs.identity_seed), fromB64u(mine.identity_seed));
+    // The node keeps only the identity public key, so that is what the typed key is checked against.
+    return withRecoveryKey(text, (keys) => keys.identity.identity_pk === mine.identity_pk);
+  }
+
+  /**
+   * For a home created before protocol commit 4a2acec, which kept the identity
+   * seed and the backup root sealed in its store. On the first start with this
+   * version the node uses them one last time, for what the owner would
+   * otherwise have to enter the recovery key for, and erases them:
+   *
+   *   - a home that never chose a relay gets its first certificate now, as a
+   *     new node gets one at setup;
+   *   - a home that has a certificate keeps it, and gets the backup key and
+   *     `seq_sig` of that certificate.
+   *
+   * Returns true if anything was migrated.
+   */
+  migrateStoredIdentity(env: NodeJS.ProcessEnv = process.env): boolean {
+    const stored = this.store.getSecret<Partial<LegacyIdentitySecrets>>('identity');
+    const legacy = stored !== undefined && (stored.identity_seed !== undefined || stored.backup_key !== undefined);
+    if (!legacy) {
+      // An earlier attempt erased the secret but could not empty the write-ahead log: try again.
+      if (this.store.getSecret<boolean>('erase_pending') && this.store.flush()) this.store.deleteSecret('erase_pending');
+      return false;
+    }
+    if (typeof stored.identity_seed !== 'string' || typeof stored.backup_key !== 'string') throw new OwnerError('The stored identity of this node is incomplete. Restore a backup with your recovery key.');
+    const keys = openLegacySecrets(stored as LegacyIdentitySecrets);
+    try {
+      this.store.tx(() => {
+        const existing = this.store.getSecret<LinkConfig>('link_config');
+        const cert = existing
+          ? (credentialForExisting(this.store, keys, existing.cert), existing.cert)
+          : issueCertificate(this.store, keys, { relay: setupRelay(undefined, env), nowMs: this.node.now(), newNodeKeys: true }).cert;
+        // From here on the store holds the public identity only.
+        this.store.setSecret('identity', keys.identity);
+        this.store.deleteSecret('link_cert_base');
+        this.store.setSecret('erase_pending', true);
+        this.store.markBackupDue();
+        this.node.audit(OWNER, 'owner.identity.migrate', [], 'ok', { cert_seq: cert.seq, issued: !existing });
+      });
+    } finally {
+      keys.erase();
+    }
+    if (this.store.flush()) this.store.deleteSecret('erase_pending');
+    return true;
+  }
+
+  // ---- a node that has been replaced (spec 2.2, 10.3 "Only one node writes") ---------
+
+  /** Set once this node found a backup under a newer certificate than its own. */
+  replaced(): Replaced | undefined {
+    return this.store.getSecret<Replaced>('replaced');
+  }
+
+  /**
+   * Reads the headers in `dir` (default: the backup folder) that carry this
+   * node's fingerprint and a valid `seq_sig`. If one names a higher `seq`
+   * than this node's certificate, another node has replaced this one: the
+   * fact is stored, and from then on the node serves nobody and writes no
+   * backups. A folder that cannot be read right now changes nothing.
+   */
+  checkReplaced(dir: string | undefined = this.backupDir()): Replaced | undefined {
+    const known = this.replaced();
+    if (known) return known;
+    const identity = this.identity();
+    const cert = this.certificate();
+    if (!dir || !identity || !cert) return undefined;
+    let newer: BackupFile | undefined;
+    try {
+      newer = backupOfNewerCertificate(dir, identity, cert.seq);
+    } catch {
+      return undefined;
+    }
+    if (!newer) return undefined;
+    return this.store.tx(() => {
+      const again = this.replaced();
+      if (again) return again;
+      // Another process of this same node may have issued a new certificate, and written its first backup,
+      // while the folder was being read. That backup is this node's own: compare with the certificate as it is now.
+      const current = this.certificate();
+      if (!current || newer.header.seq <= current.seq) return undefined;
+      const replaced: Replaced = { seq: newer.header.seq, own_seq: cert.seq, file: newer.path, noticed_at: this.nowIso() };
+      this.store.setSecret('replaced', replaced);
+      this.node.audit('node', 'node.replaced', [], 'stopped', { seq: replaced.seq, own_seq: replaced.own_seq });
+      return replaced;
+    });
   }
 
   // ---- backups (spec 7.2, 10.3) -----------------------------------------------------
@@ -665,46 +766,93 @@ export class Owner {
     return ms === undefined ? undefined : timestamp(ms);
   }
 
+  /** This identity's backups in the folder, oldest first. Files whose header the identity did not sign are left out. */
   backups(): BackupFile[] {
     const dir = this.backupDir();
-    const fp = this.secrets()?.fingerprint;
-    return dir ? listBackupFiles(dir).filter((f) => f.header.fp === fp) : [];
+    const identity = this.identity();
+    return dir && identity ? signedBackups(dir, identity) : [];
+  }
+
+  /** Whether a change is waiting that a backup must hold within 10 minutes (spec 10.3). */
+  backupPending(): boolean {
+    return this.store.backupChanges() !== this.store.backupSaved();
   }
 
   /**
    * Writes one encrypted backup to the owner's folder, then deletes this
    * identity's backups older than 30 days, so forgotten content does not
    * outlive that in any backup (spec 3.5).
+   *
+   * Before writing, the folder is checked for a backup under a newer
+   * certificate (spec 10.3, "Only one node writes"). If there is one, this
+   * node has been replaced: it stops, and nothing is written.
    */
-  backupNow(opts: { dir?: string; keepDays?: number } = {}): { path: string; header: BackupHeader; memories: number; deleted: string[] } {
-    const secrets = this.secrets();
-    if (!secrets) throw new OwnerError('This node has no recovery key yet, so it cannot encrypt a backup. Run "pai-node recovery setup".');
+  backupNow(opts: { dir?: string; keepDays?: number; becomesFolder?: boolean } = {}): { path: string; header: BackupHeader; memories: number; deleted: string[] } {
+    const identity = this.identity();
+    const credential = this.store.getSecret<BackupCredential>('backup_credential');
+    const cert = this.certificate();
+    if (!identity || !credential || !cert) throw new OwnerError('This node has no recovery key yet, so it cannot encrypt a backup. Run "pai-node recovery setup".');
     const dir = opts.dir ? resolve(opts.dir) : this.backupDir();
     if (!dir) throw new OwnerError('No backup folder is set. Run "pai-node backup set-folder DIR".');
+    if (this.checkReplaced(dir) || (opts.dir && this.checkReplaced())) throw new OwnerError(MOVED_NOTICE);
+    // The backup key belongs to exactly one certificate. Writing under any other would make a file no restore could open.
+    if (credential.seq !== cert.seq) throw new OwnerError('The backup key of this node does not belong to its certificate. Enter your recovery key to issue a new one: pai-node node rotate-keys.');
     const now = this.node.now();
     const createdAt = timestamp(now);
-    const header: BackupHeader = { format: 'pai-backup', v: PROTOCOL_VERSION, fp: secrets.fingerprint, created_at: createdAt };
+    const header: BackupHeader = { format: 'pai-backup', v: PROTOCOL_VERSION, fp: identity.fingerprint, seq: credential.seq, seq_sig: credential.seq_sig, created_at: createdAt };
     // One consistent snapshot, checked against the protocol's schemas before it is written:
     // a backup that could not be restored must fail now, not on the day it is needed.
-    const archive = this.store.tx(() => buildArchive(this.store, publicIdentity(secrets), createdAt));
+    // The change counter is read in the same snapshot, so a change made while the file is being
+    // written still counts as not backed up.
+    const { archive, changes } = this.store.tx(() => ({ archive: buildArchive(this.store, identity, createdAt), changes: this.store.backupChanges() }));
     checkArchive(archive);
-    const key = backupKeyOf(secrets);
-    const bytes = encodeBackup(header, archive, key);
-    sodium.memzero(key);
+    const key = fromB64u(credential.key);
+    let bytes: Uint8Array;
+    try {
+      bytes = encodeBackup(header, archive, key);
+    } finally {
+      sodium.memzero(key);
+    }
     const path = writeBackupFile(dir, createdAt, bytes);
-    const deleted = rotateBackups(dir, secrets.fingerprint, now, Math.min(30, Math.max(1, opts.keepDays ?? 30)));
-    if (!opts.dir) this.store.setSetting('last_backup_ms', now);
+    const deleted = rotateBackups(dir, identity, cert.seq, now, Math.min(30, Math.max(1, opts.keepDays ?? 30)));
+    // A backup written somewhere else (`backup now --out`) leaves the owner's folder as far behind as it was.
+    // `becomesFolder`: the caller is about to make `dir` the backup folder, having tried it out with this backup.
+    if (!opts.dir || opts.becomesFolder || resolve(opts.dir) === this.backupDir()) {
+      this.store.tx(() => {
+        this.store.setSetting('last_backup_ms', now);
+        this.store.setBackupSaved(changes);
+      });
+    }
     this.node.audit(OWNER, 'owner.backup', [], 'ok', { memories: archive.memories.length, bytes: bytes.length, rotated_out: deleted.length });
     return { path, header, memories: archive.memories.length, deleted };
   }
 
-  /** Writes a backup if a folder is set and none was written in the past day. The server calls this. */
+  /**
+   * Writes a backup to the owner's folder if one is due: a change is waiting
+   * that a restore must not lose (spec 10.3), or none was written in the past
+   * day. Every process that keeps the node open calls this once a minute, and
+   * every command calls it before it ends, so the 10 minutes hold whichever
+   * process made the change. If the folder cannot be written, the mark stays
+   * and the next call tries again.
+   */
   backupIfDue(): boolean {
-    if (!this.secrets() || !this.backupDir()) return false;
+    if (!this.identity() || !this.backupDir() || this.replaced()) return false;
     const last = this.store.getSetting<number>('last_backup_ms') ?? 0;
-    if (this.node.now() - last < DAY) return false;
+    if (!this.backupPending() && this.node.now() - last < DAY) return false;
+    if (this.checkReplaced()) return false;
     this.backupNow();
     return true;
+  }
+
+  /**
+   * What every process that keeps the node open does when it opens it and
+   * once a minute after: check whether the node has been replaced, and if not,
+   * the daily housekeeping and any backup that is due.
+   */
+  housekeeping(): void {
+    if (this.checkReplaced()) return;
+    this.sweepIfDue();
+    this.backupIfDue();
   }
 
   // ---- audit log and housekeeping ------------------------------------------------

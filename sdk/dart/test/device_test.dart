@@ -730,7 +730,7 @@ void main() {
       ];
       await b.device.pair([
         {'category': 'goal.*', 'actions': ['read']},
-        {'category': 'health.*', 'actions': ['read']},
+        {'category': 'health.*', 'actions': ['read'], 'max_sensitivity': 'restricted'},
       ], invitation: b.node.invite());
       b.node.takeRequest();
       b.node.confirm(grants);
@@ -745,6 +745,187 @@ void main() {
       expect(text, isNot(contains('six hours')));
       expect(b.device.context(categories: ['health.*']), contains('six hours'));
       expect(ids(b.device.search('sleeps')), [m2]);
+    });
+  });
+
+  // The rules protocol commit 4a2acec added: freshness and checkpoint, the resend schedule, unpaired with
+  // its acknowledgement, ceilings. A port of the Python class Protocol4a2acec.
+  group('protocol 4a2acec', () {
+    test('stops using its cache 7 days after the last message processed in order and says so', () async {
+      await b.pair(memories: [memory(m1, 'goal.fitness', 'Runs.')]);
+      b.clock += 7 * day - minute;
+      expect(b.device.cacheCurrent, isTrue);
+      expect(b.device.memories(), hasLength(1));
+      b.clock += 2 * minute;
+      // Without any call to the relay: the rule holds at the moment of reading.
+      expect(b.device.cacheCurrent, isFalse);
+      expect(b.device.memories(), isEmpty);
+      expect(b.device.search('runs'), isEmpty);
+      expect(b.device.context(), isNot(contains('Runs.')));
+      b.relay.down = true;
+      final blind = await b.device.sync();
+      b.relay.down = false;
+      expect(types(blind.events), ['cache_stale'], reason: 'the product is told, even with the relay out of reach');
+      await b.device.handled(blind.token);
+      expect(await b.sync(), isEmpty, reason: 'told once');
+      expect(types(b.node.received()), contains('resync'), reason: 'and the node is asked for the whole state');
+      // A checkpoint is enough to make the cache current again: nothing was missed.
+      b.node.send('checkpoint', {});
+      expect(types(await b.sync()), ['cache_current']);
+      expect(b.device.memories(), hasLength(1));
+    });
+
+    test('a checkpoint a day keeps a quiet cache current', () async {
+      await b.pair(memories: [memory(m1, 'goal.fitness', 'Runs.')]);
+      for (var i = 0; i < 10; i++) {
+        b.clock += day;
+        b.node.send('checkpoint', {});
+        expect(await b.sync(), isEmpty);
+      }
+      expect(b.device.cacheCurrent, isTrue);
+      expect(b.device.memories(), hasLength(1));
+      final state = await b.stored();
+      expect(state['down_last'], state['acked'], reason: 'checkpoints are acknowledged like any other message');
+    });
+
+    test('messages that are only buffered do not keep the cache current', () async {
+      await b.pair(memories: [memory(m1, 'goal.fitness', 'Runs.')]);
+      final last = (await b.stored())['down_last'] as int;
+      b.clock += 6 * day;
+      // The relay holds one message back and lets later ones through.
+      b.node.send('checkpoint', {}, seq: last + 2);
+      await b.sync();
+      b.clock += 2 * day;
+      b.node.send('checkpoint', {}, seq: last + 3);
+      await b.device.sync();
+      expect(b.device.cacheCurrent, isFalse);
+      expect(b.device.memories(), isEmpty);
+    });
+
+    test('a sent_at ahead of the device clock counts as the time of receipt', () async {
+      await b.pair();
+      final ahead = b.clock;
+      b.clock += 30 * day;
+      final late = b.node.message('upsert', {'memories': [memory(m1, 'goal.fitness', 'Runs.')]});
+      b.clock = ahead;
+      b.node.toDevice(late);
+      await b.sync();
+      expect((await b.stored())['fresh_ms'], b.clock);
+      b.clock += 7 * day + minute;
+      expect(b.device.cacheCurrent, isFalse);
+    });
+
+    test('resends after an hour then at growing intervals at least daily and gives up after 30 days', () async {
+      await b.pair();
+      final ref = await b.device.propose([{'category': 'goal.fitness', 'content': 'Wants to swim.'}]);
+      final first = [for (final m in b.node.received()) if (m['id'] == ref) m];
+      expect(first, hasLength(1));
+      final sentAfter = <int>[];
+      final start = b.clock;
+      for (var h = 1; h <= 5 * 24; h++) {
+        b.clock += hour;
+        if (h % 24 == 0) b.node.send('checkpoint', {}); // kept current, so that only the resend schedule is at work
+        await b.device.sync();
+        for (final m in b.node.received()) {
+          if (m['id'] == ref) {
+            expect([m['seq'], m['sent_at']], [first[0]['seq'], first[0]['sent_at']], reason: 'the same message, not a new one');
+            sentAfter.add(((b.clock - start) / hour).round());
+          }
+        }
+      }
+      expect(sentAfter, [1, 3, 7, 15, 31, 55, 79, 103], reason: 'after 1 hour, then 2, 4, 8, 16, and from there every 24');
+      b.clock += 26 * day;
+      b.node.send('checkpoint', {});
+      final result = await b.device.sync();
+      expect([for (final e in result.events) if (e['type'] == 'unanswered') e], [
+        {'type': 'unanswered', 'ref': ref},
+      ]);
+      expect([for (final q in (await b.stored())['queue'] as List) if ((q as Map)['id'] == ref) q], isEmpty);
+    });
+
+    test('a request resent under a new node key keeps its id and its sent_at', () async {
+      await b.pair();
+      final ref = await b.device.propose([{'category': 'goal.fitness', 'content': 'Wants to swim.'}]);
+      final first = [for (final m in b.node.received()) if (m['id'] == ref) m][0];
+      b.clock += 3 * day;
+      final cert = b.node.newKeys();
+      b.node.toDevice(cert);
+      await b.device.sync();
+      final again = [for (final m in b.node.received()) if (m['id'] == ref) m];
+      expect([for (final m in again) [m['seq'], m['sent_at']]], [
+        [1, first['sent_at']],
+      ]);
+    });
+
+    test('on unpaired deletes at once keeps its keys until the product has deleted acknowledges then deletes keys and inbox', () async {
+      await b.pair(memories: [memory(m1, 'goal.fitness', 'Runs.')]);
+      final before = await b.stored();
+      final unpaired = b.node.send('unpaired', {}, seq: 40); // far out of order, and acted on all the same
+      final result = await b.device.sync();
+      expect(result.events, [
+        {'type': 'purge', 'ids': 'all', 'reason': 'unpaired'},
+        {'type': 'unpaired'},
+      ]);
+      expect([b.device.status, b.device.deviceId, b.device.memories()], ['unpaired', null, <Json>[]]);
+      final waiting = await b.stored();
+      expect(waiting['cache'], isEmpty);
+      expect(waiting['keys'], isNotNull, reason: 'the keys are still there: the acknowledgement has to be signed');
+      expect(b.node.received(), isEmpty, reason: 'nothing is acknowledged before the product has deleted its own copies');
+      await expectLater(b.device.propose([{'category': 'goal.x', 'content': 'x'}]), deviceError('not paired'));
+      expect((await b.device.sync()).events, hasLength(2), reason: 'syncing again changes nothing while the product has not confirmed');
+      b.relay.down = true;
+      await b.device.handled(result.token);
+      b.relay.down = false;
+      expect((await b.stored())['keys'], isNotNull, reason: 'the acknowledgement could not be sent yet');
+      await b.device.sync();
+      final acks = b.acks();
+      expect([for (final m in acks) [m['from'], m['body']]], [
+        [(before['paired'] as Map)['device_id'], {'up_to': unpaired['seq']}],
+      ]);
+      final gone = await b.stored();
+      expect([gone['keys'], gone['inbox'], gone['paired'], gone['leaving']], [null, null, null, null]);
+      expect(b.relay.inboxes.containsKey(before['inbox']), isFalse, reason: 'its inbox is deleted');
+      // It can pair again.
+      await b.pair();
+    });
+
+    test('refuses a certificate that replaces one node key alone', () async {
+      await b.pair();
+      final cert = ((await b.stored())['paired'] as Map)['cert'] as Json;
+      final encPk = newEncryptionKey().publicKey;
+      final half = signObject({...without(cert, 'sig'), 'seq': (cert['seq'] as int) + 1, 'node_enc_pk': b64u(encPk)}, b.node.identitySk);
+      expect(verifyNodeCert(half), isTrue);
+      b.node.toDevice(half);
+      expect(await b.sync(), isEmpty);
+      expect((((await b.stored())['paired'] as Map)['cert'] as Map)['seq'], cert['seq']);
+    });
+
+    test('a grant with no end may say so with null', () async {
+      await b.pair();
+      b.node.send('grant_update', {'grants': [{...readGoals[0], 'expires_at': null}], 'purge': <String>[]});
+      b.node.send('upsert', {'memories': [memory(m1, 'goal.fitness', 'Runs.')]});
+      await b.sync();
+      expect(b.device.memories(), hasLength(1));
+    });
+
+    test('a confirmation may not raise the ceiling above the one asked for', () async {
+      final asked = <Json>[
+        {'category': 'place.*', 'actions': ['read'], 'max_sensitivity': 'high'},
+        {'category': 'goal.*', 'actions': ['read']},
+      ];
+      bool within(String category, [String? ceiling]) => accessWithin([
+            {'category': category, 'actions': ['read'], if (ceiling != null) 'max_sensitivity': ceiling},
+          ], asked);
+      expect([within('place.home', 'high'), within('place.home', 'medium'), within('place.home', 'restricted')], [true, true, false]);
+      expect([within('goal.fitness', 'medium'), within('goal.fitness', 'low'), within('goal.fitness', 'high'), within('goal.fitness')], [true, true, false, true]);
+      // And in a real pairing: a confirmation above the ceiling asked for is not accepted.
+      await b.device.pair([
+        {'category': 'goal.*', 'actions': ['read']},
+      ], invitation: b.node.invite());
+      b.node.takeRequest();
+      b.node.confirm([{'category': 'goal.*', 'actions': ['read'], 'max_sensitivity': 'high'}]);
+      expect(await b.sync(), isEmpty);
+      expect(b.device.status, 'waiting');
     });
   });
 }

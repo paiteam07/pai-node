@@ -61,7 +61,7 @@ describe('link: what devices receive (spec 8.6)', () => {
     assert.equal(stored.status, 'accepted');
     const wide = await b.pair(READ_ALL);
     assert.ok(!wide.device.memories().some((m) => m.category.startsWith('health')));
-    const band = await b.pair([{ category: 'health.sleep', actions: ['read'] }], { grants: [{ category: 'health.sleep', actions: ['read'], max_sensitivity: 'restricted' }] });
+    const band = await b.pair([{ category: 'health.sleep', actions: ['read'], max_sensitivity: 'restricted' }], { grants: [{ category: 'health.sleep', actions: ['read'], max_sensitivity: 'restricted' }] });
     assert.deepEqual(band.device.memories().map((m) => m.content), ['Sleeps about six hours.']);
     // The prompt text leaves restricted memories out unless a filter names them.
     assert.ok(!band.device.context().includes('six hours'));

@@ -42,16 +42,16 @@ try {
   say(`   listening on 127.0.0.1:${port}, addressed as ${RELAY_URL}`);
 
   step(2, 'A home node is created in a throwaway folder, and told which relay to use.');
-  node = initNode(join(dir, 'home'), 'file');
+  // The relay is chosen at setup: the node's first certificate names it (spec 7.2). Changing it later needs the recovery key.
+  node = initNode(join(dir, 'home'), 'file', process.env, { relay: RELAY_URL });
   const link = new Link(node.owner);
-  link.enable(RELAY_URL);
   worker = new LinkWorker(link, node.node, { devMap, pollEveryMs: 0 });
   const pass = async () => {
     const report = await worker.tick();
     if (report.problem) throw new Error(`the link worker reported: ${report.problem}`);
   };
   await pass();
-  check(link.config().cert.seq === 1, 'the identity key signed a node certificate');
+  check(link.config().cert.seq > 0, 'the identity key signed a node certificate, and was not kept');
 
   step(3, 'Class A: an AI app on this computer (think Codex or Claude) connects over local MCP.');
   const added = node.owner.addAgent('Codex', [{ category: '*', actions: ['read', 'propose'] }]);

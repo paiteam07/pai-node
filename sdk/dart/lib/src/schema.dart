@@ -23,7 +23,7 @@ class WireFormatError implements Exception {
 }
 
 /// The deepest nesting accepted in an inbox object. Real ones are a handful of levels deep.
-const int maxDepth = 64;
+const int maxDepth = 32;
 
 // ---- JSON as the reference implementation reads it ---------------------------------------
 

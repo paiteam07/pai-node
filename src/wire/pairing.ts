@@ -5,7 +5,7 @@ import { fingerprintOf } from '../identity.ts';
 import { base32Encode, normalizeTyped, randomBase32 } from './base32.ts';
 import { matches, parseAs, WireFormatError } from './schema.ts';
 import { coveredBytes, publicKeyFrom, signBytes, signObject, usableEncryptionKey, verifyBytes, verifyObject } from './signed.ts';
-import { filterCovers } from '../taxonomy.ts';
+import { filterCovers, rank, type Sensitivity } from '../taxonomy.ts';
 import { type GrantedAccess, type NodeCert, type PairConfirm, type PairDecline, type PairInvite, type PairRequest, type RequestedAccess, WIRE_VERSION } from './types.ts';
 
 export const INVITE_LIFETIME_MS = 10 * 60 * 1000;
@@ -167,8 +167,11 @@ export function openDrop(body: Uint8Array, derived: CodeDerived, nowMs: number):
  * approves all, some or none of a request (spec 6.4), never more. A device
  * refuses a confirmation that goes beyond what it asked for (SPEC-QUESTIONS H7).
  */
-export function accessWithin(granted: { category: string; actions: string[] }[], requested: RequestedAccess[]): boolean {
-  return granted.every((g) => g.actions.every((action) => requested.some((r) => (r.actions as string[]).includes(action) && filterCovers(r.category, g.category))));
+export function accessWithin(granted: { category: string; actions: string[]; max_sensitivity?: string }[], requested: RequestedAccess[]): boolean {
+  // "More" is a category or an action that was not requested, or a ceiling above the requested one
+  // (spec 7.4). An expiry or an auto-accept level never counts.
+  return granted.every((g) => g.actions.every((action) => requested.some((r) => (r.actions as string[]).includes(action) && filterCovers(r.category, g.category)
+    && rank((g.max_sensitivity ?? 'medium') as Sensitivity) <= rank(r.max_sensitivity ?? 'medium'))));
 }
 
 // ---- request, confirmation, decline (spec 7.4) -------------------------------------

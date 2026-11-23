@@ -191,7 +191,43 @@ export class Store {
       throw err;
     } finally {
       this.txDepth = 0;
+      this.backupMarked = false;
     }
+  }
+
+  // ---- changes a restore must not lose (spec 10.3) ---------------------------
+
+  private backupMarked = false;
+
+  /**
+   * Records that something changed which a backup must hold within 10 minutes
+   * (spec 10.3): a forgotten memory, a grant, a principal, a new certificate.
+   * It is a counter in the store, written in the same transaction as the
+   * change, so whichever process runs next sees it and writes the backup. A
+   * timer inside the process that made the change would die with it.
+   */
+  markBackupDue(): void {
+    // Once per transaction is enough: the counter only has to differ from the one the last backup recorded.
+    if (this.txDepth > 0 && this.backupMarked) return;
+    this.tx(() => {
+      this.setSecret('backup_changes', this.backupChanges() + 1);
+      this.backupMarked = true;
+    });
+    if (this.txDepth === 0) this.backupMarked = false;
+  }
+
+  /** How many times markBackupDue has counted a change. A backup is due while this differs from `backupSaved()`. */
+  backupChanges(): number {
+    return this.getSecret<number>('backup_changes') ?? 0;
+  }
+
+  /** The value of `backupChanges()` that the newest backup in the owner's folder holds. */
+  backupSaved(): number {
+    return this.getSecret<number>('backup_saved') ?? 0;
+  }
+
+  setBackupSaved(changes: number): void {
+    this.setSecret('backup_saved', changes);
   }
 
   /** Seals a value under the store key, bound to `aad`. For records kept in tables this class does not model itself. */
@@ -207,6 +243,15 @@ export class Store {
   linkStreams<T>(): { device: string; state: T }[] {
     const rows = this.db.prepare('SELECT device, sealed FROM link_streams ORDER BY device').all() as { device: string; sealed: Uint8Array }[];
     return rows.map((r) => ({ device: r.device, state: open<T>(this.keys.record, `link_streams:${r.device}`, r.sealed) }));
+  }
+
+  /**
+   * The results the node sent each device, by the id of the uplink message they
+   * answer, for backups (spec 10.3, `answered`). The link owns the table.
+   */
+  linkAnswered(sinceMs: number): { device: string; ref: string; at_ms: number; results: Record<string, unknown>[] }[] {
+    const rows = this.db.prepare('SELECT device, ref, at_ms, sealed FROM link_results WHERE at_ms >= ? ORDER BY device, at_ms, ref').all(sinceMs) as { device: string; ref: string; at_ms: number; sealed: Uint8Array }[];
+    return rows.map((r) => ({ device: r.device, ref: r.ref, at_ms: r.at_ms, results: open<Record<string, unknown>[]>(this.keys.record, `link_results:${r.device}:${r.ref}`, r.sealed) }));
   }
 
   /** How many paired devices were sent any of these memories and have not yet been told to delete them. */
@@ -239,7 +284,12 @@ export class Store {
     return Object.fromEntries(rows.map((r) => [r.key.slice('setting:'.length), open(this.keys.record, `meta:${r.key}`, r.value)]));
   }
 
-  /** Node secrets (the identity seed and the backup key). Sealed like everything else; never part of a backup. */
+  /**
+   * What the node keeps for itself and never puts in a backup: its own keys,
+   * the backup key of its current certificate, and state that describes this
+   * machine. Sealed like everything else. Nothing derived from the recovery
+   * key is kept here except that one backup key (spec 7.2).
+   */
   getSecret<T>(name: string): T | undefined {
     const row = this.db.prepare('SELECT value FROM meta WHERE key = ?').get(`secret:${name}`) as { value: Uint8Array } | undefined;
     return row ? open<T>(this.keys.record, `meta:secret:${name}`, row.value) : undefined;
@@ -248,6 +298,26 @@ export class Store {
   setSecret(name: string, value: unknown): void {
     this.db.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value')
       .run(`secret:${name}`, seal(this.keys.record, `meta:secret:${name}`, value));
+  }
+
+  deleteSecret(name: string): void {
+    this.db.prepare('DELETE FROM meta WHERE key = ?').run(`secret:${name}`);
+  }
+
+  /**
+   * Moves everything out of the write-ahead log and empties it. Called after
+   * a secret was erased, so that the old sealed copy is not left in the log.
+   * (secure_delete already overwrites the freed space in the database file.)
+   * Returns false if another process had the database busy; the log is then
+   * emptied the next time any process checkpoints.
+   */
+  flush(): boolean {
+    try {
+      const row = this.db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get() as { busy: number } | undefined;
+      return row?.busy === 0;
+    } catch {
+      return false;
+    }
   }
 
   // ---- principals ---------------------------------------------------------
@@ -264,7 +334,13 @@ export class Store {
 
   /** Writes a principal. `keyHash` sets or (with null) removes the client key hash; leave it out to keep the current one. */
   putPrincipal(p: Principal, keyHash?: Uint8Array | null): void {
+    this.tx(() => this.writePrincipal(p, keyHash));
+  }
+
+  private writePrincipal(p: Principal, keyHash?: Uint8Array | null): void {
     this.generation++;
+    // A principal that is added or changed must reach a backup soon (spec 10.3).
+    this.markBackupDue();
     const { id, has_key: _hasKey, ...rest } = p;
     const hash = keyHash !== undefined ? keyHash : ((this.db.prepare('SELECT key_hash FROM principals WHERE id = ?').get(id) as { key_hash: Uint8Array | null } | undefined)?.key_hash ?? null);
     const sealed = seal(this.keys.record, `principals:${id}`, { ...rest, key_hash: hash === null ? null : b64u(hash) });
@@ -293,20 +369,28 @@ export class Store {
 
   deletePrincipal(id: string): void {
     this.generation++;
-    this.db.prepare('DELETE FROM grants WHERE principal = ?').run(id);
-    this.db.prepare('DELETE FROM principals WHERE id = ?').run(id);
-    // Everything the link kept for a device goes with it. Envelopes already in the outbox stay: they are how it is told.
-    for (const table of ['link_streams', 'link_sent', 'link_tombstones', 'link_results', 'link_buffer']) {
-      this.db.prepare(`DELETE FROM ${table} WHERE device = ?`).run(id);
-    }
+    this.tx(() => {
+      this.db.prepare('DELETE FROM grants WHERE principal = ?').run(id);
+      this.db.prepare('DELETE FROM principals WHERE id = ?').run(id);
+      // Everything the link kept for a device goes with it. Envelopes already in the outbox stay: they are how it is told.
+      for (const table of ['link_streams', 'link_sent', 'link_tombstones', 'link_results', 'link_buffer']) {
+        this.db.prepare(`DELETE FROM ${table} WHERE device = ?`).run(id);
+      }
+      // A removed or unpaired principal must not come back with a restore (spec 10.3).
+      this.markBackupDue();
+    });
   }
 
   // ---- grants -------------------------------------------------------------
 
   putGrant(g: Grant): void {
     this.generation++;
-    this.db.prepare('INSERT INTO grants (id, principal, sealed) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET sealed = excluded.sealed')
-      .run(g.id, g.principal, seal(this.keys.record, `grants:${g.id}`, g));
+    this.tx(() => {
+      this.db.prepare('INSERT INTO grants (id, principal, sealed) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET sealed = excluded.sealed')
+        .run(g.id, g.principal, seal(this.keys.record, `grants:${g.id}`, g));
+      // A grant that is created or changed must reach a backup soon (spec 10.3).
+      this.markBackupDue();
+    });
   }
 
   private grantFromRow(row: { id: string; principal: string; sealed: Uint8Array }): Grant {
@@ -330,7 +414,12 @@ export class Store {
 
   deleteGrant(id: string): boolean {
     this.generation++;
-    return this.db.prepare('DELETE FROM grants WHERE id = ?').run(id).changes > 0;
+    return this.tx(() => {
+      const deleted = this.db.prepare('DELETE FROM grants WHERE id = ?').run(id).changes > 0;
+      // A revoked grant must not come back with a restore (spec 10.3).
+      if (deleted) this.markBackupDue();
+      return deleted;
+    });
   }
 
   // ---- memories -----------------------------------------------------------
@@ -365,8 +454,12 @@ export class Store {
   /** Replaces a memory with its tombstone: every caller-supplied field is erased (spec 3.5). */
   putTombstone(t: Tombstone, lineage: string): void {
     this.generation++;
-    this.db.prepare('UPDATE memories SET status = ?, source_id = NULL, slot_idx = NULL, updated_at_ms = ?, sealed = ?, lineage = ? WHERE id = ?')
-      .run('forgotten', Date.parse(t.updated_at), seal(this.keys.record, `memories:${t.id}`, { tombstone: t, lineage }), lineage, t.id);
+    this.tx(() => {
+      this.db.prepare('UPDATE memories SET status = ?, source_id = NULL, slot_idx = NULL, updated_at_ms = ?, sealed = ?, lineage = ? WHERE id = ?')
+        .run('forgotten', Date.parse(t.updated_at), seal(this.keys.record, `memories:${t.id}`, { tombstone: t, lineage }), lineage, t.id);
+      // A forgotten memory must be gone from the newest backup soon (spec 10.3).
+      this.markBackupDue();
+    });
   }
 
   /** Inserts a tombstone that has no live row here yet. Used when restoring a backup. */

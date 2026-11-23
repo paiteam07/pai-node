@@ -9,11 +9,11 @@ export function newMessageId(nowMs: number): string {
 }
 
 export function buildMessage<B extends Record<string, unknown>>(
-  fields: { type: StreamType; from: string; to: string; seq: number; body: B; id?: string },
+  fields: { type: StreamType; from: string; to: string; seq: number; body: B; id?: string; sentAt?: string },
   signSk: Uint8Array,
   nowMs: number,
 ): StreamMessage<B> {
-  const unsigned = { type: fields.type, v: WIRE_VERSION, from: fields.from, to: fields.to, id: fields.id ?? newMessageId(nowMs), seq: fields.seq, sent_at: timestamp(nowMs), body: fields.body };
+  const unsigned = { type: fields.type, v: WIRE_VERSION, from: fields.from, to: fields.to, id: fields.id ?? newMessageId(nowMs), seq: fields.seq, sent_at: fields.sentAt ?? timestamp(nowMs), body: fields.body };
   return signObject(unsigned, signSk) as StreamMessage<B>;
 }
 

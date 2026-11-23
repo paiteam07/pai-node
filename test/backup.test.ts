@@ -6,10 +6,13 @@ import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { initNode, openNode, restoreNode } from '../src/app.ts';
 import { type BackupArchive, BackupError, decodeBackup, readBackupHeader } from '../src/backup.ts';
+import { DEFAULT_RELAY } from '../src/certificate.ts';
 import { b64u, blake2b, fromB64u, sodium } from '../src/crypto.ts';
-import { base32, deriveIdentity, formatRecoveryKey, generateRecoveryKey, parseRecoveryKey, RecoveryKeyError } from '../src/identity.ts';
+import { backupKeyFor, base32, deriveIdentity, formatRecoveryKey, generateRecoveryKey, parseRecoveryKey, RecoveryKeyError, verifySeqSig } from '../src/identity.ts';
 import { OwnerError } from '../src/owner.ts';
 import { validateWith } from '../src/validate.ts';
+import { verifyNodeCert } from '../src/wire/pairing.ts';
+import { everythingStored, holdsNoneOf, openBackup, ownerKeys } from './backup-helpers.ts';
 import { DAY, HOUR, iso, makeNode, MINUTE, rw, T0 } from './helpers.ts';
 
 const temp = (name = 'pai-node-backup-'): string => mkdtempSync(join(tmpdir(), name));
@@ -34,16 +37,23 @@ describe('the recovery key', () => {
     assert.throws(() => parseRecoveryKey(key.replace(/.$/, 'U')), RecoveryKeyError, 'U is not in the alphabet');
   });
 
-  it('derives the identity key, the backup key and the fingerprint as spec 7.1 and 7.2 say', () => {
+  it('derives the identity key, the backup root, the backup keys and the fingerprint as spec 7.1 and 7.2 say', () => {
     const recovery = Uint8Array.from({ length: 20 }, (_, i) => 255 - i);
     const derived = deriveIdentity(recovery);
     // Computed here step by step, straight from the spec text.
     const master = sodium.crypto_generichash(32, recovery, null);
     const seed = sodium.crypto_kdf_derive_from_key(32, 1, 'PAIRECOV', master);
-    const backupKey = sodium.crypto_kdf_derive_from_key(32, 2, 'PAIRECOV', master);
+    const backupRoot = sodium.crypto_kdf_derive_from_key(32, 2, 'PAIRECOV', master);
     const identityPk = sodium.crypto_sign_seed_keypair(seed).publicKey;
     assert.equal(derived.identity_seed, b64u(seed));
-    assert.equal(derived.backup_key, b64u(backupKey));
+    assert.equal(derived.backup_root, b64u(backupRoot));
+    // One backup key per certificate: the certificate's seq is the subkey id, under the context PAIBACKP.
+    const seq = 1796081400;
+    assert.deepEqual(backupKeyFor(backupRoot, seq), sodium.crypto_kdf_derive_from_key(32, seq, 'PAIBACKP', backupRoot));
+    assert.notDeepEqual(backupKeyFor(backupRoot, seq), backupKeyFor(backupRoot, seq + 1));
+    assert.notDeepEqual(backupKeyFor(backupRoot, seq), backupRoot);
+    assert.throws(() => backupKeyFor(backupRoot, 0));
+    assert.throws(() => backupKeyFor(backupRoot, 2 ** 53));
     assert.equal(derived.identity_pk, b64u(identityPk));
     assert.equal(derived.fingerprint, base32(blake2b(identityPk).subarray(0, 10)));
     assert.equal(derived.user_id, `usr_${derived.fingerprint}`);
@@ -67,10 +77,43 @@ describe('the recovery key', () => {
     assert.throws(() => t.owner.setupRecovery(), OwnerError, 'there is no second showing');
     assert.equal(t.owner.verifyRecoveryKey(recoveryKey.toLowerCase()), true);
     assert.equal(t.owner.verifyRecoveryKey(generateRecoveryKey()), false);
-    // Neither the recovery key nor the keys derived from it are in the settings or the audit log.
+    // Neither the recovery key nor anything derived from it is in the settings, the audit log, or anywhere else in the store.
+    const owner = ownerKeys(recoveryKey);
     const visible = JSON.stringify([t.store.listSettings(), t.owner.auditLog({ limit: 100 })]);
-    const secrets = deriveIdentity(parseRecoveryKey(recoveryKey));
-    for (const secret of [recoveryKey, recoveryKey.replace(/-/g, ''), secrets.identity_seed, secrets.backup_key]) assert.ok(!visible.includes(secret));
+    assert.equal(holdsNoneOf(visible, owner.secretForms), -1);
+    assert.equal(holdsNoneOf(everythingStored(t.store), owner.secretForms), -1, 'no recovery key, master, identity seed, identity private key or backup root in the store');
+  });
+
+  it('gives the node its first certificate at setup, and only the backup key of that certificate', () => {
+    const t = makeNode();
+    assert.equal(t.owner.certificate(), undefined);
+    const { recoveryKey, identity } = t.owner.setupRecovery();
+    const owner = ownerKeys(recoveryKey);
+    // Every node has a certificate from the start, even one that is offline (spec 7.2, "At setup").
+    const cert = t.owner.certificate()!;
+    assert.ok(verifyNodeCert(cert));
+    assert.deepEqual([cert.user_id, cert.identity_pk], [identity.user_id, identity.identity_pk]);
+    assert.equal(cert.seq, Math.floor(t.now() / 1000), 'the larger of 1 and the time in Unix seconds');
+    assert.equal(cert.relay, DEFAULT_RELAY, 'no relay named: the default');
+    assert.match(cert.inbox, /^ibx_[0-9A-HJKMNP-TV-Z]{26}$/);
+    // What it keeps to write backups: the key of this certificate, and the identity's signature over its seq.
+    const credential = t.store.getSecret<{ seq: number; key: string; seq_sig: string }>('backup_credential')!;
+    assert.equal(credential.seq, cert.seq);
+    assert.deepEqual(fromB64u(credential.key), owner.backupKey(cert.seq));
+    assert.equal(verifySeqSig(identity.identity_pk, cert.seq, credential.seq_sig), true);
+    assert.deepEqual(t.store.getSecret('identity'), identity, 'the identity it stores is the public part only');
+    assert.equal(t.owner.backupPending(), true, 'a new certificate must reach a backup');
+
+    // The relay comes from the explicit choice, else PAI_DEFAULT_RELAY, else the default.
+    const named = makeNode();
+    named.owner.setupRecovery({ relay: 'https://relay.example/', env: { PAI_DEFAULT_RELAY: 'https://from-env.example' } });
+    assert.equal(named.owner.certificate()!.relay, 'https://relay.example');
+    const fromEnv = makeNode();
+    fromEnv.owner.setupRecovery({ env: { PAI_DEFAULT_RELAY: 'https://from-env.example' } });
+    assert.equal(fromEnv.owner.certificate()!.relay, 'https://from-env.example');
+    const bad = makeNode();
+    assert.throws(() => bad.owner.setupRecovery({ relay: 'http://not-https.example' }), /https/);
+    assert.equal(bad.owner.identity(), undefined, 'a refused setup leaves no identity behind');
   });
 });
 
@@ -108,7 +151,10 @@ describe('backups', () => {
     const bytes = readFileSync(made.path);
     const { header, bodyOffset } = readBackupHeader(bytes);
     assert.equal(validateWith('export.schema.json', header), undefined, 'the header matches the backup header schema');
-    assert.deepEqual(header, { format: 'pai-backup', v: '0.1', fp: t.owner.identity()!.fingerprint, created_at: iso(t.now()) });
+    const cert = t.owner.certificate()!;
+    assert.deepEqual(Object.keys(header), ['format', 'v', 'fp', 'seq', 'seq_sig', 'created_at']);
+    assert.deepEqual({ ...header, seq_sig: '' }, { format: 'pai-backup', v: '0.1', fp: t.owner.identity()!.fingerprint, seq: cert.seq, seq_sig: '', created_at: iso(t.now()) });
+    assert.equal(verifySeqSig(cert.identity_pk, header.seq, header.seq_sig), true, 'the identity key signed the header\'s seq');
     assert.equal(bytes.subarray(0, bodyOffset).toString('utf8'), JSON.stringify(header) + '\n');
     const raw = bytes.toString('latin1');
     for (const plain of ['Sam', 'espresso', 'marzipan', 'diabetes', '0x9f3c', 'preference.food', 'Assistant', 'memory_propose', a.key, a.principal.id]) {
@@ -117,17 +163,18 @@ describe('backups', () => {
     assert.ok(!Buffer.from(raw, 'latin1').toString('utf8').includes('上午不开会'));
     assert.equal(readdirSync(dir).length, 1);
     assert.match(made.path, /pai-backup-2026-12-01T.*\.paibak$/);
-    // The body opens only with the backup key derived from the recovery key.
-    const secrets = deriveIdentity(parseRecoveryKey(recoveryKey));
-    assert.equal(decodeBackup(bytes, fromB64u(secrets.backup_key)).archive.user_id, secrets.user_id);
-    assert.throws(() => decodeBackup(bytes, fromB64u(deriveIdentity(parseRecoveryKey(generateRecoveryKey())).backup_key)), BackupError);
+    // The body opens only with the backup key of this certificate, derived from the recovery key.
+    const owner = ownerKeys(recoveryKey);
+    assert.equal(decodeBackup(bytes, owner.backupKey(header.seq)).archive.user_id, owner.user_id);
+    assert.throws(() => decodeBackup(bytes, owner.backupKey(header.seq + 1)), BackupError, 'the key of another certificate of the same identity');
+    assert.throws(() => decodeBackup(bytes, ownerKeys(generateRecoveryKey()).backupKey(header.seq)), BackupError);
   });
 
   it('holds what spec 10.3 lists, and none of the node\'s keys', () => {
     const { t, a, b, recoveryKey, ids } = populated();
     const made = t.owner.backupNow({ dir: temp() });
-    const secrets = deriveIdentity(parseRecoveryKey(recoveryKey));
-    const archive: BackupArchive = decodeBackup(readFileSync(made.path), fromB64u(secrets.backup_key)).archive;
+    const owner = ownerKeys(recoveryKey);
+    const archive: BackupArchive = openBackup(made.path, recoveryKey).archive;
 
     // All memories in the owner view, including superseded versions, waiting items and tombstones.
     const byId = new Map(archive.memories.map((m) => [m.id, m]));
@@ -146,24 +193,28 @@ describe('backups', () => {
     // The audit log, the settings, and the parts this node has nothing for yet.
     assert.equal(archive.audit.length, t.owner.auditLog({ limit: 10_000 }).length - 1, 'everything up to the backup itself');
     assert.deepEqual(archive.settings, { rate_per_minute: 77 });
-    assert.deepEqual([archive.streams, archive.node_cert], [[], null]);
+    assert.deepEqual([archive.streams, archive.node_cert], [[], t.owner.certificate()], 'no device streams yet, and the current node certificate');
+    assert.equal(archive.node_cert.seq, made.header.seq, 'the header names the certificate inside');
     // The whole document matches the protocol's archive schema, and what only this node needs sits under ext.
     assert.equal(validateWith('backup-archive.schema.json', archive), undefined);
-    assert.equal(archive.user_id, `usr_${secrets.fingerprint}`);
+    assert.equal(archive.user_id, `usr_${owner.fingerprint}`);
     assert.deepEqual(Object.keys(archive.ext!), ['pai-node']);
     assert.ok(!('node_state' in archive));
     for (const entry of archive.audit) assert.ok(!('seq' in entry));
     // No private keys, no client keys or their hashes, no machine paths.
     const text = JSON.stringify(archive);
     const keyHash = Buffer.from(blake2b(a.key)).toString('base64url');
-    for (const secret of [recoveryKey, secrets.identity_seed, secrets.backup_key, a.key, b.key, keyHash, 'backup_dir', 'key_hash']) assert.ok(!text.includes(secret), `${secret.slice(0, 12)}… is in the archive`);
+    assert.equal(holdsNoneOf(text, owner.secretForms), -1, 'nothing derived from the recovery key');
+    const nodeKeys = t.store.getSecret<{ sign_sk: string; enc_sk: string }>('link_keys')!;
+    const backupKey = t.store.getSecret<{ key: string }>('backup_credential')!.key;
+    for (const secret of [nodeKeys.sign_sk, nodeKeys.enc_sk, backupKey, a.key, b.key, keyHash, 'backup_dir', 'key_hash', 'backup_changes']) assert.ok(!text.includes(secret), `${secret.slice(0, 8)}… is in the archive`);
   });
 
   it('detects a damaged, truncated or tampered file', () => {
     const { t, recoveryKey } = populated();
     for (let i = 0; i < 400; i++) t.owner.addMemory({ category: 'interest.topics', content: `The user follows topic number ${i}, which has a fairly long description attached to it.` });
     const bytes = readFileSync(t.owner.backupNow({ dir: temp() }).path);
-    const key = fromB64u(deriveIdentity(parseRecoveryKey(recoveryKey)).backup_key);
+    const key = ownerKeys(recoveryKey).backupKey(t.owner.certificate()!.seq);
     assert.ok(bytes.length > 2 * 64 * 1024, 'the stream has several chunks');
     assert.equal(decodeBackup(bytes, key).archive.memories.length, 411);
     const flipped = Buffer.from(bytes);
@@ -208,11 +259,10 @@ describe('backups', () => {
 
   it('lets forgotten content leave every backup within 30 days', () => {
     const { t, a, recoveryKey } = populated();
-    const key = fromB64u(deriveIdentity(parseRecoveryKey(recoveryKey)).backup_key);
     t.owner.setBackupDir(temp());
     const m = t.call(a, 'memory_propose', { category: 'preference.food', content: 'The user likes pistachio.' });
     t.owner.backupNow();
-    const holds = () => t.owner.backups().filter((f) => JSON.stringify(decodeBackup(readFileSync(f.path), key).archive).includes('pistachio')).length;
+    const holds = () => t.owner.backups().filter((f) => JSON.stringify(openBackup(f.path, recoveryKey).archive).includes('pistachio')).length;
     assert.equal(holds(), 1);
     t.call(a, 'memory_forget', { id: m.id });
     for (let day = 1; day <= 30; day++) { t.advance(DAY); t.owner.backupIfDue(); }
@@ -313,8 +363,13 @@ describe('a new node', () => {
     assert.match(n.owner.identity()!.user_id, /^usr_[0-9A-HJKMNP-TV-Z]{16}$/);
     n.store.close();
     // Nothing on disk holds the recovery key or the keys derived from it in plaintext.
-    const secrets = deriveIdentity(parseRecoveryKey(n.recoveryKey));
+    const owner = ownerKeys(n.recoveryKey);
     const disk = readdirSync(home).map((f) => readFileSync(join(home, f)).toString('latin1')).join('\n');
-    for (const secret of [n.recoveryKey, n.recoveryKey.replace(/-/g, ''), secrets.identity_seed, secrets.backup_key, secrets.fingerprint]) assert.ok(!disk.includes(secret));
+    assert.equal(holdsNoneOf(disk, [...owner.secretForms, owner.fingerprint]), -1);
+    // And nothing in the store holds them sealed either: only the public identity and one certificate's backup key.
+    const reopened = openNode(home);
+    assert.equal(holdsNoneOf(everythingStored(reopened.store), owner.secretForms), -1);
+    assert.ok(verifyNodeCert(reopened.owner.certificate()), 'the first certificate was issued at init');
+    reopened.store.close();
   });
 });

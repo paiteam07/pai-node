@@ -146,9 +146,8 @@ void main() {
           await pause(100);
         }
       }
-      final init = await cli(['init', '--key-store', 'file']);
+      final init = await cli(['init', '--key-store', 'file', '--relay', relayUrl]);
       recoveryKey = RegExp(r'((?:[0-9A-HJKMNP-TV-Z]{4}-){7}[0-9A-HJKMNP-TV-Z]{4})').firstMatch(init)!.group(1)!;
-      await cli(['relay', 'set', relayUrl]);
       runner = await startRun(home);
     });
 
@@ -276,7 +275,7 @@ void main() {
         {'category': 'goal.reading', 'content': 'Wants to read one book a month.'},
       ]);
       final newHome = '${dir.path}/home2';
-      await cli(['restore', backup, '--key-store', 'file', '--recovery-key-env', 'PAI_TEST_RECOVERY_KEY'], home_: newHome, extraEnv: {'PAI_TEST_RECOVERY_KEY': recoveryKey});
+      await cli(['restore', backup, '--key-store', 'file', '--recovery-key-env', 'PAI_TEST_RECOVERY_KEY', '--yes'], home_: newHome, extraEnv: {'PAI_TEST_RECOVERY_KEY': recoveryKey});
       await addMemory('goal.travel', 'Wants to visit Kyoto.', home_: newHome);
       await startRun(newHome);
       final events = await until(d, 'node_moved');

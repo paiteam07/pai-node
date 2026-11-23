@@ -247,6 +247,9 @@ function scoreMemory(query: string, queryTokens: Map<string, number>, m: Memory)
 
 // -----------------------------------------------------------------------------
 
+/** What an agent is told by a node that has been replaced (spec 10.3). No memory is read or written. */
+export const STOPPED_MESSAGE = 'The user\'s PAI has moved to another machine, and this node has stopped. Tell the user to connect this assistant to the PAI on the other machine.';
+
 export class PaiNode {
   readonly store: Store;
   private readonly clock: () => number;
@@ -260,6 +263,15 @@ export class PaiNode {
 
   now(): number {
     return this.clock();
+  }
+
+  /**
+   * True once the node found a backup under a newer certificate than its own
+   * (Owner.checkReplaced stores it). It is read from the store on every call,
+   * so every process that serves this node stops as soon as one of them notices.
+   */
+  stopped(): boolean {
+    return this.store.getSecret('replaced') !== undefined;
   }
 
   // ---- credentials ----------------------------------------------------------
@@ -297,6 +309,8 @@ export class PaiNode {
     const who = principal?.id ?? 'anonymous';
     const ids: string[] = [];
     try {
+      // A node that another node has replaced serves no agents (spec 10.3, "Only one node writes").
+      if (this.stopped()) throw new ToolError({ code: 'internal', message: STOPPED_MESSAGE });
       const wait = this.store.hitRate(who, this.now(), LIMITS.rateWindowMs, this.ratePerMinute);
       if (wait > 0) throw new ToolError({ code: 'rate_limited', message: 'Too many calls. Try again later.', retry_after: wait });
       const access = this.accessFor(principal);

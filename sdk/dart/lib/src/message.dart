@@ -27,8 +27,8 @@ String newMessageId(int nowMs) {
   return 'msg_${out.join()}';
 }
 
-Json buildMessage({required String type, required String from, required String to, required num seq, required Map<String, dynamic> body, required Uint8List signSk, required int nowMs, String? id}) {
-  final unsigned = <String, dynamic>{'type': type, 'v': wireVersion, 'from': from, 'to': to, 'id': id ?? newMessageId(nowMs), 'seq': seq, 'sent_at': timestamp(nowMs), 'body': body};
+Json buildMessage({required String type, required String from, required String to, required num seq, required Map<String, dynamic> body, required Uint8List signSk, required int nowMs, String? id, String? sentAt}) {
+  final unsigned = <String, dynamic>{'type': type, 'v': wireVersion, 'from': from, 'to': to, 'id': id ?? newMessageId(nowMs), 'seq': seq, 'sent_at': sentAt ?? timestamp(nowMs), 'body': body};
   return signObject(unsigned, signSk);
 }
 

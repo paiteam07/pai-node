@@ -141,7 +141,7 @@ PROTOCOL_COMMIT: str = _load("SOURCE.json")["commit"]
 
 
 #: The deepest nesting accepted in an inbox object. Real ones are a handful of levels deep.
-MAX_DEPTH = 64
+MAX_DEPTH = 32
 
 
 def _too_deep(value: Any, left: int) -> bool:

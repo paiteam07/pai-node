@@ -140,11 +140,14 @@ const taxonomy = {
   matches: filters.flatMap((f) => categories.map((c) => [f, c, filterMatches(f, c)])),
   covers: filters.flatMap((outer) => filters.map((inner) => [outer, inner, filterCovers(outer, inner)])),
 };
-const asked = [{ category: 'schedule.*', actions: ['read', 'propose'] }, { category: 'preference.food', actions: ['read'] }];
+const asked = [{ category: 'schedule.*', actions: ['read', 'propose'] }, { category: 'preference.food', actions: ['read'] }, { category: 'place.*', actions: ['read'], max_sensitivity: 'high' }];
 const within = [
   [], [{ category: 'schedule.today', actions: ['read'] }], [{ category: 'schedule.*', actions: ['propose', 'read'] }, { category: 'preference.food', actions: ['read'] }],
   [{ category: '*', actions: ['read'] }], [{ category: 'preference.*', actions: ['read'] }], [{ category: 'preference.food', actions: ['propose'] }], [{ category: 'schedule.today', actions: ['forget'] }],
   [{ category: 'schedule', actions: [] }], [{ category: 'health.sleep', actions: ['read'] }],
+  // Ceilings (spec 7.4): none asked for means medium.
+  [{ category: 'place.home', actions: ['read'], max_sensitivity: 'high' }], [{ category: 'place.home', actions: ['read'], max_sensitivity: 'restricted' }], [{ category: 'place.home', actions: ['read'] }],
+  [{ category: 'schedule.today', actions: ['read'], max_sensitivity: 'medium' }], [{ category: 'schedule.today', actions: ['read'], max_sensitivity: 'high' }], [{ category: 'schedule.today', actions: ['read'], max_sensitivity: 'low', expires_at: null, auto_accept_up_to: 'none' }],
 ].map((granted) => ({ granted, requested: asked, within: accessWithin(granted, asked) }));
 within.push({ granted: [{ category: 'health.sleep', actions: ['read'] }], requested: [{ category: '*', actions: ['read'] }], within: accessWithin([{ category: 'health.sleep', actions: ['read'] }], [{ category: '*', actions: ['read'] }]) });
 
@@ -228,6 +231,7 @@ const messages = [
   up('forget', 2, { id: `mem_${'B'.repeat(26)}` }),
   up('ack', 3, { up_to: 5 }),
   up('resync', 4, {}),
+  down('checkpoint', 7, {}),
 ];
 for (const m of messages) {
   if (!matches('inbox', m)) throw new Error(`the ${m.type} message does not match the inbox schema`);
@@ -239,7 +243,7 @@ for (const m of messages) {
 // validator's verdict is recorded. An SDK's own validator must agree on every case.
 const bases = [
   ...messages.map((m) => ['inbox', m]), ['pairInvite', invite], ['pairRequest', request], ['pairConfirm', confirm], ['pairDecline', decline], ['nodeCert', cert],
-  ['inbox', down('upsert', 7, { memories: [mem('D', 'health.sleep', 'Sleeps six hours.', { sensitivity: 'restricted' }), mem('E', 'x.acme.ring.mode', 'Ring is in sport mode.', { source: { kind: 'device', name: 'AI wearable' }, confirmed: false, sensitivity: 'medium' })] })],
+  ['inbox', down('upsert', 8, { memories: [mem('D', 'health.sleep', 'Sleeps six hours.', { sensitivity: 'restricted' }), mem('E', 'x.acme.ring.mode', 'Ring is in sport mode.', { source: { kind: 'device', name: 'AI wearable' }, confirmed: false, sensitivity: 'medium' })] })],
   ['inbox', up('propose', 5, { proposals: [{ category: 'schedule.today', key: 'focus', content: 'In a meeting.', value: { mode: 'meeting', until: '2026-12-01T09:00:00+08:00' }, valid_until: '2026-12-01T09:00:00+08:00', lang: 'en', confidence: 0.5, observed_at: '2026-12-01T00:00:00Z' }] })],
   ['inbox', up('forget', 6, { slot: 'schedule.today#focus', reason: 'No longer true.' })],
 ];
@@ -252,7 +256,7 @@ const replacements = (value) => {
   }
   if (typeof value === 'number') out.push(value + 1, value + 0.5, -value, 1e21, 0.1, 1e-7, 4294967296, 2147483648);
   if (Array.isArray(value)) out.push([...value, ...value], value.slice(0, 0), Array.from({ length: 101 }, () => value[0]), [...value, null], [...value, 'x']);
-  if (value !== null && typeof value === 'object' && !Array.isArray(value)) out.push(nested(63), nested(70));
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)) out.push(nested(20), nested(31), nested(32), nested(40));
   return out;
 };
 const schemaCases = [];
@@ -293,6 +297,9 @@ const schemaExtras = [
   extra('inbox', { ...messages[7], body: { id: `mem_${'B'.repeat(26)}`, slot: 'schedule.today#focus' } }), extra('inbox', { ...messages[7], body: {} }),
   extra('inbox', { ...messages[4], body: { ...messages[4].body, part: 2, parts: 1 } }), extra('inbox', { ...messages[4], body: { ...messages[4].body, part: 0 } }),
   extra('inbox', { ...messages[2], body: { grants: [{ category: '*', actions: ['read', 'read'], max_sensitivity: 'medium' }], purge: [] } }),
+  extra('inbox', { ...messages[2], body: { grants: [{ category: '*', actions: ['read'], max_sensitivity: 'medium', expires_at: null }], purge: [] } }),
+  extra('inbox', { ...messages[0], seq: 2 ** 53 - 1 }), extra('inbox', { ...messages[0], seq: 2 ** 53 }), extra('inbox', { ...messages[8], body: { up_to: 2 ** 53 } }), extra('inbox', { ...messages[10], body: { x: 1 } }),
+  extra('pairRequest', { ...request, requested: [{ category: 'place.*', actions: ['read'], max_sensitivity: 'high' }] }), extra('pairRequest', { ...request, requested: [{ category: 'place.*', actions: ['read'], max_sensitivity: 'top' }] }),
   extra('inbox', { ...messages[2], body: { grants: [{ category: 'health.*', actions: ['read'], max_sensitivity: 'restricted', auto_accept_up_to: 'none' }], purge: ['*'] } }),
 ];
 

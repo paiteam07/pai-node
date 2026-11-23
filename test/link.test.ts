@@ -1,9 +1,11 @@
 // Pairing and the encrypted inbox, end to end: a node, a real relay and SDK devices (spec 7.4, 8, 2.4; 12.2 "Pairing", "Inbox", "Forgetting").
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
-import { LinkError } from '../src/link/link.ts';
+import { generateRecoveryKey } from '../src/identity.ts';
+import { Link, LinkError } from '../src/link/link.ts';
 import { LinkWorker } from '../src/link/worker.ts';
-import { rw } from './helpers.ts';
+import { verifyNodeCert } from '../src/wire/pairing.ts';
+import { DAY, HOUR, makeNode, rw } from './helpers.ts';
 import { CLOUD, eventsOf, GLASSES, linkBench, type LinkBench, RELAY_URL } from './link-helpers.ts';
 
 describe('link: pairing (spec 7.4)', () => {
@@ -11,15 +13,81 @@ describe('link: pairing (spec 7.4)', () => {
   before(async () => { b = await linkBench(); });
   after(() => b.close());
 
-  it('needs a recovery key and an https relay before anything else', async () => {
-    const fresh = await linkBench({ enable: false });
+  it('has a certificate and a relay from setup, and needs the recovery key to change the relay', async () => {
+    const bare = makeNode();
+    const fresh = await linkBench();
     try {
-      assert.throws(() => fresh.link.createInvite('qr'), LinkError);
-      assert.throws(() => fresh.link.enable('http://relay.pai.test'), LinkError);
-      const config = fresh.link.enable(`${RELAY_URL}/`);
+      // Before setup there is no identity, so nothing to pair with.
+      assert.throws(() => new Link(bare.owner).createInvite('qr'), LinkError);
+      assert.throws(() => new Link(bare.owner).enable(RELAY_URL), /recovery key first/);
+
+      // Setup issued the first certificate at once (spec 7.2): seq is the time in Unix seconds, never below 1.
+      const config = fresh.link.config()!;
       assert.equal(config.relay, RELAY_URL);
-      assert.equal(config.cert.seq, 1);
-      assert.deepEqual(fresh.link.enable(RELAY_URL), config, 'the same relay again changes nothing');
+      assert.equal(config.cert.seq, Math.floor(fresh.t.now() / 1000));
+      assert.ok(verifyNodeCert(config.cert));
+      assert.deepEqual(fresh.link.enable(`${RELAY_URL}/`), config, 'the same relay again changes nothing, and needs no key');
+      assert.throws(() => fresh.link.enable('http://relay.pai.test'), LinkError);
+
+      // Another relay means a new certificate, and only the recovery key can sign one (spec 8.7).
+      assert.throws(() => fresh.link.enable('https://other.pai.test'), /recovery key/);
+      assert.throws(() => fresh.link.enable('https://other.pai.test', { recoveryKey: generateRecoveryKey() }), /not this node's recovery key/);
+      assert.deepEqual(fresh.link.config(), config, 'a refused change leaves everything as it was');
+      const moved = fresh.link.enable('https://other.pai.test', { recoveryKey: fresh.recoveryKey });
+      assert.equal(moved.relay, 'https://other.pai.test');
+      assert.equal(moved.cert.seq, config.cert.seq + 1, 'issued in the same second: the previous seq plus 1');
+      assert.notEqual(moved.inbox, config.inbox, 'a new inbox on the new relay');
+      // Only the relay changed, so both node keys stay (spec 7.3, "Node keys").
+      assert.deepEqual([moved.cert.node_sign_pk, moved.cert.node_enc_pk], [config.cert.node_sign_pk, config.cert.node_enc_pk]);
+      assert.ok(verifyNodeCert(moved.cert));
+      // Later, seq follows the clock.
+      fresh.t.advance(HOUR);
+      const again = fresh.link.enable(RELAY_URL, { recoveryKey: fresh.recoveryKey });
+      assert.equal(again.cert.seq, Math.floor(fresh.t.now() / 1000));
+    } finally {
+      bare.store.close();
+      await fresh.close();
+    }
+  });
+
+  it('replaces both node keys only with the recovery key, and paired devices follow the new certificate', async () => {
+    const fresh = await linkBench();
+    try {
+      const agent = fresh.t.agent('Assistant', [rw('*')]);
+      fresh.t.call(agent, 'memory_propose', { category: 'interest.music', content: 'Likes jazz.' });
+      const d = await fresh.pair([{ category: 'interest.*', actions: ['read'] }]);
+      const before = fresh.link.config()!;
+      assert.throws(() => fresh.link.rotateNodeKeys(undefined), /recovery key/);
+      assert.throws(() => fresh.link.rotateNodeKeys(generateRecoveryKey()), /not this node's recovery key/);
+      // With a device paired the relay cannot be changed yet, with or without the key.
+      assert.throws(() => fresh.link.enable('https://other.pai.test', { recoveryKey: fresh.recoveryKey }), /not supported yet/);
+      const after = fresh.link.rotateNodeKeys(fresh.recoveryKey);
+      assert.ok(after.cert.seq > before.cert.seq);
+      assert.equal(after.relay, before.relay);
+      assert.notEqual(after.inbox, before.inbox);
+      // A certificate never replaces one node key alone (spec 7.3).
+      assert.notEqual(after.cert.node_sign_pk, before.cert.node_sign_pk);
+      assert.notEqual(after.cert.node_enc_pk, before.cert.node_enc_pk);
+      // Until the device answers under the new keys, the certificate goes out again every 7 days (spec 7.3, step 5).
+      const certificates = (): number => fresh.link.outbox().filter((row) => row.device === d.principal.id).length;
+      await fresh.tick();
+      assert.equal(certificates(), 0, 'everything was handed to the relay');
+      fresh.t.advance(6 * DAY);
+      assert.equal(fresh.link.resendCertificate(), 0, 'not before 7 days');
+      fresh.t.advance(DAY);
+      assert.equal(fresh.link.resendCertificate(), 1);
+      assert.equal(certificates(), 1);
+      assert.equal(fresh.link.resendCertificate(), 0, 'and then not again for another 7 days');
+      await fresh.tick();
+      const events = await d.sync();
+      assert.deepEqual(eventsOf(events, 'node_moved').map((e) => e.cert_seq), [after.cert.seq], 'the second copy of the same certificate changes nothing');
+      assert.equal(d.device.status, 'paired');
+      assert.equal(d.device.memories().length, 1, 'the snapshot under the new keys');
+      // The device acknowledged under the new keys: from then on the certificate is not sent again.
+      await fresh.tick();
+      fresh.t.advance(8 * DAY);
+      assert.equal(fresh.link.resendCertificate(), 0);
+      assert.equal(fresh.t.store.getSecret<{ sent: Record<string, number> }>('cert_announced')!.sent[d.principal.id], undefined);
     } finally {
       await fresh.close();
     }

@@ -9,7 +9,7 @@ import { BackupError, buildArchive, decodeBackup, encodeBackup, readBackupHeader
 import { classify } from '../src/classifier.ts';
 import { fromB64u } from '../src/crypto.ts';
 import { ToolError } from '../src/errors.ts';
-import { deriveIdentity, parseRecoveryKey } from '../src/identity.ts';
+import { ownerKeys } from './backup-helpers.ts';
 import { RequestStateError } from '../src/node.ts';
 import { OwnerError } from '../src/owner.ts';
 import { riskReasons } from '../src/risk.ts';
@@ -240,28 +240,35 @@ describe('backup files', () => {
     const { recoveryKey } = t.owner.setupRecovery();
     t.owner.addMemory({ category: 'preference.food', key: 'drink', content: 'The user drinks tea.' });
     const path = t.owner.backupNow({ dir: temp() }).path;
-    const secrets = deriveIdentity(parseRecoveryKey(recoveryKey));
-    return { t, recoveryKey, path, secrets, key: fromB64u(secrets.backup_key) };
+    const owner = ownerKeys(recoveryKey);
+    const seq = t.owner.certificate()!.seq;
+    return { t, recoveryKey, path, owner, seq, key: owner.backupKey(seq) };
   }
 
   it('bind the header to the encrypted stream', () => {
-    const { path, key } = backedUp();
+    const { path, key, owner, seq } = backedUp();
     const bytes = readFileSync(path);
     const { header, bodyOffset } = readBackupHeader(bytes);
     const forged = Buffer.concat([Buffer.from(JSON.stringify({ ...header, created_at: '2030-01-01T00:00:00.000Z' }) + '\n'), bytes.subarray(bodyOffset)]);
     assert.equal(readBackupHeader(forged).header.created_at, '2030-01-01T00:00:00.000Z', 'the forged header is well-formed');
     assert.throws(() => decodeBackup(forged, key), BackupError);
     assert.equal(decodeBackup(bytes, key).header.created_at, header.created_at);
+    // The seq is bound the same way: a header moved to another certificate does not open the stream,
+    // not even with a seq_sig the identity really made and with that certificate's key.
+    const moved = Buffer.concat([Buffer.from(JSON.stringify(owner.header(seq + 1, header.created_at)) + '\n'), bytes.subarray(bodyOffset)]);
+    assert.equal(readBackupHeader(moved).header.seq, seq + 1);
+    assert.throws(() => decodeBackup(moved, owner.backupKey(seq + 1)), BackupError);
+    assert.throws(() => decodeBackup(moved, key), BackupError);
   });
 
   it('leave nothing behind when a restore fails halfway, so it can be tried again', () => {
-    const { t, recoveryKey, path, secrets, key } = backedUp();
+    const { t, recoveryKey, path, owner, seq, key } = backedUp();
     // An archive that passes every schema check but cannot be stored: two accepted memories in one slot.
-    const archive = buildArchive(t.store, secrets, iso(t.now()));
+    const archive = buildArchive(t.store, t.owner.identity()!, iso(t.now()));
     const twin = { ...(archive.memories[0] as any), id: 'mem_01JD8K2Q7XG5VN3M4T6WZ9RB0C' };
     archive.memories.push(twin);
     const broken = join(temp(), 'broken.paibak');
-    writeFileSync(broken, encodeBackup({ format: 'pai-backup', v: '0.1', fp: secrets.fingerprint, created_at: archive.created_at }, archive, key));
+    writeFileSync(broken, encodeBackup(owner.header(seq, archive.created_at), archive, key));
     const home = join(temp(), 'home');
     assert.throws(() => restoreNode(home, 'file', broken, recoveryKey));
     assert.deepEqual(readdirSync(home), [], 'no key, config or database is left');
@@ -469,9 +476,10 @@ describe('second review: a backup whose header is not bound to its contents', ()
     const t = makeNode();
     const { recoveryKey } = t.owner.setupRecovery();
     t.owner.addMemory({ category: 'preference.food', content: 'The user likes tea.' });
-    const secrets = deriveIdentity(parseRecoveryKey(recoveryKey));
-    const key = fromB64u(secrets.backup_key);
-    const archive = buildArchive(t.store, secrets, iso(t.now()));
+    const owner = ownerKeys(recoveryKey);
+    const seq = t.owner.certificate()!.seq;
+    const key = owner.backupKey(seq);
+    const archive = buildArchive(t.store, t.owner.identity()!, iso(t.now()));
     const unbound = (header: object): Buffer => {
       const { state, header: streamHeader } = sodium.crypto_secretstream_xchacha20poly1305_init_push(key);
       const ct = sodium.crypto_secretstream_xchacha20poly1305_push(state, utf8.encode(JSON.stringify(archive)), null, sodium.crypto_secretstream_xchacha20poly1305_TAG_FINAL);
@@ -479,7 +487,7 @@ describe('second review: a backup whose header is not bound to its contents', ()
       length.writeUInt32BE(ct.length);
       return Buffer.concat([Buffer.from(JSON.stringify(header) + '\n'), streamHeader, length, ct]);
     };
-    const header = { format: 'pai-backup', v: '0.1', fp: secrets.fingerprint, created_at: archive.created_at };
+    const header = owner.header(seq, archive.created_at);
     assert.throws(() => decodeBackup(unbound(header), key), /cannot be decrypted/);
     // The same archive, framed as the protocol says, opens; with its header changed it does not.
     const bound = Buffer.from(encodeBackup(header as never, archive, key));

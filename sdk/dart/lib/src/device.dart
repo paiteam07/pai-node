@@ -44,6 +44,13 @@ abstract final class DeviceLimits {
 
   /// An unanswered propose or forget is sent again after this long, with the same id and seq (spec 8.5).
   static const int resendMs = _hour;
+
+  /// It goes on resending at growing intervals, at least this often, and gives up after [giveUpMs] (spec 8.5).
+  static const int resendAtLeastMs = _day;
+  static const int giveUpMs = 30 * _day;
+
+  /// A cache is current for this long after the last downlink message processed in order (spec 8.5, "Freshness").
+  static const int freshMs = 7 * _day;
   static const int bufferedMessages = 64;
   static const int pagesPerSync = 20;
 
@@ -220,6 +227,9 @@ class PaiDevice {
   _Json? get _pairing => _state['pairing'] as _Json?;
   _Json? get _keys => _state['keys'] as _Json?;
   List<dynamic> get _queue => _state['queue'] as List<dynamic>;
+
+  /// The node sent `unpaired`: the keys stay until the product has confirmed its deletions and the acknowledgement has gone out (spec 7.6).
+  bool get _leaving => _state['leaving'] != null;
   num _num(String key) => (_state[key] as num?) ?? 0;
 
   /// Stores the state as the next revision. If the storage says another
@@ -284,10 +294,20 @@ class PaiDevice {
   // ---- what the product reads ---------------------------------------------------------------
 
   /// `unpaired`, `waiting` (for the owner's answer) or `paired`.
-  String get status => _paired != null ? 'paired' : (_pairing != null ? 'waiting' : 'unpaired');
+  String get status => _paired != null && !_leaving ? 'paired' : (_pairing != null ? 'waiting' : 'unpaired');
 
   /// The id the node gave this end point, once paired.
-  String? get deviceId => _paired?['device_id'] as String?;
+  String? get deviceId => _leaving ? null : _paired?['device_id'] as String?;
+
+  /// Whether the cache may be used (spec 2.4, rule 6): the node was heard
+  /// from, in order, within the past 7 days. While it is false, [memories],
+  /// [search] and [context] return nothing.
+  bool get cacheCurrent {
+    // Only what the node sent, in order, moves fresh_ms. A state stored before this rule existed has none
+    // yet: the next sync gives it one.
+    final since = _state['fresh_ms'] as num?;
+    return _paired == null || since == null || _now() - since <= DeviceLimits.freshMs;
+  }
 
   /// The access the owner gave, once paired.
   List<Map<String, dynamic>> get grants => _clone(_grants()).cast<Map<String, dynamic>>();
@@ -310,6 +330,8 @@ class PaiDevice {
   bool _usable(Map<String, dynamic> memory, int now, List<dynamic> grants) => !_isExpired(memory, now) && _mayCache(memory, grants);
 
   List<_Json> _valid() {
+    // Rule 6: a cache that is no longer current is not used at all.
+    if (!cacheCurrent) return [];
     final now = _now();
     final grants = _grants();
     // Rules 1 and 2 hold at the moment of reading, not only after the next sync: a memory past its
@@ -380,7 +402,15 @@ class PaiDevice {
   /// Throws [DeviceError] for what the person should be shown, and
   /// [RelayError] when the relay cannot be reached or refuses.
   Future<void> pair(List<Map<String, dynamic>> request, {String? invitation, String? code, String? relay}) => _exclusive(() async {
-        if (_paired != null) throw DeviceError('This device is already paired. Unpair it first.');
+        if (_paired != null && !_leaving) throw DeviceError('This device is already paired. Unpair it first.');
+        if (_leaving) {
+          // Removed by the owner and pairing again: the acknowledgement still goes out first, if it can.
+          try {
+            await _leave();
+          } on RelayError {
+            // The node hears nothing; the old inbox is removed by the relay when it has been idle.
+          }
+        }
         final now = _now();
         final _Json invite;
         try {
@@ -491,7 +521,7 @@ class PaiDevice {
 
   /// Drops keys, pairing and cache. The events still to be handled stay, with the instruction to delete everything added.
   void _wipe() {
-    if (_paired != null) {
+    if (_paired != null && !_leaving) {
       _events
         ..add({'type': 'purge', 'ids': 'all', 'reason': 'unpaired'})
         ..add({'type': 'unpaired'});
@@ -509,6 +539,7 @@ class PaiDevice {
     final events = <_Json>[];
     final now = _now();
     final grants = _grants();
+    final current = cacheCurrent;
     for (final event in _events.cast<_Json>()) {
       if (event['type'] != 'upsert') {
         events.add(_clone(event));
@@ -518,7 +549,7 @@ class PaiDevice {
       // be used: the purge for it follows, and the product must not store it in between.
       final memories = [
         for (final id in event['ids'] as List)
-          if (_cache[id] != null && _usable(_cache[id] as _Json, now, grants)) _clone(_cache[id] as _Json),
+          if (current && _cache[id] != null && _usable(_cache[id] as _Json, now, grants)) _clone(_cache[id] as _Json),
       ];
       if (memories.isNotEmpty) events.add({'type': 'upsert', 'memories': memories});
     }
@@ -549,6 +580,15 @@ class PaiDevice {
         if (count <= 0) return;
         _events.removeRange(0, count);
         _state['events_done'] = done + count;
+        if (_leaving) {
+          await _save();
+          try {
+            await _leave();
+          } on RelayError {
+            // Retried on the next sync.
+          }
+          return;
+        }
         _acknowledge();
         await _save();
         try {
@@ -560,7 +600,7 @@ class PaiDevice {
 
   /// Queues an acknowledgement of what was processed, once nothing the product still has to delete is outstanding.
   void _acknowledge() {
-    if (_paired == null || _num('down_last') <= _num('acked') || _events.any((e) => (e as Map)['type'] == 'purge')) return;
+    if (_paired == null || _leaving || _num('down_last') <= _num('acked') || _events.any((e) => (e as Map)['type'] == 'purge')) return;
     _enqueue('ack', {'up_to': _num('down_last')});
     _state['acked'] = _num('down_last');
   }
@@ -570,7 +610,8 @@ class PaiDevice {
   String _enqueue(String type, _Json body) {
     final paired = _paired;
     final keys = _keys;
-    if (paired == null || keys == null) throw DeviceError('This device is not paired.');
+    // After `unpaired` only the acknowledgement of it goes out.
+    if (paired == null || keys == null || (_leaving && type != 'ack')) throw DeviceError('This device is not paired.');
     final seq = _num('up_seq') + 1;
     final _Json message;
     final String json;
@@ -589,7 +630,7 @@ class PaiDevice {
       throw DeviceError('The message is too large. Send fewer proposals at once.');
     }
     _state['up_seq'] = seq;
-    _queue.add({'id': message['id'], 'seq': seq, 'type': type, 'body': _clone(body), 'json': json, 'delivered': false});
+    _queue.add({'id': message['id'], 'seq': seq, 'type': type, 'body': _clone(body), 'json': json, 'delivered': false, 'sent_at': message['sent_at']});
     return message['id'] as String;
   }
 
@@ -611,6 +652,17 @@ class PaiDevice {
         return id;
       });
 
+  /// How long an unanswered request waits before it is sent again: 1 hour
+  /// times 2^(sends - 1), and never more than a day.
+  static int _resendWait(_Json item) {
+    final doublings = (((item['sends'] as num?) ?? 1) - 1).toInt();
+    if (doublings <= 0) return DeviceLimits.resendMs;
+    // From the fifth doubling on (32 hours) the day is the smaller. Stopping there keeps the shift within an int.
+    if (doublings >= 5) return DeviceLimits.resendAtLeastMs;
+    final wait = DeviceLimits.resendMs << doublings;
+    return wait < DeviceLimits.resendAtLeastMs ? wait : DeviceLimits.resendAtLeastMs;
+  }
+
   /// Sends what is queued, in order. Stops at the first failure so that order is kept.
   Future<void> _flush() async {
     final paired = _paired;
@@ -620,11 +672,14 @@ class PaiDevice {
     final now = _now();
     for (final item in _queue.toList().cast<_Json>()) {
       final type = item['type'];
-      final due = item['delivered'] != true || ((type == 'propose' || type == 'forget') && now - ((item['last_sent_ms'] as num?) ?? 0) >= DeviceLimits.resendMs);
+      // Unanswered after an hour, it is sent again; then at growing intervals, at least once a day (spec 8.5).
+      final due = item['delivered'] != true || ((type == 'propose' || type == 'forget') && now - ((item['last_sent_ms'] as num?) ?? 0) >= _resendWait(item));
       if (!due) continue;
       await client.deliver(cert['inbox'] as String, sealEnvelope(item['json'] as String, fromB64u(cert['node_enc_pk'] as String)));
       item['delivered'] = true;
       item['last_sent_ms'] = now;
+      item['first_sent_ms'] ??= now;
+      item['sends'] = ((item['sends'] as num?) ?? 0) + 1;
       // Acknowledgements and resync requests need no answer. Proposals and forgets wait for their result.
       if (type == 'ack' || type == 'resync') _queue.remove(item);
       await _save();
@@ -641,6 +696,15 @@ class PaiDevice {
         final inbox = _state['inbox'] as String?;
         final relayUrl = (_paired?['cert'] as Map?)?['relay'] ?? (_pairing?['invite'] as Map?)?['relay'];
         if (keys == null || inbox == null || relayUrl == null) return _pending();
+        if (_leaving) {
+          // Removed by the owner. All that is left is to tell the node, once the product has deleted its copies.
+          try {
+            await _leave();
+          } on RelayError catch (err) {
+            return _pending(err.status == 0 ? 'unreachable' : 'relay_${err.status}');
+          }
+          return _pending();
+        }
         // What has run out is dropped first, and stored, whether or not the relay can be reached afterwards.
         final before = _events.length;
         _expire();
@@ -670,8 +734,8 @@ class PaiDevice {
                 // A message that cannot be handled is ignored like any other that does not check out. It must not
                 // stop the rest, whatever went wrong: it would otherwise be fetched and fail again on every sync.
               }
-              // An `unpaired` wiped the keys: nothing after it in this inbox is for us.
-              if (_keys == null) break;
+              // After `unpaired`, or a decline, nothing more in this inbox is for us.
+              if (_keys == null || _leaving) break;
             }
             // State and the events it produced are stored together, before the relay is told the messages arrived.
             await _save();
@@ -684,6 +748,10 @@ class PaiDevice {
               return _pending();
             }
             await client.ack(inbox, signSk, [for (final m in messages) m.msgId]);
+            if (_leaving) {
+              await _leave();
+              return _pending();
+            }
             if (messages.length < 20) {
               drained = true;
               break;
@@ -729,6 +797,15 @@ class PaiDevice {
   void _expire() {
     if (_paired == null) return;
     final now = _now();
+    _state['fresh_ms'] ??= _state['last_contact_ms'] ?? now;
+    // Rule 6: the product is told when the cache stops being current, and when it is current again.
+    if (!cacheCurrent && _state['stale_told'] != true) {
+      _events.add({'type': 'cache_stale'});
+      _state['stale_told'] = true;
+    } else if (cacheCurrent && _state['stale_told'] == true) {
+      _events.add({'type': 'cache_current'});
+      _state.remove('stale_told');
+    }
     // Rule 2: a memory past its valid_until is not used, and is removed here.
     final expired = [
       for (final m in _cache.values)
@@ -759,9 +836,21 @@ class PaiDevice {
     final resync = _state['last_resync_ms'] as num?;
     final gapTooOld = gap != null && now - gap > DeviceLimits.downlinkGapMs;
     final silentTooLong = contact != null && now - contact > DeviceLimits.silenceMs;
-    if ((gapTooOld || silentTooLong) && (resync == null || now - resync > DeviceLimits.downlinkGapMs)) {
+    // A request that got no answer in 30 days is given up, and the product is told its outcome is unknown.
+    final lost = [
+      for (final q in _queue.cast<_Json>())
+        if ((q['type'] == 'propose' || q['type'] == 'forget') && q['first_sent_ms'] != null && now - (q['first_sent_ms'] as num) > DeviceLimits.giveUpMs) q,
+    ];
+    if (lost.isNotEmpty) {
+      _queue.removeWhere((q) => lost.any((x) => identical(x, q)));
+      for (final q in lost) {
+        _events.add({'type': 'unanswered', 'ref': q['id']});
+      }
+    }
+    if ((gapTooOld || silentTooLong || !cacheCurrent) && (resync == null || now - resync > DeviceLimits.downlinkGapMs)) {
       _enqueue('resync', {});
       _state['last_resync_ms'] = now;
+      // The silence rule starts counting again; freshness does not, it moves only with what the node sends.
       _state['last_contact_ms'] = now;
     }
     // Acknowledged at once when there is nothing for the product to delete; otherwise when it calls handled().
@@ -770,6 +859,7 @@ class PaiDevice {
 
   /// Applies one envelope from this end point's inbox. Anything that does not check out is ignored.
   void _handle(Uint8List envelope) {
+    if (_leaving) return;
     final keys = _keys!;
     final Object? value;
     try {
@@ -796,6 +886,7 @@ class PaiDevice {
         _state['paired'] = {'device_id': deviceId, 'identity_pk': cert['identity_pk'], 'cert': cert, 'grants': value['grants']};
         _state.remove('pairing');
         _state['last_contact_ms'] = _now();
+        _state['fresh_ms'] = _now();
         _events.add({'type': 'paired', 'device_id': deviceId, 'grants': _clone(value['grants'])});
       } else if (type == 'pair_decline' && verifyPairDecline(value, fromB64u(invite['secret'] as String), ownRequest)) {
         // Only the node that received the invitation secret can decline this request (spec 7.4).
@@ -816,6 +907,8 @@ class PaiDevice {
       // Following a node to another relay needs a new inbox there and a key_update (spec 8.7), which this version does not do.
       if (!_sameRelay(value['relay'], cert['relay'])) return;
       final newKey = value['node_sign_pk'] != cert['node_sign_pk'];
+      // A certificate keeps both node keys or replaces both, never one alone (spec 7.3).
+      if (newKey != (value['node_enc_pk'] != cert['node_enc_pk'])) return;
       paired['cert'] = value;
       // Whatever is queued goes to the inbox and the encryption key the new certificate names.
       for (final item in _queue) {
@@ -847,7 +940,7 @@ class PaiDevice {
 
     if (message['type'] == 'unpaired') {
       // Acted on wherever it falls in the stream: deleting is always the safe direction.
-      _wipe();
+      _removed(message['seq'] as num);
       return;
     }
     if (message['type'] == 'snapshot') {
@@ -873,7 +966,62 @@ class PaiDevice {
     }
     _apply(message);
     _state['down_last'] = seq;
+    _touch(message['sent_at']);
     _drain();
+  }
+
+  /// Records that the cache is current as of a downlink message processed in order (spec 8.5, "Freshness").
+  void _touch(Object? sentAt) {
+    final now = _now();
+    final sent = parseTime(sentAt);
+    // A sent_at later than the time of receipt does not count for more than the receipt.
+    _state['fresh_ms'] = sent == null || sent > now ? now : sent;
+  }
+
+  /// The node removed this end point (spec 7.6). Everything cached goes at
+  /// once. The keys and the inbox stay until the product has confirmed its
+  /// own deletions and the acknowledgement has gone out.
+  void _removed(num seq) {
+    final st = _state;
+    _events
+      ..add({'type': 'purge', 'ids': 'all', 'reason': 'unpaired'})
+      ..add({'type': 'unpaired'});
+    _state = {
+      ..._blank(),
+      'keys': st['keys'],
+      'inbox': st['inbox'],
+      'paired': {...st['paired'] as _Json, 'grants': <dynamic>[]},
+      'up_seq': st['up_seq'],
+      'leaving': {'seq': seq},
+    };
+  }
+
+  /// Sends the acknowledgement of `unpaired`, then deletes the keys and the
+  /// inbox. Does nothing while the product still has deletions to confirm.
+  Future<void> _leave() async {
+    final leaving = _state['leaving'] as _Json?;
+    final keys = _keys;
+    final inbox = _state['inbox'] as String?;
+    final paired = _paired;
+    if (leaving == null || keys == null || inbox == null || paired == null) return;
+    if (_events.any((e) => (e as Map)['type'] == 'purge')) return;
+    if (_queue.isEmpty) {
+      _enqueue('ack', {'up_to': leaving['seq']});
+      await _save();
+    }
+    final item = _queue.first as _Json;
+    final cert = paired['cert'] as _Json;
+    final client = _relay(normalizeRelayUrl(cert['relay']));
+    await client.deliver(cert['inbox'] as String, sealEnvelope(item['json'] as String, fromB64u(cert['node_enc_pk'] as String)));
+    final signSk = fromB64u(keys['sign_sk'] as String);
+    _state = _blank();
+    _inboxReady = false;
+    await _save();
+    try {
+      await client.deleteInbox(inbox, signSk);
+    } on RelayError {
+      // The relay removes an idle inbox by itself.
+    }
   }
 
   /// Starts the uplink again at seq 1 (spec 8.5). Unanswered proposals and
@@ -888,8 +1036,12 @@ class PaiDevice {
       for (final q in unanswered)
         () {
           seq++;
-          final message = buildMessage(type: q['type'] as String, from: deviceId, to: 'node', seq: seq, body: q['body'] as _Json, signSk: signSk, nowMs: _now(), id: q['id'] as String);
-          return {'id': q['id'], 'seq': seq, 'type': q['type'], 'body': q['body'], 'json': jsonEncode(message), 'delivered': false};
+          // It keeps its id and its sent_at, and gets a new seq (spec 8.5).
+          final message = buildMessage(type: q['type'] as String, from: deviceId, to: 'node', seq: seq, body: q['body'] as _Json, signSk: signSk, nowMs: _now(), id: q['id'] as String, sentAt: q['sent_at'] as String?);
+          return {
+            'id': q['id'], 'seq': seq, 'type': q['type'], 'body': q['body'], 'json': jsonEncode(message), 'delivered': false, 'sent_at': message['sent_at'], 'sends': 0,
+            if (q['first_sent_ms'] != null) 'first_sent_ms': q['first_sent_ms'],
+          };
         }(),
     ];
     _state['up_seq'] = seq;
@@ -905,6 +1057,7 @@ class PaiDevice {
       _apply(next);
       last = next['seq'] as num;
       _state['down_last'] = last;
+      _touch(next['sent_at']);
     }
     _state['down_buffer'] = <dynamic>[...buffer];
     if (buffer.isEmpty && _state['down_dropped'] != true) _state.remove('down_gap_since_ms');
@@ -929,6 +1082,7 @@ class PaiDevice {
     if (snapshot['base'] != base || snapshot['parts'] != parts) return;
     final got = snapshot['got'] as _Json;
     got['$part'] = body;
+    if (part == parts) snapshot['last_sent_at'] = message['sent_at'];
     if (got.length < parts) return;
 
     final count = parts.toInt();
@@ -948,6 +1102,8 @@ class PaiDevice {
         if (!_cache.containsKey(id)) id,
     ];
     _paired!['grants'] = grants;
+    // A snapshot counts for freshness once its last part is processed, even when it skipped ahead.
+    _touch(snapshot['last_sent_at'] ?? message['sent_at']);
     _state
       ..remove('snapshot')
       ..remove('awaiting_snapshot')
@@ -996,6 +1152,7 @@ class PaiDevice {
         final ref = body['ref'];
         _queue.removeWhere((q) => (q as Map)['id'] == ref);
         _events.add({'type': 'result', 'ref': ref, 'results': _clone(body['results'])});
+      // A `checkpoint` has nothing to apply: it only moves the stream on, which keeps the cache current.
     }
   }
 }
