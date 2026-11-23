@@ -109,6 +109,8 @@ export class LinkWorker {
   }
 
   /** Something changed that devices may need to hear about. The next tick syncs. */
+  private kicked = false;
+
   nudge(): void {
     this.wantSync = true;
   }
@@ -352,13 +354,26 @@ export class LinkWorker {
     void this.tick();
   }
 
+  /**
+   * Runs a pass right away instead of at the next interval: the relay has just said that something arrived,
+   * and a device is waiting for its answer. Several signals in a row cause one pass.
+   */
+  private soon(): void {
+    if (this.kicked) return;
+    this.kicked = true;
+    setImmediate(() => {
+      this.kicked = false;
+      void this.tick();
+    });
+  }
+
   private async listenLoop(signal: AbortSignal): Promise<void> {
     let wait = 2000;
     while (!signal.aborted) {
       try {
         if (this.link.config() && this.status.active && this.inboxReady) {
           const config = this.link.config()!;
-          await this.relay().listen(config.inbox, this.link.signingKey().privateKey, () => { this.wantFetch = true; wait = 2000; }, signal);
+          await this.relay().listen(config.inbox, this.link.signingKey().privateKey, () => { this.wantFetch = true; wait = 2000; this.soon(); }, signal);
         }
       } catch { /* reconnect below */ }
       if (signal.aborted) return;
