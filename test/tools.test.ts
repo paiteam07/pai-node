@@ -188,15 +188,20 @@ describe('memory_propose', () => {
     assert.equal(t.call(a, 'memory_propose', { category: 'preference.food', key: 'coffee', content: 'The user drinks espresso.', replaces: slot.id }).supersedes, slot.id);
   });
 
-  it('inherits sensitivity from derived_from, ignoring ids the caller cannot read', () => {
+  it('inherits sensitivity from derived_from only from memories the caller may read, and waits if it cannot read one', () => {
     const t = makeNode();
     const a = t.agent('A', [...general, rw('relationship.*', { max_sensitivity: 'high' })]);
     const base = t.owner.addMemory({ category: 'relationship.work', content: "The user's manager is Alice." });
     const hidden = t.owner.addMemory({ category: 'health.sleep', content: 'The user sleeps six hours a night.' });
     const derived = t.call(a, 'memory_propose', { category: 'preference.work', content: 'The user prefers to talk to their manager on Mondays.', derived_from: [base.id, hidden.id] });
     assert.equal(derived.sensitivity, 'high', 'raised to the readable source\'s level, not to the unreadable restricted one');
-    assert.deepEqual([derived.status, derived.reasons], ['pending', ['high_sensitivity']]);
-    assert.deepEqual(t.owner.getMemory(derived.id).memory.derived_from, [base.id]);
+    // An id the caller cannot read adds `derived` (spec 3.2); the raised sensitivity is above the auto-accept level.
+    assert.deepEqual([derived.status, derived.reasons], ['pending', ['derived', 'high_sensitivity']]);
+    // The owner view keeps what the proposal says it came from, where that names a memory here.
+    assert.deepEqual(t.owner.getMemory(derived.id).memory.derived_from, [base.id, hidden.id]);
+    // From the owner's memory alone, nothing but the sensitivity stops it.
+    const fromOwner = t.call(a, 'memory_propose', { category: 'preference.work', content: 'The user prefers to talk to their manager on Tuesdays.', derived_from: [base.id] });
+    assert.deepEqual([fromOwner.status, fromOwner.reasons, fromOwner.sensitivity], ['pending', ['high_sensitivity'], 'high']);
   });
 
   it('never lets confidence decide acceptance', () => {
@@ -211,8 +216,9 @@ describe('memory_propose', () => {
     const sleep = t.call(band, 'memory_propose', { category: 'health.sleep', content: 'The user slept six hours last night.' });
     assert.deepEqual([sleep.status, sleep.reasons, sleep.sensitivity], ['accepted', ['owner_rule'], 'restricted']);
     const strict = t.agent('Strict', [rw('work.*', { auto_accept_up_to: 'low' }), rw('preference.*', { auto_accept_up_to: 'none' })]);
-    assert.deepEqual(t.call(strict, 'memory_propose', { category: 'work.role', content: 'The user is a designer.' }).reasons, ['owner_review']);
-    assert.deepEqual(t.call(strict, 'memory_propose', { category: 'preference.food', content: 'The user likes tea.' }).reasons, ['owner_review']);
+    // Above the level at which the owner lets this source save without asking: `above_auto_accept` (spec 9.5, step 3).
+    assert.deepEqual(t.call(strict, 'memory_propose', { category: 'work.role', content: 'The user is a designer.' }).reasons, ['above_auto_accept']);
+    assert.deepEqual(t.call(strict, 'memory_propose', { category: 'preference.food', content: 'The user likes tea.' }).reasons, ['above_auto_accept']);
     const a = t.agent('A', general);
     t.owner.setAlwaysAsk(a.principal.id, true);
     assert.deepEqual(t.call(a, 'memory_propose', { category: 'goal.career', content: 'The user wants to lead a team.' }).reasons, ['owner_review']);
@@ -394,11 +400,13 @@ describe('memory_categories', () => {
     t.owner.addMemory({ category: 'work.role', content: 'The user is a designer.' });
     const c = t.call(a, 'memory_categories');
     assert.deepEqual(c.grants, [
-      { category: 'preference.*', actions: ['read', 'propose'], max_sensitivity: 'medium', auto_accept: true },
+      // expires_at is part of every entry: when the grant ends, or null for no end (spec 5.8, 6.2).
+      { category: 'preference.*', actions: ['read', 'propose'], max_sensitivity: 'medium', auto_accept: true, expires_at: null },
       { category: 'relationship.*', actions: ['read', 'propose'], max_sensitivity: 'high', auto_accept: false, expires_at: iso(T0 + DAY) },
-      { category: 'schedule.today', actions: ['read'], max_sensitivity: 'medium', auto_accept: false },
+      { category: 'schedule.today', actions: ['read'], max_sensitivity: 'medium', auto_accept: false, expires_at: null },
     ]);
     assert.equal(c.taxonomy.length, 12);
+    assert.ok(!c.taxonomy.some((x: any) => x.category === 'x'), 'only the core categories: x is not one of them (spec 4.2, 5.8)');
     assert.deepEqual(c.taxonomy.filter((x: any) => x.restricted).map((x: any) => x.category), ['health', 'finance', 'identity'], 'restricted categories are listed even when not granted');
     const slots = c.taxonomy.flatMap((x: any) => x.slots);
     assert.equal(slots.length, 7);

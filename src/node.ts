@@ -23,8 +23,8 @@ import { checkArguments, registeredSlots } from './validate.ts';
 export const LIMITS = {
   contentChars: 500,
   summaryChars: 4000,
-  /** Not in the spec: an upper bound on a serialized `value`, so one proposal cannot fill the store. */
-  valueBytes: 8192,
+  /** `value` as compact UTF-8 JSON (spec 5.2.4). With the content limit, one memory always fits one inbox envelope. */
+  valueBytes: 4096,
   observedAtSkewMs: 5 * 60 * 1000,
   bulkForgetCount: 10,
   bulkForgetWindowMs: 60 * 60 * 1000,
@@ -94,6 +94,12 @@ export interface CallOptions {
   canAsk?: boolean;
   /** This is the retry of a call the node answered with AskOwner. `answer` is absent if none came back. */
   resume?: { state: ConfirmationState; answer?: OwnerAnswer };
+  /**
+   * Only for memory_forget from a device: the message arrived after later messages of the same
+   * device had been applied (spec 8.5, "Answers"). Forgetting now could remove something newer,
+   * so it always waits for the owner.
+   */
+  late?: boolean;
 }
 
 export interface ProposalInput {
@@ -164,6 +170,12 @@ const RISK_WORDS: Record<RiskReason, [string, string]> = {
   prompt_injection: ['an attempt to change how an AI behaves', '试图改变 AI 行为的内容'],
   secret: ['a secret such as a password or a code', '密码或验证码之类的机密'],
 };
+
+/** What a forget result tells the agent: forgotten here, and still being removed from that many devices (spec 5.7). */
+function forgottenMessage(devices: number, zh: boolean): string {
+  if (devices === 0) return zh ? '已忘记。没有设备存有副本。' : 'Forgotten. No device holds a copy.';
+  return zh ? `已忘记。正在从 ${devices} 台设备上删除。` : `Forgotten. Removing it from ${devices} ${devices === 1 ? 'device' : 'devices'}.`;
+}
 
 function proposeMessage(status: ProposeResult['status'], reasons: ProposeReason[], zh: boolean): string {
   if (status === 'accepted') {
@@ -365,7 +377,7 @@ export class PaiNode {
           if (typeof args.id === 'string') ids.push(args.id);
           const r = resume
             ? this.resumeForget(access, resume.state, resume.answer)
-            : this.forget(access, args as { id?: string; slot?: string; reason?: string });
+            : this.forget(access, args as { id?: string; slot?: string; reason?: string }, { late: opts.late === true });
           if (!ids.includes(r.id)) ids.push(r.id);
           outcome = `${r.status}:${r.reasons.join(',')}`;
           // Only a plain "needs the owner" is asked in the conversation. The bulk limit always goes to the queue.
@@ -375,7 +387,7 @@ export class PaiNode {
             // A new question replaces any earlier one for this request.
             this.store.putForgetRequest({ ...request, question });
             this.audit(who, tool, ids, `${outcome}:asked`);
-            return new AskOwner(this.forgetQuestion(this.store.getMemory(r.id)!.memory), this.mintState({ kind: 'forget', principal: principal!.id, args: hashArgs(args), id: r.id, request: request.id, question }));
+            return new AskOwner(this.forgetQuestion(this.store.getMemory(r.id)!.memory, access), this.mintState({ kind: 'forget', principal: principal!.id, args: hashArgs(args), id: r.id, request: request.id, question }));
           }
           result = r as unknown as Record<string, unknown>;
           break;
@@ -441,9 +453,12 @@ export class PaiNode {
       : `Save this memory from ${m.source.name} in ${m.category}? "${m.content}"${replaces ? ' It replaces the memory that is there now.' : ''}`;
   }
 
-  private forgetQuestion(m: Memory): string {
+  private forgetQuestion(m: Memory, access: Access): string {
     // The source is named as agents see it: a device by its generic category (spec 5.2.5).
     const source = this.view(m).source.name;
+    // The question passes through the caller's client, so it quotes only content the caller already has
+    // (spec 5.2.5): a memory it may read. One it reaches only through a forget grant is not quoted.
+    if (!access.mayRead(m) || isExpired(m, this.now())) return `Forget this memory from ${source} in ${m.category}?`;
     return isChinese(m.lang, m.content)
       ? `忘记这条来自“${source}”的记忆？“${m.content}”`
       : `Forget this memory from ${source}? "${m.content}"`;
@@ -454,7 +469,8 @@ export class PaiNode {
     const m = rec.memory;
     const reasons = rec.internal.reasons ?? [];
     const other = reasons.includes('conflict') && rec.internal.target ? this.store.getMemory(rec.internal.target)?.memory : undefined;
-    const readable = other && other.status === 'accepted' && !isExpired(other, this.now()) && access.mayRead(other);
+    // The other memory is named only if the caller may read it through a read grant (spec 5.6, 6.3).
+    const readable = other && other.status === 'accepted' && !isExpired(other, this.now()) && access.mayReadByGrant(other);
     return {
       id: m.id, status: 'pending', reasons, message: proposeMessage('pending', reasons, isChinese(m.lang, m.content)), sensitivity: m.sensitivity,
       ...(readable && { conflicts_with: other.id }),
@@ -524,7 +540,7 @@ export class PaiNode {
     return this.store.tx(() => {
       const request = state.request ? this.store.getForgetRequest(state.request) : undefined;
       const rec = this.store.getMemory(state.id);
-      if (!rec || rec.memory.status !== 'accepted' || isExpired(rec.memory, this.now()) || !access.mayRead(rec.memory)) {
+      if (!rec || rec.memory.status !== 'accepted' || isExpired(rec.memory, this.now()) || !access.mayAskToForget(rec.memory)) {
         if (request) this.store.deleteForgetRequest(request.id);
         throw ToolError.notFound();
       }
@@ -538,7 +554,7 @@ export class PaiNode {
       if (request.question !== state.question) return waiting;
       if (answer?.action === 'accept' && answer.confirm === true) {
         const gone = this.forgetRecord(rec, access.principal!.id, 'owner_confirmed', false);
-        return { id: m.id, status: 'forgotten', reasons: ['owner_confirmed'], message: zh ? '已在所有设备上忘记。' : 'Forgotten on every device.', devices_notified: this.store.devicesHolding(gone) } as ForgetResult;
+        return this.forgottenResult(m.id, 'owner_confirmed', gone, zh);
       }
       if (answer?.action === 'decline' || answer?.action === 'accept') {
         this.store.deleteForgetRequest(request.id);
@@ -597,28 +613,22 @@ export class PaiNode {
 
     // One line per memory, grouped by top-level category. Only content and category labels (spec 5.3).
     const order = coreCategories.map((c) => c.category).concat('x');
-    const groups = new Map<string, string[]>();
-    for (const m of picked) {
-      const top = topSegment(m.category);
-      if (!groups.has(top)) groups.set(top, []);
-      groups.get(top)!.push(m.content);
-    }
-    let summary = '';
-    let used = 0;
-    outer: for (const top of order) {
-      const lines = groups.get(top);
-      if (!lines) continue;
-      let header = `${summary ? '\n' : ''}${top}:`;
-      for (const content of lines) {
-        const line = `${header}\n- ${content}`;
-        const size = codePoints(line);
-        if (used + size > LIMITS.summaryChars) break outer;
-        summary += line;
-        used += size;
-        header = '';
+    const render = (kept: Memory[]): string => {
+      const groups = new Map<string, string[]>();
+      for (const m of kept) {
+        const top = topSegment(m.category);
+        if (!groups.has(top)) groups.set(top, []);
+        groups.get(top)!.push(m.content);
       }
-    }
-    return { notice: NOTICE, summary, items: picked.map((m) => this.view(m)), more: pool.length > picked.length };
+      return order.filter((top) => groups.has(top)).map((top) => `${top}:\n${groups.get(top)!.map((c) => `- ${c}`).join('\n')}`).join('\n');
+    };
+    // If the lines do not all fit, whole lines are left out, lowest in the order above first (spec 5.3).
+    // `picked` is in that order, so lines are dropped from its end. The memories stay in `items`.
+    let inSummary = picked.length;
+    let summary = render(picked);
+    while (inSummary > 0 && codePoints(summary) > LIMITS.summaryChars) summary = render(picked.slice(0, --inSummary));
+    // `more`: more memories qualified than are in `items`, or the summary left some of them out.
+    return { notice: NOTICE, summary, items: picked.map((m) => this.view(m)), more: pool.length > picked.length || inSummary < picked.length };
   }
 
   search(access: Access, args: { query: string; categories?: string[]; limit?: number; since?: string }): { notice: string; items: { score: number; memory: AgentView }[]; more: boolean } {
@@ -652,10 +662,13 @@ export class PaiNode {
     if (!rec) throw ToolError.notFound();
     const m = rec.memory;
     if (m.status === 'accepted') {
+      // Through a read grant, or by read-back as the memory's own source (spec 6.3). The caller's own
+      // proposal that has since been accepted is returned on the same condition, and no other (spec 5.5).
       if (isExpired(m, this.now()) || !access.mayRead(m)) throw ToolError.notFound();
       return { notice: NOTICE, memory: this.view(m) };
     }
-    if ((m.status === 'pending' || m.status === 'quarantined') && args.id !== undefined && access.isOwnWrite(m) && access.mayPropose(m.category)) {
+    // The caller's own proposal, still waiting: its status and reasons, never its content (spec 5.5).
+    if ((m.status === 'pending' || m.status === 'quarantined') && args.id !== undefined && access.isOwnWrite(m)) {
       return { notice: NOTICE, proposal: { id: m.id, status: m.status, reasons: rec.internal.reasons ?? [] } };
     }
     // Superseded, another client's proposal, or not readable: all look the same as a missing memory.
@@ -679,8 +692,10 @@ export class PaiNode {
       max_sensitivity: g.max_sensitivity,
       // Whether proposals under this grant are accepted without asking, under the owner's current rules.
       auto_accept: g.actions.includes('propose') && !access.principal!.always_ask && rank(g.auto_accept_up_to) >= rank(filterFloor(g.category)),
-      ...(g.expires_at !== null && { expires_at: g.expires_at }),
+      // When the grant ends, or null for no end (spec 5.8, 6.2).
+      expires_at: g.expires_at,
     }));
+    // Only the core categories: `x` holds maker extensions and is not one of them (spec 4.2, 5.8).
     const taxonomy = taxonomyFile.categories.map((c) => ({
       category: c.category,
       description: c.description,
@@ -751,7 +766,9 @@ export class PaiNode {
       throw ToolError.denied('propose', input.category, `This client may not save memories in "${input.category}". The user can allow it for this client in PAI.`);
     }
 
-    const canRead = (m: Memory): boolean => !access || (!isExpired(m, nowMs) && access.mayRead(m));
+    // "The caller may read it" in a proposal means through a read grant: read-back reaches only
+    // memory_get and memory_forget (spec 6.3). The owner's own writes and imports are the owner's.
+    const canRead = (m: Memory): boolean => !access || (!isExpired(m, nowMs) && access.mayReadByGrant(m));
 
     let replaced: MemoryRecord | undefined;
     if (input.replaces !== undefined) {
@@ -769,24 +786,37 @@ export class PaiNode {
     let sensitivity = categoryFloor(input.category);
     const pending: ProposeReason[] = [];
     let suggested: string | undefined;
+    const trustedImport = trust.kind === 'import' && trust.trusted;
     const recorded = trust.kind === 'import' && trust.trusted ? trust.recorded : undefined;
     if (recorded) sensitivity = maxSensitivity(sensitivity, recorded.sensitivity);
     const cls = screened.classification;
     if (cls && rank(categoryFloor(cls.suggested_category)) > rank(sensitivity)) {
       // Content that belongs to a more sensitive category: raise it and let the owner decide (spec 4.3).
+      // The owner's own writes, and an import the owner marked as trusted, only get the sensitivity.
       sensitivity = categoryFloor(cls.suggested_category);
-      if (trust.kind !== 'owner') {
+      if (trust.kind !== 'owner' && !trustedImport) {
         pending.push('sensitive_content');
         suggested = cls.suggested_category;
       }
     }
+    // derived_from (spec 3.2). Sensitivity is inherited only from listed memories the caller may read.
+    // Trust does not pass through inference: a listed memory of another source that the owner has not
+    // confirmed, or an id the caller cannot read now, makes the proposal wait. Forgotten, never
+    // existed and outside the grants all take the same path, so the outcome reveals nothing about the id.
     const derived: string[] = [];
+    let derivedWaits = false;
     for (const id of input.derived_from ?? []) {
-      const src = this.store.getMemory(id);
-      // Ids the caller could not read are ignored (spec 3.2).
-      if (!src || src.memory.status !== 'accepted' || !canRead(src.memory)) continue;
-      derived.push(id);
-      sensitivity = maxSensitivity(sensitivity, src.memory.sensitivity);
+      const src = this.store.getMemory(id)?.memory;
+      // Kept for the owner view only, and only if the id names a memory here: the owner sees what the
+      // proposal claims to come from, and what derives from a memory they later forget (spec 3.5).
+      if (src) derived.push(id);
+      if (!src || src.status !== 'accepted' || !canRead(src)) {
+        derivedWaits = true;
+        continue;
+      }
+      sensitivity = maxSensitivity(sensitivity, src.sensitivity);
+      // The owner's memories, memories the owner confirmed, and the caller's own pass.
+      if (src.source.id !== source.id && src.source.kind !== 'user' && !src.confirmed) derivedWaits = true;
     }
 
     // -- Check 2: risk rules ---------------------------------------------------
@@ -810,6 +840,10 @@ export class PaiNode {
     let conflictsWith: string | undefined;
     if (target) {
       const t = target.memory;
+      // A duplicate ends validation early (spec 9.1): check 4 does not run. It counts only against a
+      // memory the caller may read. Against any other, the proposal is an ordinary write to the slot,
+      // an update of the caller's own memory or a conflict, so that `duplicate` can neither confirm a
+      // guess about a memory the caller cannot read nor hand over its id (spec 5.6).
       if (same(t) && quarantine.length === 0 && canRead(t)) return this.duplicate(t, input.lang, content);
       if (t.source.id === source.id) {
         if (t.confirmed && trust.kind !== 'owner') pending.push('confirmed_memory');
@@ -826,32 +860,37 @@ export class PaiNode {
     } else if (quarantine.length === 0) {
       // No slot: an exact repeat of something this caller can already read is a duplicate.
       const twin = this.store.listByStatus('accepted').map((r) => r.memory)
-        .find((m) => m.key === undefined && input.key === undefined && same(m) && !isExpired(m, nowMs) && (access ? access.mayRead(m) : true));
+        .find((m) => m.key === undefined && input.key === undefined && same(m) && !isExpired(m, nowMs) && canRead(m));
       if (twin) return this.duplicate(twin, input.lang, content);
     }
 
     // -- Check 4: trust and sensitivity (spec 9.5) ------------------------------
-    let acceptReason: ProposeReason = 'within_grant';
+    // Step 1, the classification, set the sensitivity above. Then, in the spec's order:
+    let acceptReason: ProposeReason;
     if (trust.kind === 'grant') {
-      const level = rank(trust.access.autoAcceptLevel(input.category));
-      if (isRestrictedCategory(input.category)) {
-        if (level >= rank('restricted')) acceptReason = 'owner_rule';
-        else pending.push('restricted_category');
-      } else if (sensitivity === 'high' || sensitivity === 'restricted') {
-        // `restricted` here means the sensitivity was raised by derived_from or the classifier in a
-        // non-restricted category. The spec has no reason code for that; it waits as high_sensitivity.
-        if (level >= rank(sensitivity)) acceptReason = 'owner_rule';
-        else if (!pending.includes('sensitive_content')) pending.push('high_sensitivity');
-      } else if (level < rank(sensitivity)) {
-        // The owner lowered this client's auto-accept level below the default.
-        pending.push('owner_review');
+      // Step 2: derived.
+      if (derivedWaits) pending.push('derived');
+      // Step 3: the auto-accept level L, the highest among the caller's propose grants that match the
+      // category. A sensitivity above L adds exactly one reason. L speaks only to sensitivity: it never
+      // lifts sensitive_content, derived or owner_review.
+      if (rank(sensitivity) > rank(trust.access.autoAcceptLevel(input.category))) {
+        if (isRestrictedCategory(input.category)) pending.push('restricted_category');
+        else if (sensitivity === 'high' || sensitivity === 'restricted') pending.push('high_sensitivity');
+        else pending.push('above_auto_accept');
       }
-      if (trust.access.principal!.always_ask && !pending.includes('owner_review')) pending.push('owner_review');
+      // Step 4: the owner reviews everything from this source.
+      if (trust.access.principal!.always_ask) pending.push('owner_review');
+      // Step 5: only the owner's per-subcategory exception lets high or restricted through.
+      acceptReason = sensitivity === 'high' || sensitivity === 'restricted' ? 'owner_rule' : 'within_grant';
     } else if (trust.kind === 'owner') {
       acceptReason = 'owner_confirmed';
     } else if (trust.trusted) {
+      // A trusted import: check 4 only set the sensitivity. What check 3 did not stop is accepted
+      // under the owner's rule (spec 9.5, 10.2).
       acceptReason = 'owner_rule';
     } else {
+      // An import the owner did not mark as trusted: every item waits (spec 10.2).
+      acceptReason = 'owner_rule';
       pending.push('owner_review');
     }
 
@@ -902,8 +941,10 @@ export class PaiNode {
       return result('superseded', ['stale']);
     }
     const confirmed = trust.kind === 'owner' ? true : recorded ? recorded.confirmed : false;
-    // The id of what was replaced is returned only if the caller could read that memory.
-    const mayName = target !== undefined && canRead(target.memory);
+    // The id of what was replaced is returned only if the caller could read that memory, through a
+    // read grant or, for its own memory, by read-back: an id is not content, and it is one the caller
+    // was given when it wrote that memory.
+    const mayName = target !== undefined && (canRead(target.memory) || (access !== undefined && !isExpired(target.memory, nowMs) && access.mayReadBack(target.memory)));
     const superseded = this.acceptRecord(rec, confirmed);
     const reasons: ProposeReason[] = flow === 'updated_own' ? ['updated_own', acceptReason] : [acceptReason];
     return result('accepted', reasons, { ...(superseded && mayName && superseded === target!.memory.id && { supersedes: superseded }) });
@@ -962,36 +1003,51 @@ export class PaiNode {
 
   // ---- forgetting (spec 3.5, 5.7) ---------------------------------------------
 
-  forget(access: Access, args: { id?: string; slot?: string; reason?: string }): ForgetResult {
-    return this.store.tx(() => this.runForget(access, args));
+  forget(access: Access, args: { id?: string; slot?: string; reason?: string }, opts: { late?: boolean } = {}): ForgetResult {
+    return this.store.tx(() => this.runForget(access, args, opts.late === true));
   }
 
-  private runForget(access: Access, args: { id?: string; slot?: string; reason?: string }): ForgetResult {
+  private forgottenResult(id: string, reason: ForgetReason, gone: string[], zh: boolean): ForgetResult {
+    // The devices that were sent any version and have not been told to delete it yet. They are told with
+    // the next pass of the link; each counts as done only once it acknowledges (spec 5.7, 8.5).
+    const devices = this.store.devicesHolding(gone);
+    return { id, status: 'forgotten', reasons: [reason], message: forgottenMessage(devices, zh), devices_notified: devices };
+  }
+
+  private runForget(access: Access, args: { id?: string; slot?: string; reason?: string }, late: boolean): ForgetResult {
     const rec = this.resolveTarget(args);
     if (!rec) throw ToolError.notFound();
     const m = rec.memory;
     const principal = access.principal!;
     const zh = isChinese(m.lang, m.content);
-    if (m.status === 'pending' || m.status === 'quarantined') {
-      // A caller's own waiting proposal is deleted, without a tombstone: it never reached anyone.
-      if (!(args.id !== undefined && access.isOwnWrite(m) && access.mayPropose(m.category))) throw ToolError.notFound();
-      this.store.deleteMemory(m.id);
-      return { id: m.id, status: 'forgotten', reasons: ['own_memory'], message: zh ? '已撤回这条尚未生效的记忆。' : 'The waiting proposal was withdrawn.', devices_notified: 0 };
+    const waitingProposal = m.status === 'pending' || m.status === 'quarantined';
+    if (waitingProposal) {
+      // A caller's own waiting proposal is always covered, whatever its grants are now (spec 5.7).
+      // Anyone else's does not exist for this caller.
+      if (!(args.id !== undefined && access.isOwnWrite(m))) throw ToolError.notFound();
+      if (!late) {
+        // Deleted, without a tombstone: it never reached anyone.
+        this.store.deleteMemory(m.id);
+        this.store.deleteForgetRequestsFor(m.id);
+        return { id: m.id, status: 'forgotten', reasons: ['own_memory'], message: zh ? '已撤回这条尚未生效的记忆。' : 'The waiting proposal was withdrawn.', devices_notified: 0 };
+      }
+    } else if (m.status !== 'accepted' || isExpired(m, this.now()) || !access.mayAskToForget(m)) {
+      // The caller must be able to read the memory, or hold a forget grant that covers it (spec 5.7).
+      throw ToolError.notFound();
     }
-    if (m.status !== 'accepted' || isExpired(m, this.now()) || !access.mayRead(m)) throw ToolError.notFound();
 
-    const direct = access.mayForgetDirectly(m);
-    if (direct === 'own_memory') {
-      const gone = this.forgetRecord(rec, principal.id, 'own_memory', false);
-      return { id: m.id, status: 'forgotten', reasons: ['own_memory'], message: zh ? '已在所有设备上忘记。' : 'Forgotten on every device.', devices_notified: this.store.devicesHolding(gone) };
-    }
     let reasons: ForgetReason[] = ['needs_owner'];
+    // A late forget never acts directly (spec 8.5): later messages of the same device were already applied.
+    const direct = late || waitingProposal ? null : access.mayForgetDirectly(m);
+    if (direct === 'own_memory') return this.forgottenResult(m.id, 'own_memory', this.forgetRecord(rec, principal.id, 'own_memory', false), zh);
     if (direct === 'forget_grant') {
-      const recent = this.store.countForgetEvents(principal.id, this.now() - LIMITS.bulkForgetWindowMs);
+      // The bulk limit counts only memories from other sources, and stops only those (spec 5.7). A
+      // source forgetting its own memory under a forget grant is never counted and never stopped.
+      const own = access.isOwnWrite(m);
+      const recent = own ? 0 : this.store.countForgetEvents(principal.id, this.now() - LIMITS.bulkForgetWindowMs);
       if (recent < LIMITS.bulkForgetCount) {
-        this.store.recordForgetEvent(principal.id, this.now());
-        const gone = this.forgetRecord(rec, principal.id, 'forget_grant', false);
-        return { id: m.id, status: 'forgotten', reasons: ['forget_grant'], message: zh ? '已在所有设备上忘记。' : 'Forgotten on every device.', devices_notified: this.store.devicesHolding(gone) };
+        if (!own) this.store.recordForgetEvent(principal.id, this.now());
+        return this.forgottenResult(m.id, 'forget_grant', this.forgetRecord(rec, principal.id, 'forget_grant', false), zh);
       }
       reasons = ['bulk_limit'];
     }

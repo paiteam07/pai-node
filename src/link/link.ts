@@ -11,6 +11,7 @@ import { ToolError } from '../errors.ts';
 import { newId } from '../ids.ts';
 import { type RecoveryKeys, withRecoveryKey } from '../identity.ts';
 import { type Grant, isExpired, type Memory, type Principal, timestamp } from '../model.ts';
+import { RESULT_KEEP_MS } from '../store.ts';
 import { AskOwner, type PaiNode } from '../node.ts';
 import type { GrantInput, Owner } from '../owner.ts';
 import { filterMatches } from '../taxonomy.ts';
@@ -46,10 +47,20 @@ export const LINK_LIMITS = {
   uplinkGapMs: DAY,
   /** A device may ask for a snapshot this often. */
   resyncEveryMs: 10 * MINUTE,
-  /** A stored result is sent again for a repeated request at most this often. */
-  resendResultEveryMs: 10 * MINUTE,
-  /** Results are kept this long for a device that asks again (spec 8.5: it resends after an hour). */
-  resultRetentionMs: 30 * DAY,
+  /** A stored result is sent again for a repeated request at most this often, per message id (spec 8.5, "Answers"). */
+  resendResultEveryMs: HOUR,
+  /** A result is kept until this long after the later of its answer and the message's `sent_at` (spec 8.5). */
+  resultRetentionMs: RESULT_KEEP_MS,
+  /** A propose or forget whose `sent_at` is further back than this when it arrives is not applied (spec 8.5, "Too old"). */
+  maxMessageAgeMs: 30 * DAY,
+  /** A device the node has sent nothing else for this long gets a `checkpoint`, so its cache stays current (spec 8.5, "Freshness"). */
+  checkpointAfterMs: DAY,
+  /** How long the keys of an unpaired device are kept to read its acknowledgement (spec 7.6). */
+  unpairedKeepMs: 30 * DAY,
+  /** After the node's keys were replaced, its old inbox is deleted at the latest after this long (spec 7.6). */
+  oldInboxKeepMs: 30 * DAY,
+  /** How long the owner is shown what became of a removed device. */
+  removedHistoryMs: 90 * DAY,
   /** Envelopes the relay would not take are dropped after this long; the device then gets a snapshot. */
   outboxRetentionMs: 30 * DAY,
   /** Room left in an envelope for the message wrapper and signature when filling it with memories. */
@@ -82,6 +93,7 @@ export class LinkError extends Error {}
  * A device's AI usually runs in its maker's cloud, so what it reads may go there.
  */
 export function pairingNotice(kind: 'device' | 'cloud', maker: string): string {
+  maker = cleanLabel(maker);
   // The wording is the spec's (7.4, step 4). The maker's name is the device's own claim, so it is set in
   // quotation marks: text a device chose must not be able to pass for part of the notice.
   return kind === 'cloud'
@@ -127,6 +139,26 @@ interface StreamState {
   read_filters: string[];
   last_seen_ms?: number;
   last_resync_ms?: number;
+  /** When the last downlink message of any kind was queued for the device. A `checkpoint` follows 24 hours of nothing else. */
+  last_sent_ms?: number;
+  /**
+   * The seq of the last downlink message that was not a `checkpoint`. Only those are waited on for an
+   * acknowledgement: a lost checkpoint loses nothing. Absent in older stores, where it is `down_seq`.
+   */
+  content_seq?: number;
+}
+
+/** What became of a device the owner removed (spec 7.6): whether it confirmed that it deleted everything. */
+export interface RemovedDevice {
+  id: string;
+  name: string;
+  kind: 'device' | 'cloud';
+  generic_name: string;
+  unpaired_at: string;
+  /** waiting: its acknowledgement has not arrived yet. confirmed: it has. unconfirmed: 30 days passed without one. */
+  state: 'waiting' | 'confirmed' | 'unconfirmed';
+  /** When it confirmed, or when the node stopped waiting. */
+  ended_at?: string;
 }
 
 export interface OutboxRow {
@@ -161,6 +193,20 @@ const UNSAFE_LABEL_CHARS = new RegExp('[\\u0000-\\u001f\\u007f-\\u009f\\u061c\\u
 export function cleanText(text: string, maxChars: number): string {
   const wellFormed = (text as unknown as { toWellFormed(): string }).toWellFormed().replace(/�/g, '');
   return [...wellFormed.normalize('NFC').replace(UNSAFE_LABEL_CHARS, '').trim()].slice(0, maxChars).join('');
+}
+
+/**
+ * A value a device gave about itself (its maker, model or name), as the owner is shown it before
+ * pairing (spec 7.4, step 4): cleaned, and set in quotation marks, so that a crafted value cannot pass
+ * for part of the node's own words.
+ */
+export function quoted(text: string): string {
+  return `\u201c${cleanLabel(text)}\u201d`;
+}
+
+/** The grants that give a pairing request exactly what it asked for: each entry with the ceiling it named, or the default (spec 7.4). */
+export function requestedGrants(requested: { category: string; actions: GrantInput['actions']; max_sensitivity?: GrantInput['max_sensitivity'] }[]): GrantInput[] {
+  return requested.map((r) => ({ category: r.category, actions: r.actions, max_sensitivity: r.max_sensitivity ?? 'medium' }));
 }
 
 /** A name a device gave for itself, its maker or its model. */
@@ -300,30 +346,47 @@ export class Link {
    */
   private announceNewKeys(config: LinkConfig, unpair: ReadonlySet<string>): void {
     const announced: Record<string, number> = {};
-    for (const p of this.owner.listDevices()) {
+    // A device that was already sent `unpaired` and has not acknowledged it is told again under the new
+    // keys (spec 10.3): an acknowledgement sealed to the old keys could no longer be read.
+    for (const p of [...this.owner.listDevices(), ...this.owner.listUnpairedDevices()]) {
       // The certificate first, as it is: it is signed by the identity key, which is all the device trusts.
       this.push(p.device!.inbox, p.id, JSON.stringify(config.cert), p.device!.enc_pk);
       // Streams belong to the node signing key (spec 8.5): under the new key both start again at 1.
       const st = this.freshStream();
       this.db.prepare('DELETE FROM link_sent WHERE device = ?').run(p.id);
       this.db.prepare('DELETE FROM link_buffer WHERE device = ?').run(p.id);
-      if (unpair.has(p.id)) {
-        this.enqueue(p, st, 'unpaired', {});
-        this.store.deletePrincipal(p.id);
-        this.node.audit('user', 'owner.device.unpair', [], 'ok', { principal: p.id, at: 'restore' });
+      // The results the node keeps are still the answers to those messages. But a `result` signed with the
+      // old key means nothing to the device any more, so none of them counts as sent under the new one:
+      // a device that resends such a message, with its new seq, is answered at once (spec 8.5).
+      this.db.prepare('UPDATE link_results SET last_sent_ms = 0 WHERE device = ?').run(p.id);
+      if (p.unpaired || unpair.has(p.id)) {
+        // The certificate and `unpaired`, and no snapshot (spec 10.3, "Checking devices"). The certificate is
+        // not sent again every 7 days: the node sends an unpaired device nothing more (spec 7.6).
+        this.markUnpaired(p, st);
+        if (!p.unpaired) this.node.audit('user', 'owner.device.unpair', [], 'ok', { principal: p.id, at: 'restore' });
       } else {
         this.saveStream(p.id, st);
         announced[p.id] = this.node.now();
       }
     }
     this.store.setSecret('cert_announced', { seq: config.cert.seq, sent: announced });
+    // Every device now needs a snapshot: the worker in this process must not wait for its next timed pass to send it.
+    this.store.generation++;
   }
 
   /**
    * Until a device's first uplink message under the new node keys arrives, the
-   * node sends it the certificate again every 7 days (spec 7.3, step 5). A
-   * relay keeps messages for at most 30 days, so a device that was offline
-   * for longer still finds a recent copy. Returns how many were sent again.
+   * node sends it the certificate again every 7 days (spec 7.3, step 5; 8.6,
+   * last row). A relay keeps messages for at most 30 days, so a device that
+   * was offline for longer still finds a recent copy. Returns how many were
+   * sent again.
+   *
+   * This is the only place a certificate is sent again. What stops it is the
+   * device answering under the new certificate: its stream was started afresh
+   * when the certificate was issued, so `last_seen_ms` is set only by a stream
+   * message that was sealed to the new node encryption key and carried the
+   * device's signature (`receive`). Nothing else ends the resending, short of
+   * the device being unpaired or a newer certificate replacing this one.
    */
   resendCertificate(): number {
     return this.store.tx(() => {
@@ -336,7 +399,7 @@ export class Link {
       for (const [id, at] of Object.entries(state.sent)) {
         const p = this.store.getPrincipal(id);
         // Unpaired since, or heard from under the new keys (its stream started again with the certificate): done.
-        if (!p?.device || this.stream(id).last_seen_ms !== undefined) continue;
+        if (!p?.device || p.unpaired || this.stream(id).last_seen_ms !== undefined) continue;
         if (now - at >= LINK_LIMITS.certResendMs) {
           this.push(p.device.inbox, p.id, JSON.stringify(config.cert), p.device.enc_pk);
           sent[id] = now;
@@ -358,11 +421,54 @@ export class Link {
   rotateNodeKeys(recoveryKey: string | undefined): LinkConfig {
     const existing = this.requireConfig();
     return this.withOwnerKey(recoveryKey, 'Replacing this node\'s keys', (keys) => this.store.tx(() => {
+      const old = this.storedKeys();
       const config = issueCertificate(this.store, keys, { relay: existing.relay, nowMs: this.node.now(), newNodeKeys: true });
+      // The old inbox is deleted once every device has switched, or after 30 days (spec 7.6). Only the old
+      // signing key is kept for that, since the relay ties the inbox to it; the old encryption key is gone,
+      // so nothing that still arrives there can be read.
+      if (old && existing.inbox !== config.inbox) {
+        const list = this.oldInboxes().filter((o) => o.inbox !== existing.inbox);
+        list.push({ inbox: existing.inbox, relay: existing.relay, pk: old.sign_pk, sk: old.sign_sk, until_ms: this.node.now() + LINK_LIMITS.oldInboxKeepMs });
+        this.store.setSecret('link_old_inboxes', list.slice(-10));
+      }
       this.announceNewKeys(config, new Set());
       this.node.audit('user', 'owner.link.rotate_keys', [], 'ok', { cert_seq: config.cert.seq });
       return config;
     }));
+  }
+
+  private oldInboxes(): { inbox: string; relay: string; pk: string; sk: string; until_ms: number }[] {
+    return this.store.getSecret<{ inbox: string; relay: string; pk: string; sk: string; until_ms: number }[]>('link_old_inboxes') ?? [];
+  }
+
+  /**
+   * Inboxes this node used before it replaced its keys, that can be deleted on
+   * the relay now (spec 7.6): every device that was sent the new certificate
+   * has answered under it, or 30 days have passed. Only those on the relay
+   * the node uses now; `sign` is the key that owns the inbox.
+   */
+  oldInboxesToDelete(): { inbox: string; key: KeyPair }[] {
+    const list = this.oldInboxes();
+    if (list.length === 0) return [];
+    const config = this.config();
+    const announced = this.store.getSecret<{ seq: number; sent: Record<string, number> }>('cert_announced');
+    const waiting = Object.keys(announced?.sent ?? {}).some((id) => {
+      const p = this.store.getPrincipal(id);
+      return p?.device !== undefined && !p.unpaired && this.stream(id).last_seen_ms === undefined;
+    });
+    const now = this.node.now();
+    return list
+      .filter((o) => o.relay === config?.relay && (!waiting || now >= o.until_ms))
+      .map((o) => ({ inbox: o.inbox, key: { publicKey: fromB64u(o.pk), privateKey: fromB64u(o.sk) } }));
+  }
+
+  /** The relay deleted this old inbox, or no longer has it: its key is not kept any longer. */
+  oldInboxDeleted(inbox: string): void {
+    this.store.tx(() => {
+      const left = this.oldInboxes().filter((o) => o.inbox !== inbox);
+      if (left.length > 0) this.store.setSecret('link_old_inboxes', left);
+      else this.store.deleteSecret('link_old_inboxes');
+    });
   }
 
   /**
@@ -390,15 +496,20 @@ export class Link {
    * where the node keeps the results it has sent, so that a device that
    * resends a message the old node already answered can get that answer again.
    */
-  restoreAnswered(device: string, answered: { ref: string; answered_at: string; results: Record<string, unknown>[] }[]): number {
+  restoreAnswered(device: string, answered: { ref: string; answered_at: string; results: Record<string, unknown>[] }[], keepUntil: Record<string, string> = {}): number {
     return this.store.tx(() => {
-      if (!this.store.getPrincipal(device)?.device) return 0;
-      const insert = this.db.prepare('INSERT INTO link_results (device, ref, at_ms, sealed) VALUES (?, ?, ?, ?) ON CONFLICT (device, ref) DO NOTHING');
+      const p = this.store.getPrincipal(device);
+      if (!p?.device || p.unpaired) return 0;
+      // last_sent_ms 0: this node has not sent the result itself yet, so the device's first resend is answered at once.
+      const insert = this.db.prepare('INSERT INTO link_results (device, ref, at_ms, sealed, keep_until_ms, last_sent_ms) VALUES (?, ?, ?, ?, ?, 0) ON CONFLICT (device, ref) DO NOTHING');
       let kept = 0;
       for (const a of answered) {
         const at = Date.parse(a.answered_at);
         if (Number.isNaN(at)) continue;
-        kept += Number(insert.run(device, a.ref, at, this.store.sealValue(`link_results:${device}:${a.ref}`, a.results)).changes);
+        // 31 days from the answer, or longer where the backup says the message's own sent_at was later (spec 8.5).
+        const later = Date.parse(keepUntil[a.ref] ?? '');
+        const keep = Math.max(at + LINK_LIMITS.resultRetentionMs, Number.isNaN(later) ? 0 : later);
+        kept += Number(insert.run(device, a.ref, at, this.store.sealValue(`link_results:${device}:${a.ref}`, a.results), keep).changes);
       }
       return kept;
     });
@@ -406,7 +517,7 @@ export class Link {
 
   /** True while nothing needs the relay: no device, no invitation, nothing waiting to be sent or cleaned up. */
   idle(): boolean {
-    return this.owner.listDevices().length === 0 && this.listInvites().length === 0 && this.cleanups().length === 0
+    return this.owner.listDevices().length === 0 && this.owner.listUnpairedDevices().length === 0 && this.listInvites().length === 0 && this.cleanups().length === 0
       && (this.db.prepare('SELECT COUNT(*) AS n FROM link_outbox').get() as { n: number }).n === 0;
   }
 
@@ -609,7 +720,10 @@ export class Link {
       const request = invite.request;
       const inputs = opts.grants.map((g) => this.owner.checkGrantInput(g));
       // At pairing the owner gives all, some or none of what was asked (spec 6.4). More can be granted later, on the Devices page.
-      if (!accessWithin(inputs, request.requested)) throw new LinkError('A device can be given only what it asked for when it is paired. More can be added afterwards.');
+      // The owner can only narrow the request (spec 7.4): no category or action that was not requested, and no
+      // ceiling above the requested one, which is medium where the request names none. The auto-accept level
+      // and the expiry are not part of the request: they are the owner's to set.
+      if (!accessWithin(inputs, request.requested)) throw new LinkError('A device can be given only what it asked for when it is paired: no other category or action, and no higher sensitivity ceiling. More can be added afterwards.');
       const now = this.node.now();
       const principal: Principal = {
         id: newId(request.kind === 'cloud' ? 'cld' : 'dev', now),
@@ -699,7 +813,7 @@ export class Link {
 
   private requireDevice(id: string): Principal {
     const p = this.store.getPrincipal(id);
-    if (!p || !p.device) throw new LinkError(`No device "${id}".`);
+    if (!p || !p.device || p.unpaired) throw new LinkError(`No device "${id}".`);
     return p;
   }
 
@@ -725,17 +839,76 @@ export class Link {
   }
 
   /**
-   * Unpairs a device (spec 7.6): it is told to delete everything it cached,
-   * then its keys, grants and stream are deleted and nothing more is sent to it.
+   * Unpairs a device (spec 7.6). Its grants are deleted at once, and it is
+   * sent `unpaired`: it must delete everything it cached and acknowledge.
+   * The node sends it nothing more. It keeps the device's keys only to read
+   * that acknowledgement, and deletes them when it arrives or after 30 days.
    */
   unpair(id: string): void {
     this.store.tx(() => {
       const p = this.requireDevice(id);
-      const st = this.stream(id);
-      // Queued behind whatever is still waiting for this device, so it arrives in order.
-      this.enqueue(p, st, 'unpaired', {});
-      this.store.deletePrincipal(id);
+      this.markUnpaired(p, this.stream(id));
       this.node.audit('user', 'owner.device.unpair', [], 'ok', { principal: id });
+    });
+  }
+
+  private markUnpaired(p: Principal, st: StreamState): void {
+    // Queued behind whatever is still waiting for this device, so it arrives in order. Nothing follows it.
+    const seq = this.enqueue(p, st, 'unpaired', {});
+    this.store.deleteGrantsOf(p.id);
+    // Everything the link kept about what the device holds is over: it holds nothing once it has acted on this.
+    for (const table of ['link_sent', 'link_tombstones', 'link_results', 'link_buffer']) this.db.prepare(`DELETE FROM ${table} WHERE device = ?`).run(p.id);
+    st.sent_count = 0;
+    this.saveStream(p.id, st);
+    // The record stays, without grants, until the device acknowledges. A backup taken meanwhile says so
+    // (`unpaired_at`), and a node restored from it tells the device again (spec 10.3).
+    this.store.putPrincipal({ ...p, unpaired: { at: timestamp(this.node.now()), seq } });
+  }
+
+  private removedHistory(): RemovedDevice[] {
+    return this.store.getSecret<RemovedDevice[]>('link_removed') ?? [];
+  }
+
+  /** The device acknowledged `unpaired`, or 30 days passed: its keys go, and the owner is shown how it ended. */
+  private finishUnpair(p: Principal, state: 'confirmed' | 'unconfirmed'): void {
+    const now = this.node.now();
+    const entry: RemovedDevice = {
+      id: p.id, name: p.name, kind: p.kind as 'device' | 'cloud', generic_name: genericName(p.kind as 'device' | 'cloud', p.device!.category),
+      unpaired_at: p.unpaired!.at, state, ended_at: timestamp(now),
+    };
+    const history = this.removedHistory().filter((r) => r.id !== p.id && now - Date.parse(r.ended_at ?? r.unpaired_at) < LINK_LIMITS.removedHistoryMs);
+    this.store.setSecret('link_removed', [...history, entry].slice(-50));
+    // Nothing more is owed to it. Whatever was still waiting to be sent has no reader any more.
+    this.db.prepare('DELETE FROM link_outbox WHERE device = ?').run(p.id);
+    this.store.deletePrincipal(p.id);
+    this.node.audit(state === 'confirmed' ? p.id : 'node', 'link.unpair', [], state, { principal: p.id });
+  }
+
+  /**
+   * Devices the owner removed: those still to confirm that they deleted
+   * everything, then those that did or that never answered, newest first
+   * (spec 7.6: "the owner can see whether the device confirmed").
+   */
+  removedDevices(): RemovedDevice[] {
+    const waiting = this.owner.listUnpairedDevices().map((p): RemovedDevice => ({
+      id: p.id, name: p.name, kind: p.kind as 'device' | 'cloud', generic_name: genericName(p.kind as 'device' | 'cloud', p.device!.category), unpaired_at: p.unpaired!.at, state: 'waiting',
+    }));
+    return [...waiting, ...this.removedHistory().reverse()];
+  }
+
+  /** Stops waiting for devices that did not acknowledge `unpaired` within 30 days, and deletes their keys (spec 7.6). */
+  expireUnpaired(): number {
+    return this.store.tx(() => {
+      const now = this.node.now();
+      let expired = 0;
+      for (const p of this.owner.listUnpairedDevices()) {
+        const at = Date.parse(p.unpaired!.at);
+        if (Number.isNaN(at) || now - at >= LINK_LIMITS.unpairedKeepMs) {
+          this.finishUnpair(p, 'unconfirmed');
+          expired++;
+        }
+      }
+      return expired;
     });
   }
 
@@ -812,6 +985,8 @@ export class Link {
     st.down_seq += 1;
     const message = buildMessage({ type, from: 'node', to: p.id, seq: st.down_seq, body }, this.signingKey().privateKey, this.node.now());
     this.push(p.device!.inbox, p.id, JSON.stringify(message), p.device!.enc_pk);
+    st.last_sent_ms = this.node.now();
+    if (type !== 'checkpoint') st.content_seq = st.down_seq;
     return st.down_seq;
   }
 
@@ -853,19 +1028,27 @@ export class Link {
     const before = st.down_seq;
     const now = this.node.now();
     const sentCount = (): number => (this.db.prepare('SELECT COUNT(*) AS n FROM link_sent WHERE device = ?').get(p.id) as { n: number }).n;
+    const backlog = this.backlog(p.id);
+    // What the device has to acknowledge. A `checkpoint` is not waited on: losing one loses nothing.
+    const owed = (): number => st.content_seq ?? st.down_seq;
     const finish = (): number => {
+      // The node has sent this device nothing for 24 hours: a `checkpoint`, so that its cache does not
+      // lapse while nothing changes (spec 8.5 "Freshness", 8.6). The time is kept in the stream state, in
+      // the store, so it holds whichever process sends, and across restarts.
+      if (st.down_seq === before && backlog < LINK_LIMITS.queuedPerDevice && now - (st.last_sent_ms ?? 0) >= LINK_LIMITS.checkpointAfterMs) {
+        this.enqueue(p, st, 'checkpoint', {});
+      }
       st.sent_count = sentCount();
       // The wait for an acknowledgement starts when something is sent, not when the next pass happens to look.
-      if (st.down_seq > st.down_acked) st.unacked_since_ms ??= now;
+      if (owed() > st.down_acked) st.unacked_since_ms ??= now;
       if (JSON.stringify(st) !== unchanged) this.saveStream(p.id, st);
       return st.down_seq - before;
     };
-    const backlog = this.backlog(p.id);
 
     // A device that has not acknowledged what it was sent may never have received it: the relay can lose
     // or withhold a message, and when nothing follows it the device sees no gap. After a while the whole
     // state is sent again. Not while envelopes are still waiting here: then the relay has not even had them.
-    if (st.down_acked < st.down_seq) {
+    if (st.down_acked < owed()) {
       st.unacked_since_ms ??= now;
       const wait = LINK_LIMITS.resendAfterMs[Math.min(st.resends ?? 0, LINK_LIMITS.resendAfterMs.length - 1)];
       if (backlog === 0 && now - st.unacked_since_ms >= wait) {
@@ -896,25 +1079,28 @@ export class Link {
     const filters = readFilters(access.grants);
 
     // What the device should hold now: memories it may read through a read grant, in the agent view.
-    const should = new Map<string, { view: ReturnType<PaiNode['view']>; stamp: string }>();
-    for (const m of accepted) {
-      if (!access.mayReadByGrant(m)) continue;
+    // The memory as this device would be sent it now, with a fingerprint of exactly that.
+    const sendable = (m: Memory): { view: ReturnType<PaiNode['view']>; stamp: string } | undefined => {
       const view = this.node.view(m);
-      let stamp: string;
       try {
         const canonical = canonicalize(view);
         // The write checks keep a memory far below this. A record that came in another way, for
         // example from another implementation's backup, is not sent if it could not fit an envelope.
-        if (Buffer.byteLength(canonical) > LINK_LIMITS.memoryBytes) continue;
+        if (Buffer.byteLength(canonical) > LINK_LIMITS.memoryBytes) return undefined;
         // Keyed, and bound to the device and the memory: the column says nothing about the content to
         // someone who can read the file, and a row cannot be copied from elsewhere.
-        stamp = b64u(this.store.mac(`link_sent:${p.id}:${m.id}:${canonical}`).subarray(0, 16));
+        return { view, stamp: b64u(this.store.mac(`link_sent:${p.id}:${m.id}:${canonical}`).subarray(0, 16)) };
       } catch {
         // A memory that cannot be put in canonical form cannot be signed, so it cannot be sent. The
         // write checks refuse such text; this guards records written before they did.
-        continue;
+        return undefined;
       }
-      should.set(m.id, { view, stamp });
+    };
+    const should = new Map<string, { view: ReturnType<PaiNode['view']>; stamp: string }>();
+    for (const m of accepted) {
+      if (!access.mayReadByGrant(m)) continue;
+      const s = sendable(m);
+      if (s) should.set(m.id, s);
     }
     const sent = new Map((this.db.prepare('SELECT memory_id, stamp FROM link_sent WHERE device = ?').all(p.id) as { memory_id: string; stamp: string }[]).map((r) => [r.memory_id, r.stamp]));
     const setSent = this.db.prepare('INSERT INTO link_sent (device, memory_id, stamp) VALUES (?, ?, ?) ON CONFLICT (device, memory_id) DO UPDATE SET stamp = excluded.stamp');
@@ -953,10 +1139,17 @@ export class Link {
       if (purge.length > 0) {
         // Mirror the deletion here, as one the device still has to confirm. Anything still readable
         // under another grant is then sent again below.
+        //
+        // The device purges by the category of the copy it holds. That is known to be the memory's
+        // category now only if the memory is unchanged since it was sent. A copy of a memory that has
+        // changed since (moved to another category, replaced, forgotten, expired) is not counted as
+        // purged: it stays in `sent`, and is named in a `tombstone` below unless the device may still
+        // read it, in which case it is sent again. So nothing a purge might miss is left behind (spec 8.6).
+        const current = new Map(accepted.map((m) => [m.id, m]));
         for (const id of [...sent.keys()]) {
-          const stored = this.store.getStored(id);
-          const category = stored?.kind === 'memory' ? stored.memory.category : stored?.tombstone.category;
-          if (category !== undefined && purge.some((f) => filterMatches(f, category))) {
+          const m = current.get(id);
+          if (!m || sendable(m)?.stamp !== sent.get(id)) continue;
+          if (purge.some((f) => filterMatches(f, m.category))) {
             unsetSent.run(p.id, id);
             sent.delete(id);
             this.recordDeletion(p.id, id, seq);
@@ -971,7 +1164,10 @@ export class Link {
     for (const group of chunksThatFit(changed.map(([, s]) => s.view), 0)) this.enqueue(p, st, 'upsert', { memories: group });
     for (const [id, s] of changed) markSent(id, s.stamp);
 
-    // Everything the device was sent and should no longer hold: forgotten, expired, replaced by a newer version, or out of reach.
+    // Everything the device was sent and should no longer hold, whatever the reason (spec 8.4, 8.6): forgotten,
+    // expired, replaced by a newer version (whose `upsert` went out just above), raised above the device's
+    // ceiling, moved to a category it may not read, or out of reach of a narrowed grant where the purge
+    // filters did not cover it. `sent` holds the id of every version the device was sent and not yet told to delete.
     const gone = [...sent.keys()].filter((id) => !should.has(id));
     for (let i = 0; i < gone.length; i += LINK_LIMITS.tombstoneIdsPerMessage) {
       const ids = gone.slice(i, i + LINK_LIMITS.tombstoneIdsPerMessage);
@@ -1010,17 +1206,31 @@ export class Link {
       if (!p || !p.device) return 'unknown_sender';
       if (!verifyMessage(message, fromB64u(p.device.sign_pk))) return 'bad_signature';
       const now = this.node.now();
+      if (p.unpaired) {
+        // An unpaired device has one thing left to say: that it acted on `unpaired` (spec 7.6). Its `ack`
+        // covers that message's seq. Wherever the ack falls in its own stream, it is read: there is no
+        // stream to keep in order any more. Everything else from it is dropped.
+        if (message.type !== 'ack' || (message.body as { up_to: number }).up_to < p.unpaired.seq) return 'unpaired_sender';
+        this.finishUnpair(p, 'confirmed');
+        return 'unpair_confirmed';
+      }
       // A device that sends more than this hurts only itself: the extra messages are dropped, and it
       // sends proposals and forget requests again when no answer comes (spec 8.5).
       if (this.store.hitRate(`link:${p.id}`, now, MINUTE, LINK_LIMITS.uplinkPerMinute) > 0) return 'over_budget';
       const st = this.stream(p.id);
       st.last_seen_ms = now;
       let outcome: string;
+      const request = message.type === 'propose' || message.type === 'forget';
       const place = placeInStream(message.seq, st.up_last);
       if (place === 'duplicate') {
-        this.resendResult(p, st, message, now);
-        outcome = 'duplicate';
+        // For propose and forget the node decides by message id, whatever the seq (spec 8.5, "Answers"):
+        // answered before, it is answered again; never answered, it arrived late and is applied now.
+        // Anything else at or below `last` is a duplicate and is ignored.
+        outcome = request ? this.handleRequest(p, st, message, now, true) : 'duplicate';
       } else if (place === 'ahead') {
+        // A message resent with a new seq after the streams started again may run ahead of a gap. If it
+        // was answered before, the device gets that answer now; its place in the stream is kept all the same.
+        if (request) this.answerAgain(p, st, message.id, now);
         outcome = this.buffer(p, st, message, now) ? 'buffered' : 'dropped_ahead';
       } else {
         this.process(p, st, message, now);
@@ -1046,10 +1256,11 @@ export class Link {
   private drain(p: Principal, st: StreamState, now: number): void {
     this.db.prepare('DELETE FROM link_buffer WHERE device = ? AND seq <= ?').run(p.id, st.up_last);
     for (;;) {
-      const row = this.db.prepare('SELECT sealed FROM link_buffer WHERE device = ? AND seq = ?').get(p.id, st.up_last + 1) as { sealed: Uint8Array } | undefined;
+      const row = this.db.prepare('SELECT received_ms, sealed FROM link_buffer WHERE device = ? AND seq = ?').get(p.id, st.up_last + 1) as { received_ms: number; sealed: Uint8Array } | undefined;
       if (!row) break;
       const message = this.store.openValue<StreamMessage>(`link_buffer:${p.id}:${st.up_last + 1}`, row.sealed);
-      this.process(p, st, message, now);
+      // Its age is judged by when it arrived, not by how long it then waited here for the gap to close.
+      this.process(p, st, message, row.received_ms);
       st.up_last = message.seq;
       this.db.prepare('DELETE FROM link_buffer WHERE device = ? AND seq = ?').run(p.id, message.seq);
     }
@@ -1057,7 +1268,10 @@ export class Link {
     st.up_gap_since_ms = left > 0 ? (st.up_gap_since_ms ?? now) : undefined;
   }
 
-  /** "If the node sees an uplink gap lasting more than 24 hours, it skips past the gap" (spec 8.5). */
+  /**
+   * "If the node sees an uplink gap lasting more than 24 hours, it skips past the gap" (spec 8.5).
+   * A propose or forget from the gap that arrives later is still processed once, by its id (`receive`).
+   */
   skipStaleGaps(): number {
     return this.store.tx(() => {
       const now = this.node.now();
@@ -1079,9 +1293,9 @@ export class Link {
     });
   }
 
-  private callAs(p: Principal, tool: 'memory_propose' | 'memory_forget', args: unknown): Record<string, unknown> {
+  private callAs(p: Principal, tool: 'memory_propose' | 'memory_forget', args: unknown, opts: { late?: boolean } = {}): Record<string, unknown> {
     try {
-      const result = this.node.callTool(p, tool, args);
+      const result = this.node.callTool(p, tool, args, opts);
       // Devices have no way to be asked (spec 8.4); the node is never told it may ask, so this cannot happen.
       if (result instanceof AskOwner) throw new Error('A device call asked the owner');
       return result;
@@ -1091,25 +1305,14 @@ export class Link {
     }
   }
 
-  private process(p: Principal, st: StreamState, message: StreamMessage, now: number): void {
+  /** Handles a message that is next in its stream. `receivedMs` is when it arrived, which for a buffered message is earlier than now. */
+  private process(p: Principal, st: StreamState, message: StreamMessage, receivedMs: number): void {
+    const now = this.node.now();
     const body = message.body as Record<string, any>;
     switch (message.type) {
-      case 'propose': {
-        // Each proposal goes through the same pipeline as memory_propose, with the device as its source (spec 2.3).
-        // Beyond the node's own rate, proposals are refused here, without a log entry for each one.
-        const results = (body.proposals as unknown[]).map((proposal) => (
-          this.store.hitRate(`link-proposals:${p.id}`, now, MINUTE, LINK_LIMITS.proposalsPerMinute) > 0
-            ? { error: { code: 'rate_limited', message: 'Too many proposals. Try again later.', retry_after: 60 } }
-            : this.callAs(p, 'memory_propose', proposal)
-        ));
-        this.answer(p, st, message.id, results, now);
-        // The proposals themselves are in the log as tool calls; this entry records the message (spec 6.7).
-        this.node.audit(p.id, 'inbox.propose', [], 'ok', { proposals: results.length });
-        break;
-      }
+      case 'propose':
       case 'forget':
-        this.answer(p, st, message.id, [this.callAs(p, 'memory_forget', body)], now);
-        this.node.audit(p.id, 'inbox.forget', [], 'ok');
+        this.handleRequest(p, st, message, receivedMs, false);
         break;
       case 'ack': {
         // A device cannot acknowledge what was never sent to it.
@@ -1135,49 +1338,100 @@ export class Link {
     }
   }
 
-  /** Queues the `result` for a propose or forget message, and keeps it in case the device asks again. */
-  private answer(p: Principal, st: StreamState, ref: string, results: Record<string, unknown>[], now: number): void {
-    this.db.prepare('INSERT INTO link_results (device, ref, at_ms, sealed) VALUES (?, ?, ?, ?) ON CONFLICT (device, ref) DO UPDATE SET at_ms = excluded.at_ms, sealed = excluded.sealed')
-      .run(p.id, ref, now, this.store.sealValue(`link_results:${p.id}:${ref}`, results));
-    // With too much already waiting for this device, the answer is only kept. It gets it when it asks again.
-    if (this.backlog(p.id) < LINK_LIMITS.queuedPerDevice) this.enqueue(p, st, 'result', { ref, results });
+  /**
+   * A `propose` or `forget`, decided by its message id alone (spec 8.5, "Answers"):
+   *
+   *   - already answered: never processed again. The stored result goes out again as a new downlink
+   *     message, at most once an hour for the same id;
+   *   - too old (its `sent_at` is more than 30 days before it arrived, by this node's clock): not
+   *     applied, and answered with an error that is kept like any other answer;
+   *   - otherwise processed, once. If it is `late`, that is, its seq is not above the stream's
+   *     position because the node skipped a gap, a forget waits for the owner: later messages of the
+   *     same device were already applied, and forgetting now could remove something newer.
+   *
+   * The caller's transaction holds the change and its stored answer together, so a crash cannot
+   * leave one without the other.
+   */
+  private handleRequest(p: Principal, st: StreamState, message: StreamMessage, receivedMs: number, late: boolean): 'answered_again' | 'too_old' | 'processed' | 'processed_late' {
+    const now = this.node.now();
+    if (this.answerAgain(p, st, message.id, now)) return 'answered_again';
+    const body = message.body as Record<string, any>;
+    const count = message.type === 'propose' ? (body.proposals as unknown[]).length : 1;
+    const sentAt = Date.parse(message.sent_at);
+    // A sent_at this node cannot read gives no proof of being recent, so it is not applied either.
+    if (Number.isNaN(sentAt) || receivedMs - sentAt > LINK_LIMITS.maxMessageAgeMs) {
+      const tooOld = { error: { code: 'invalid_argument', field: 'sent_at', message: 'This message was sent more than 30 days ago, so it was not applied. Send the request again as a new message.' } };
+      this.answer(p, st, message, Array.from({ length: count }, () => tooOld), now);
+      this.node.audit(p.id, `inbox.${message.type}`, [], 'too_old');
+      return 'too_old';
+    }
+    if (message.type === 'propose') {
+      // Each proposal goes through the same pipeline as memory_propose, with the device as its source (spec 2.3).
+      // Beyond the node's own rate, proposals are refused here, without a log entry for each one.
+      const results = (body.proposals as unknown[]).map((proposal) => (
+        this.store.hitRate(`link-proposals:${p.id}`, now, MINUTE, LINK_LIMITS.proposalsPerMinute) > 0
+          ? { error: { code: 'rate_limited', message: 'Too many proposals. Try again later.', retry_after: 60 } }
+          : this.callAs(p, 'memory_propose', proposal)
+      ));
+      this.answer(p, st, message, results, now);
+      // The proposals themselves are in the log as tool calls; this entry records the message (spec 6.7).
+      this.node.audit(p.id, 'inbox.propose', [], late ? 'late' : 'ok', { proposals: results.length });
+    } else {
+      this.answer(p, st, message, [this.callAs(p, 'memory_forget', body, { late })], now);
+      this.node.audit(p.id, 'inbox.forget', [], late ? 'late' : 'ok');
+    }
+    return late ? 'processed_late' : 'processed';
   }
 
   /**
-   * A device that got no result sends its message again with the same id and
-   * seq (spec 8.5). It gets the same answer. If the node never processed that
-   * message, because it skipped past a gap or had to drop it, the answer says
-   * so, and the device can send the request as a new message instead of
-   * repeating this one for ever.
+   * Stores the answer to a propose or forget message under the message's id, and queues the `result`.
+   * It is kept until 31 days after the later of now and the message's `sent_at` (spec 8.5): a message
+   * is applied only within 30 days of its `sent_at`, so its answer always outlives the time in which
+   * the node would still apply it, whatever the device's clock says.
    */
-  private resendResult(p: Principal, st: StreamState, message: StreamMessage, now: number): void {
-    if (message.type !== 'propose' && message.type !== 'forget') return;
-    const row = this.db.prepare('SELECT at_ms, sealed FROM link_results WHERE device = ? AND ref = ?').get(p.id, message.id) as { at_ms: number; sealed: Uint8Array } | undefined;
-    if (!row) {
-      const count = message.type === 'propose' ? ((message.body as { proposals: unknown[] }).proposals).length : 1;
-      const notProcessed = { error: { code: 'internal', message: 'This message was not processed. Send the request again as a new message.' } };
-      this.answer(p, st, message.id, Array.from({ length: count }, () => notProcessed), now);
-      return;
+  private answer(p: Principal, st: StreamState, message: StreamMessage, results: Record<string, unknown>[], now: number): void {
+    const sentAt = Date.parse(message.sent_at);
+    const keepUntil = Math.max(now, Number.isNaN(sentAt) ? now : sentAt) + LINK_LIMITS.resultRetentionMs;
+    // With too much already waiting for this device, the answer is only kept. It gets it when it asks again.
+    const send = this.backlog(p.id) < LINK_LIMITS.queuedPerDevice;
+    this.db.prepare('INSERT INTO link_results (device, ref, at_ms, sealed, keep_until_ms, last_sent_ms) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(p.id, message.id, now, this.store.sealValue(`link_results:${p.id}:${message.id}`, results), keepUntil, send ? now : 0);
+    if (send) this.enqueue(p, st, 'result', { ref: message.id, results });
+  }
+
+  /**
+   * If this message id was answered before, sends the stored result again as a new downlink message,
+   * unless it went out within the past hour, and returns true: the message must not be processed again.
+   */
+  private answerAgain(p: Principal, st: StreamState, ref: string, now: number): boolean {
+    const row = this.db.prepare('SELECT last_sent_ms, sealed FROM link_results WHERE device = ? AND ref = ?').get(p.id, ref) as { last_sent_ms: number; sealed: Uint8Array } | undefined;
+    if (!row) return false;
+    // last_sent_ms is 0 for a result this node has not sent itself: one restored from a backup, or one
+    // that could not be queued when it was made. A clock that moved back must not silence the answer for good.
+    const sentRecently = row.last_sent_ms > 0 && now >= row.last_sent_ms && now - row.last_sent_ms < LINK_LIMITS.resendResultEveryMs;
+    if (!sentRecently && this.backlog(p.id) < LINK_LIMITS.queuedPerDevice) {
+      const results = this.store.openValue<Record<string, unknown>[]>(`link_results:${p.id}:${ref}`, row.sealed);
+      this.db.prepare('UPDATE link_results SET last_sent_ms = ? WHERE device = ? AND ref = ?').run(now, p.id, ref);
+      this.enqueue(p, st, 'result', { ref, results });
     }
-    if (now - row.at_ms < LINK_LIMITS.resendResultEveryMs) return;
-    const results = this.store.openValue<Record<string, unknown>[]>(`link_results:${p.id}:${message.id}`, row.sealed);
-    this.db.prepare('UPDATE link_results SET at_ms = ? WHERE device = ? AND ref = ?').run(now, p.id, message.id);
-    if (this.backlog(p.id) < LINK_LIMITS.queuedPerDevice) this.enqueue(p, st, 'result', { ref: message.id, results });
+    return true;
   }
 
   // ---- housekeeping -----------------------------------------------------------------------------------------
 
-  /** Drops what is too old to matter: stored results, and envelopes the relay never took. */
+  /** Drops what is too old to matter: stored results past their time, the keys of devices that never acknowledged `unpaired`, and envelopes the relay never took. */
   prune(): void {
+    this.expireUnpaired();
     this.store.tx(() => {
       const now = this.node.now();
-      this.db.prepare('DELETE FROM link_results WHERE at_ms < ?').run(now - LINK_LIMITS.resultRetentionMs);
+      this.db.prepare('DELETE FROM link_results WHERE keep_until_ms <= ?').run(now);
       this.db.prepare('DELETE FROM link_tombstones WHERE acked = 1 AND at_ms < ?').run(now - 90 * DAY);
       const stale = this.db.prepare('SELECT DISTINCT device FROM link_outbox WHERE created_ms < ? AND device IS NOT NULL').all(now - LINK_LIMITS.outboxRetentionMs) as { device: string }[];
       this.db.prepare('DELETE FROM link_outbox WHERE created_ms < ?').run(now - LINK_LIMITS.outboxRetentionMs);
       // A device that lost messages this way gets the whole state again.
       for (const { device } of stale) {
-        if (!this.store.getPrincipal(device)) continue;
+        const p = this.store.getPrincipal(device);
+        if (!p || p.unpaired) continue;
         const st = this.stream(device);
         st.needs_snapshot = true;
         this.saveStream(device, st);

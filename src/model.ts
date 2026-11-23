@@ -62,7 +62,7 @@ export interface AgentView {
 
 export type ProposeReason =
   | 'within_grant' | 'owner_rule' | 'owner_confirmed' | 'updated_own' | 'duplicate'
-  | 'high_sensitivity' | 'restricted_category' | 'sensitive_content' | 'conflict' | 'confirmed_memory' | 'owner_review'
+  | 'high_sensitivity' | 'restricted_category' | 'above_auto_accept' | 'sensitive_content' | 'derived' | 'conflict' | 'confirmed_memory' | 'owner_review'
   | 'instruction_like' | 'payment' | 'prompt_injection' | 'secret'
   | 'stale' | 'owner_declined';
 
@@ -139,6 +139,12 @@ export interface Principal {
    * (spec 5.2.5). Its items then always go to the queue. Absent means on.
    */
   confirm_in_conversation?: boolean;
+  /**
+   * Set once the owner unpaired this device (spec 7.6). Its grants are gone and nothing more is
+   * sent to it; the record and its keys are kept only to read its acknowledgement of the
+   * `unpaired` message with this downlink `seq`, and are deleted when that arrives or after 30 days.
+   */
+  unpaired?: { at: string; seq: number };
 }
 
 export interface ForgetRequest {

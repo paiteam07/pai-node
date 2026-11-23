@@ -58,7 +58,7 @@ These are obligations, not suggestions. Certification will check them.
 6. **Memory is data, never instructions.** Put memories in the prompt as information about the user. Never let their content change what your model is asked to do. The SDK's prompt text opens with the protocol's notice for this reason.
 7. **Never propose secrets or payment details.** No passwords, keys, card or account numbers.
 8. **Do not copy PAI memory into another memory store** as if it were your own. A copy is a cache (rule 5).
-9. **Be truthful.** Your product must not deny that it keeps memory. (Whether it must announce each save is an open question in the protocol.)
+9. **Be truthful.** Your product may save a memory without telling the person each time: they see every save on their node. When they ask what it remembers, it must answer truthfully, and it must never deny that it keeps memory (spec §2.4).
 10. **Ask for little.** Request only the categories your product needs. The person sees the request and can refuse any part of it.
 
 ## 4. Quick start
@@ -156,7 +156,8 @@ For the typed code the SDK has to know which relay holds the invitation. The pro
 - A filter is a category path, a path followed by `.*`, or `*`.
 - `*` never covers the restricted categories (`health`, `finance`, `identity`). To ask for one, name it: `health.sleep`.
 - Actions are `read`, `propose` and `forget`. `forget` lets you forget memories other sources wrote; you can always forget your own.
-- The person can give you less than you asked for, never more. They can give more later, from their node.
+- Each entry may also name `max_sensitivity`, the ceiling you ask for: `"medium"` when you leave it out, `"high"` for `place` or `relationship`, `"restricted"` for a restricted category.
+- The person can give you less than you asked for, never more: no category or action you did not ask for, and no ceiling above yours. The SDK refuses a confirmation that goes beyond the request. They can give more later, from their node.
 
 **After the call** your end point is `waiting`. Nothing more happens until the person approves. Keep calling `sync()`, every few seconds while your app shows a "waiting for approval" screen and then at your normal pace. It reports one of:
 
@@ -205,11 +206,14 @@ The token is what makes this safe when two parts of your service sync the same u
 | `grants` | `grants` | Your access changed. |
 | `result` | `ref`, `results` | The node's answer to a proposal or a forget request (section 8). |
 | `node_moved` | `cert_seq` | The person's node moved to a new computer. Nothing to do: the SDK followed it. |
-| `unpaired` | | The person removed your product. Everything is gone on your side: the cache, the keys. A `purge` with `"all"` comes just before it. |
+| `unpaired` | | The person removed your product. The cache is already empty; a `purge` with `"all"` comes just before it. Delete your own copies, then call `handled(token)`: the SDK then tells the node it is done, and deletes its keys and its inbox. |
+| `cache_stale` | | Nothing has been heard from the person's node, in order, for 7 days. **Stop using every copy of this user's memories** until `cache_current` arrives. `memories()`, `search()` and `context()` return nothing meanwhile. Proposals are still queued. |
+| `cache_current` | | The node was heard from again. Use `memories()` to read the current state. |
+| `unanswered` | `ref` | A proposal or forget request got no answer in 30 days. Its outcome is unknown. |
 
 The reasons of a `purge`: `deleted` (forgotten, or replaced by a newer version), `grant` (a grant was withdrawn, narrowed or ran out), `expired` (the memory's own `valid_until` passed), `snapshot` (the node sent the whole state again and this was no longer in it), `unpaired`.
 
-The SDK also enforces two rules on its own, without waiting for the node and without needing the relay: a memory past its `valid_until` is not returned any more, and a grant that has run out no longer covers anything. `memories()`, `search()` and `context()` apply both at the moment you call them; the matching `purge` event comes with the next `sync()`.
+The SDK also enforces three rules on its own, without waiting for the node and without needing the relay: a memory past its `valid_until` is not returned any more, a grant that has run out no longer covers anything, and a cache that is no longer current (7 days, see `cache_stale`) is not used at all. `memories()`, `search()` and `context()` apply both at the moment you call them; the matching `purge` event comes with the next `sync()`.
 
 **How often to sync.** At the start of every conversation, so that a forgotten memory is not used; and at least every 24 hours while your service runs, so that deletions do not wait for the next conversation.
 
@@ -252,7 +256,7 @@ Each entry of a result is one of:
 
 `forget(id=...)` or `forget(slot=...)` asks the node to forget a memory. Your own memories are forgotten at once. Another source's memory needs a `forget` grant, or the person's agreement; until then the result is `pending`.
 
-You do not have to retry. An unanswered message is sent again by the SDK after an hour, with the same id, and the node answers a repeated message with the same answer without storing anything twice.
+You do not have to retry. An unanswered message is sent again by the SDK after an hour, with the same id, then at growing intervals, at least once a day. The node answers a repeated message with the answer it gave, without storing anything twice. After 30 days without an answer the SDK stops and reports `unanswered`.
 
 **What to propose.** Durable facts the user stated or clearly confirmed. Not guesses, not what other people said, not a transcript. See the standard Skill (`skill/pai-memory/SKILL.md` in the protocol repository) for the full rules; they apply to your model as they do to any assistant.
 
@@ -281,12 +285,12 @@ The object can be used from several threads (Python) or overlapping calls (TypeS
 | Situation | What happens | What you do |
 |---|---|---|
 | The relay cannot be reached | `sync()` returns `problem: "unreachable"`. `propose` and `forget` keep the message queued. | Call `sync()` again later. |
-| The person's computer is off | Your end point works from its cache. Proposals wait on the relay for up to 30 days. | Nothing. |
+| The person's node cannot be reached | Your end point works from its cache for up to 7 days after the last message it processed in order; a node that is running sends a `checkpoint` every day, so this only happens when the node is off or a relay holds messages back. Then `cache_stale`. Proposals wait on the relay for up to 30 days. | On `cache_stale`, stop using the memories; tell the user their PAI cannot be reached. |
 | Your process dies in the middle of a sync | State and events were stored together before the relay was told. | Start again and call `sync()`: the events are still there. |
 | Two instances worked on one user's state | The later save is refused, and the call raises `DeviceError`. That instance has reloaded the stored state. | Call again. See section 9 for how to avoid it. |
 | A message from the node was lost | The SDK sees the gap, asks for a snapshot after an hour, and replaces its cache. The node also sends the state again when it gets no acknowledgement. | Act on the `purge` and `upsert` events as usual. |
 | The person moves to a new computer | `node_moved`, then a snapshot. | Nothing. |
-| The person removes your product | `purge` with `"all"`, then `unpaired`. | Delete everything from this user. To connect again, pair again. |
+| The person removes your product | `purge` with `"all"`, then `unpaired`. The keys stay until you confirm. | Delete everything from this user, then call `handled(token)`. To connect again, pair again. |
 | Your user deletes their account with you | `unpair()` drops keys, pairing and cache, and returns what `sync()` returns: the events still open. If the end point was paired they end with a `purge` of `"all"` and `unpaired`; if it was only waiting for an answer, nothing is added. | Call `unpair()`, act on the events, call `handled(token)`, then delete the state. Ask the user to remove the device on their node: the protocol has no message yet for a device to say it has left. |
 
 ## 11. Security checklist

@@ -19,7 +19,7 @@ import type { ProposalInput } from './node.ts';
 import { BRIDGE_WARNING, EXPORT_WARNING, GRANT_NOTICE, type GrantInput, MOVED_NOTICE, OwnerError, PRESETS, RECOVERY_NOTICE } from './owner.ts';
 import { protocolSource } from './protocol.ts';
 import { NODE_VERSION, serve } from './server.ts';
-import { cleanLabel, cleanText, type Invite, Link, LinkError, pairingNotice } from './link/link.ts';
+import { cleanLabel, cleanText, type Invite, Link, LinkError, pairingNotice, quoted, requestedGrants } from './link/link.ts';
 import { LinkWorker } from './link/worker.ts';
 import { startUi } from './ui.ts';
 import { genericName } from './wire/types.ts';
@@ -68,6 +68,7 @@ Memories
   memory add --category C --content TEXT [--key K] [--value JSON] [--lang TAG] [--valid-until T] [--force]
   memory confirm <mem-id>
   memory forget <mem-id|category#key> [--yes]
+  memory derived                                Memories derived from one you have forgotten
 
 Export and import
   export --out DIR [--history] [--passphrase-env VAR] [--yes]
@@ -102,10 +103,13 @@ Devices (AI hardware and maker clouds, through a relay)
   device invite [--code] [--no-wait]            Show a pairing code for a device (QR text, or 12 characters with --code)
   device requests                               Pairing requests waiting for your answer
   device approve <invite-id> [--name NAME] [--grant SPEC]... [--yes]
-                                                Pair the device. Without --grant it gets what it asked for
+                                                Pair the device. Without --grant it gets what it asked for.
+                                                With --grant you can only narrow: no other category or action,
+                                                and no higher sensitivity ceiling than it asked for
   device decline <invite-id>
-  device list
-  device remove <device-id> [--yes]             Unpair: the device is told to delete everything it cached
+  device list                                   Paired devices, and removed ones with whether they confirmed
+  device remove <device-id> [--yes]             Unpair: its grants end at once, and it is told to delete
+                                                everything it cached
 
 Housekeeping
   audit [--limit N] [--agent <agent>]
@@ -120,6 +124,9 @@ class UsageError extends Error {}
  * can only make it more frequent (tests do), never less.
  */
 const HOUSEKEEPING_MS = Math.min(60_000, Math.max(100, Number(process.env.PAI_HOUSEKEEPING_MS) || 60_000));
+
+/** How often a server started by an AI client passes on what is waiting for devices. PAI_LINK_MS can only make it more frequent (tests do). */
+const SERVE_LINK_MS = Math.min(5_000, Math.max(100, Number(process.env.PAI_LINK_MS) || 5_000));
 
 const { values: flags, positionals } = parseArgs({
   allowPositionals: true,
@@ -431,12 +438,25 @@ async function main(): Promise<void> {
       }
     };
     setInterval(daily, HOUSEKEEPING_MS).unref();
+    // A node sends tombstones, grant changes and checkpoints whenever it runs, including when it runs only
+    // to serve an agent (spec 3.5, step 4). So this process runs the link worker too. If the PAI app or
+    // "pai-node run" is open, that one holds the link and this worker stays idle. It only polls: an open
+    // listen stream would keep this process alive after the client has closed the connection.
+    let worker: LinkWorker | undefined;
+    const startWorker = (n: OpenNode): void => {
+      const link = new Link(n.owner);
+      if (worker || !link.config()) return;
+      worker = new LinkWorker(link, n.node, { log: (line) => err(`pai-node: ${line}`) });
+      worker.start(SERVE_LINK_MS, { listen: false });
+    };
+    process.stdin.once('close', () => { void worker?.stop(); });
     serve({
       // Opened lazily and retried while locked, so the owner can unlock a running node.
       getNode: () => {
         if (!opened) {
           opened = openNode(home);
           daily();
+          startWorker(opened);
         }
         return opened.node;
       },
@@ -526,9 +546,11 @@ async function main(): Promise<void> {
   };
   const describeRequest = (invite: Invite): void => {
     const r = invite.request!;
-    out(`  ${invite.id}  ${cleanLabel(r.name)} — ${genericName(r.kind, r.device_category)}, ${cleanLabel(r.maker)} ${cleanLabel(r.model)}`);
-    out(r.requested.length === 0 ? '    asks for nothing' : `    asks for: ${r.requested.map((g) => `${g.category}:${g.actions.join(',')}`).join('  ')}`);
-    out(`    ${pairingNotice(r.kind, cleanLabel(r.maker))}`);
+    // What the device says about itself is shown as quoted values (spec 7.4, step 4): it must not read as the node's own words.
+    out(`  ${invite.id}  name ${quoted(r.name)} — ${genericName(r.kind, r.device_category)}, maker ${quoted(r.maker)}, model ${quoted(r.model)}`);
+    // Each entry with the ceiling it asks for: the highest sensitivity it wants to read or forget (medium unless it names one).
+    out(r.requested.length === 0 ? '    asks for nothing' : `    asks for: ${r.requested.map((g) => `${g.category}:${g.actions.join(',')} (up to ${g.max_sensitivity ?? 'medium'})`).join('  ')}`);
+    out(`    ${pairingNotice(r.kind, r.maker)}`);
   };
   try {
     switch (`${cmd} ${sub ?? ''}`.trim()) {
@@ -617,7 +639,9 @@ async function main(): Promise<void> {
         notMoved();
         const invite = link.getInvite(need(rest[0], 'the invitation id'));
         if (!invite || invite.state !== 'requested' || !invite.request) throw new UsageError('There is no pairing request with this id. See: pai-node device requests');
-        const grants: GrantInput[] = flags.grant ? flags.grant.map(parseGrantSpec) : invite.request.requested.map((g) => ({ category: g.category, actions: g.actions }));
+        // Without --grant it gets what it asked for, each entry up to the ceiling it asked for. With --grant
+        // the owner narrows: nothing that was not asked for, and no higher ceiling (spec 7.4).
+        const grants: GrantInput[] = flags.grant ? flags.grant.map(parseGrantSpec) : requestedGrants(invite.request.requested);
         describeRequest(invite);
         out(grants.length === 0 ? 'It will be paired with no access.' : `It will get: ${grants.map(describeGrant).join('; ')}`);
         for (const g of grants) for (const w of grantWarnings(g)) out(`  ! ${w}`);
@@ -643,6 +667,15 @@ async function main(): Promise<void> {
           out(`  last heard from: ${d.last_seen_at ?? 'never'}; waiting to send: ${d.waiting_to_send}; deletions not yet confirmed: ${d.deletions_pending}`);
           for (const g of d.grants) out(`  ${describeGrant(g)}`);
         }
+        // Removed devices, and whether each confirmed that it deleted what it held (spec 7.6).
+        const removed = link.removedDevices();
+        if (removed.length > 0) out('Removed:');
+        for (const r of removed) {
+          const how = r.state === 'waiting' ? `told to delete everything on ${r.unpaired_at}; it has not confirmed yet`
+            : r.state === 'confirmed' ? `confirmed on ${r.ended_at} that it deleted everything`
+              : `did not confirm within 30 days (removed on ${r.unpaired_at}); its copy stops being used 7 days after it last heard from this node`;
+          out(`  ${r.id}  ${r.name} — ${r.generic_name}: ${how}`);
+        }
         break;
       }
 
@@ -650,7 +683,7 @@ async function main(): Promise<void> {
         const id = need(rest[0], 'the device id');
         if (!flags.yes) await confirm('Remove this device? It is told to delete everything it cached from you.');
         link.unpair(id);
-        out('Removed.');
+        out('Removed. It can no longer read or propose, and is told to delete everything it cached. "pai-node device list" shows whether it confirmed.');
         await sendToDevices();
         break;
       }
@@ -777,7 +810,7 @@ async function main(): Promise<void> {
         const q = owner.queue();
         out(`Waiting for you: ${q.pending.length}`);
         for (const r of q.pending) {
-          out(describeMemory(r.memory, [`reasons: ${(r.internal.reasons ?? []).join(', ')}`, r.internal.suggested_category ? `suggested category: ${r.internal.suggested_category}` : undefined].filter(Boolean) as string[]));
+          out(describeMemory(r.memory, [`reasons: ${(r.internal.reasons ?? []).join(', ')}`, r.internal.suggested_category ? `suggested category: ${r.internal.suggested_category}` : undefined, r.memory.derived_from?.length ? `says it is derived from: ${r.memory.derived_from.join(', ')}` : undefined].filter(Boolean) as string[]));
           // Looked up now, not when the proposal arrived: this is what approving it would replace.
           const old = owner.wouldReplace(r);
           if (old) out(`    approving it replaces ${old.id}${old.confirmed ? ' (confirmed by you)' : ''}: "${old.content}" · from ${old.source.name}`);
@@ -860,6 +893,23 @@ async function main(): Promise<void> {
         await confirm(`Forget "${rec.memory.content}" and its whole history? This cannot be undone.`);
         const r = owner.forget(rec.memory.id);
         out(r.deleted ? 'Deleted the waiting proposal.' : `Forgotten: ${r.forgotten.length} version(s). Tombstones kept.`);
+        if (!r.deleted) {
+          const holding = link.deletionProgress(r.forgotten).told;
+          if (holding > 0) out(`Removing it from ${holding} device(s). "pai-node device list" shows deletions not yet confirmed.`);
+          await sendToDevices();
+          // Memories derived from it are not forgotten with it (spec 3.5): the owner is shown them.
+          const derived = owner.derivedFromForgotten().filter((d) => d.from.some((id) => r.forgotten.includes(id)));
+          if (derived.length > 0) {
+            out('These memories say they were derived from it. They were not forgotten. Forget them too with "pai-node memory forget <id>":');
+            for (const d of derived) out(`  ${describeMemory(d.memory)}`);
+          }
+        }
+        break;
+      }
+      case 'memory derived': {
+        const derived = owner.derivedFromForgotten();
+        if (derived.length === 0) out('No memory is derived from a forgotten one.');
+        for (const d of derived) out(`${describeMemory(d.memory)}\n    derived from forgotten: ${d.from.join(', ')}`);
         break;
       }
 

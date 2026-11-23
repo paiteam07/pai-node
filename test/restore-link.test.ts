@@ -207,6 +207,14 @@ describe('link: moving the home node', () => {
         assert.equal(gone.device.memories().length, 0);
         assert.notEqual(gone.device.status, 'paired');
       }
+      // The restored node waits for their acknowledgements as after any unpairing (spec 7.6), and reads them:
+      // they are sealed to its new keys, because each device took the new certificate first.
+      assert.deepEqual(link2.removedDevices().map((r) => r.state), ['waiting', 'waiting']);
+      for (const gone of [drop, leaving]) await gone.sync();
+      assert.equal((await worker2.tick()).problem, undefined);
+      assert.deepEqual(link2.removedDevices().map((r) => [r.id, r.state]).sort(), [[drop.principal.id, 'confirmed'], [leaving.principal.id, 'confirmed']].sort());
+      assert.equal(fresh.owner.listUnpairedDevices().length, 0, 'their keys are deleted');
+
     } finally {
       await worker2?.stop();
       fresh.store.close();

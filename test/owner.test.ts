@@ -9,9 +9,9 @@ describe('the pending queue and the quarantine', () => {
     const t = makeNode();
     const a = t.agent('A', [rw('preference.*')]);
     const r = t.call(a, 'memory_propose', { category: 'preference.food', content: 'The user has type 2 diabetes and avoids sugar.' });
-    assert.deepEqual([r.status, r.reasons, r.suggested_category, r.sensitivity], ['pending', ['sensitive_content'], 'health.medical', 'restricted']);
+    assert.deepEqual([r.status, r.reasons, r.suggested_category, r.sensitivity], ['pending', ['sensitive_content', 'high_sensitivity'], 'health.medical', 'restricted']);
     const item = t.owner.queue().pending[0];
-    assert.deepEqual([item.memory.id, item.internal.reasons, item.internal.suggested_category], [r.id, ['sensitive_content'], 'health.medical']);
+    assert.deepEqual([item.memory.id, item.internal.reasons, item.internal.suggested_category], [r.id, ['sensitive_content', 'high_sensitivity'], 'health.medical']);
     assert.deepEqual(t.call(a, 'memory_search', { query: 'diabetes' }).items, [], 'a pending proposal reaches no agent');
     const approved = t.owner.approve(r.id, { category: 'health.medical' });
     assert.deepEqual([approved.status, approved.category, approved.confirmed, approved.sensitivity], ['accepted', 'health.medical', true, 'restricted']);

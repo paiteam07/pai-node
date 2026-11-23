@@ -17,7 +17,8 @@ describe('tools are listed per credential', () => {
     const cleaner = t.agent('Cleaner', [{ category: 'preference.*', actions: ['forget'] }]);
     const nothing = t.agent('Nothing', []);
     assert.deepEqual(names(t, reader.key), ['memory_profile', 'memory_search', 'memory_get', 'memory_forget', 'memory_categories']);
-    assert.deepEqual(names(t, writer.key), ['memory_propose', 'memory_forget', 'memory_categories']);
+    // memory_get is listed to any read or propose grant (spec 5.1): a writer asks it about its own proposals.
+    assert.deepEqual(names(t, writer.key), ['memory_get', 'memory_propose', 'memory_forget', 'memory_categories']);
     assert.deepEqual(names(t, cleaner.key), ['memory_forget', 'memory_categories']);
     assert.deepEqual(names(t, nothing.key), ['memory_categories']);
     assert.deepEqual(names(t, undefined), ['memory_categories'], 'no credential');
@@ -49,7 +50,10 @@ describe('calls without a grant fail', () => {
       assert.equal(t.fail(who, 'memory_forget', { id: MISSING }).code, 'permission_denied');
     }
     const writer = t.agent('Writer', [{ category: 'preference.*', actions: ['propose'] }]);
-    for (const [tool, args] of READ_TOOLS) assert.equal(t.fail(writer, tool, args).code, 'permission_denied', `${tool} needs a read grant`);
+    // A propose grant lists memory_get (spec 5.1), which then answers not_found for a memory that is not the caller's own.
+    for (const [tool, args] of READ_TOOLS) assert.equal(t.fail(writer, tool, args).code, tool === 'memory_get' ? 'not_found' : 'permission_denied', `${tool} needs a read grant`);
+    const cleaner = t.agent('Cleaner', [{ category: 'preference.*', actions: ['forget'] }]);
+    for (const [tool, args] of READ_TOOLS) assert.equal(t.fail(cleaner, tool, args).code, 'permission_denied', `${tool} needs a read or propose grant`);
     const reader = t.agent('Reader', [{ category: 'preference.*', actions: ['read'] }]);
     assert.equal(t.fail(reader, 'memory_propose', { category: 'preference.food', content: 'The user likes tea.' }).code, 'permission_denied');
   });
@@ -113,9 +117,15 @@ describe('not_found never reveals that a memory exists', () => {
     assert.deepEqual(t.fail(reader, 'memory_get', { slot: 'work.role#title' }), t.fail(reader, 'memory_get', { slot: 'work.role#nothing_here' }));
     assert.deepEqual(t.fail(reader, 'memory_get', { slot: 'health.medical#condition' }), missing);
     assert.deepEqual(t.fail(reader, 'memory_forget', { slot: 'work.role#title' }), missing);
-    // Unreadable ids in derived_from are silently ignored rather than reported.
-    const derived = t.call(reader, 'memory_propose', { category: 'preference.food', content: 'The user likes oolong.', derived_from: [restricted.id, MISSING] });
-    assert.deepEqual([derived.status, derived.sensitivity], ['accepted', 'low']);
+    // An id in derived_from that the caller cannot read makes the proposal wait (spec 3.2), and the answer
+    // is the same whether the id never existed, was forgotten, waits, or is outside the caller's grants.
+    const outcomes = [MISSING, hidden.id, restricted.id, waiting.id, forgotten.id].map((id, i) => {
+      const r = t.call(reader, 'memory_propose', { category: 'preference.food', content: `The user likes oolong number ${i}.`, derived_from: [id] });
+      const { id: _own, ...rest } = r;
+      return rest;
+    });
+    assert.deepEqual([outcomes[0].status, outcomes[0].reasons, outcomes[0].sensitivity], ['pending', ['derived'], 'low'], 'no sensitivity is inherited from a memory the caller cannot read');
+    for (const o of outcomes) assert.deepEqual(o, outcomes[0]);
     // Search and the profile simply do not contain them.
     assert.deepEqual(t.call(reader, 'memory_search', { query: 'designer asthma diabetes' }).items, []);
   });

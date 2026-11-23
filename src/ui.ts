@@ -283,7 +283,7 @@ export async function startUi(opts: UiOptions): Promise<RunningUi> {
           // Text a device sent about itself is shown as text only, with control and direction characters removed.
           name: cleanLabel(r.name), maker: cleanLabel(r.maker), model: cleanLabel(r.model), kind: r.kind,
           generic_name: genericName(r.kind, r.device_category), requested: r.requested, requested_at: invite.requested_at,
-          notice: pairingNotice(r.kind, cleanLabel(r.maker)),
+          notice: pairingNotice(r.kind, r.maker),
         },
       }),
     };
@@ -321,6 +321,8 @@ export async function startUi(opts: UiOptions): Promise<RunningUi> {
           grants: d.grants, last_seen_at: d.last_seen_at, waiting_to_send: d.waiting_to_send, deletions_pending: d.deletions_pending,
         })),
         requests: link.listInvites().filter((i) => i.state === 'requested').map((i) => describeInvite(link, i)),
+        // Devices the owner removed, and whether each confirmed that it deleted everything (spec 7.6).
+        removed: link.removedDevices(),
       };
     },
 
@@ -486,7 +488,12 @@ export async function startUi(opts: UiOptions): Promise<RunningUi> {
       const allowed = ['accepted', 'pending', 'quarantined', 'superseded'];
       const statuses = status ? status.split(',') : ['accepted'];
       if (statuses.some((s) => !allowed.includes(s))) throw bad('Unknown status.');
-      return { memories: owner.listMemories({ status: statuses as Memory['status'][], category: query.get('category') ?? undefined }), tombstones: owner.tombstones().length };
+      return {
+        memories: owner.listMemories({ status: statuses as Memory['status'][], category: query.get('category') ?? undefined }),
+        tombstones: owner.tombstones().length,
+        // Memories derived from one the owner has forgotten. They are not forgotten with it: the owner is shown them (spec 3.5).
+        derived_from_forgotten: owner.derivedFromForgotten().map((d) => d.memory),
+      };
     },
     'GET /api/memory': (_body, query) => {
       const { owner } = ready();
@@ -512,7 +519,12 @@ export async function startUi(opts: UiOptions): Promise<RunningUi> {
       return ready().owner.addMemory(input, { force: body.force === true });
     },
     'POST /api/memories/confirm': (body) => ({ memory: ready().owner.confirm(str(body, 'id')) }),
-    'POST /api/memories/forget': (body) => ready().owner.forget(str(body, 'id')),
+    'POST /api/memories/forget': (body) => {
+      const n = ready();
+      const done = n.owner.forget(str(body, 'id'));
+      // How many devices hold a copy and are being told to delete it. The Devices page shows which have confirmed.
+      return { ...done, devices: new Link(n.owner).deletionProgress(done.forgotten).told };
+    },
 
     'GET /api/agents': () => {
       const { owner } = ready();

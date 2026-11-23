@@ -372,8 +372,11 @@ export function detectionText(raw: string): string {
     .trim();
 }
 
-/** How deep a `value` may nest. Deeper values are refused before anything walks them. */
-export const MAX_VALUE_DEPTH = 16;
+/**
+ * How deep a `value` may nest (spec 5.2.4: at most 8 levels). The `value` object itself is the first
+ * level, so `{"a": 1}` is 1 deep. Deeper values are refused before anything walks them.
+ */
+export const MAX_VALUE_DEPTH = 8;
 
 export function valueDepth(value: unknown, limit = MAX_VALUE_DEPTH + 1): number {
   if (value === null || typeof value !== 'object' || limit === 0) return 0;

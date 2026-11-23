@@ -90,6 +90,24 @@ const OWNER = 'user';
 /** The additional data of a sealed export (spec 10.1). */
 const SEALED_EXPORT_AD = 'pai-export-sealed/0.1';
 const DAY = 24 * 60 * 60 * 1000;
+/**
+ * Argon2id cost of a sealed export (spec 10.1). A writer uses at least `minOpslimit` and
+ * `minMemlimit` (64 MiB); this node's own values are above both. A reader may refuse more than
+ * `maxOpslimit` or `maxMemlimit` (1 GiB), and this one does.
+ */
+export const SEALED_EXPORT_LIMITS = { minOpslimit: 2, minMemlimit: 67_108_864, maxOpslimit: 10, maxMemlimit: 1_073_741_824 } as const;
+
+/**
+ * The display name of an import's source (spec 10.2): "Import: " and the original source's name.
+ * If the original is itself an import, its name already starts that way: the innermost original name
+ * is kept, so prefixes never stack. A name longer than 64 characters is cut to 63 and "…".
+ */
+export function importSourceName(original: { kind: string; name: string }): string {
+  let inner = original.name;
+  if (original.kind === 'import') while (inner.startsWith('Import: ')) inner = inner.slice('Import: '.length);
+  const chars = [...`Import: ${inner}`];
+  return chars.length > 64 ? `${chars.slice(0, 63).join('')}…` : chars.join('');
+}
 
 export class Owner {
   readonly node: PaiNode;
@@ -138,7 +156,8 @@ export class Owner {
   private requirePrincipal(id: string): Principal {
     if (!DEVICE_ID_RE.test(id)) return this.requireAgent(id);
     const p = this.store.getPrincipal(id);
-    if (!p) throw new OwnerError(`No device "${id}".`);
+    // A device that has been unpaired holds no grants and gets none (spec 7.6): its record only waits for its acknowledgement.
+    if (!p || p.unpaired) throw new OwnerError(`No device "${id}".`);
     return p;
   }
 
@@ -146,9 +165,14 @@ export class Owner {
     return this.store.listPrincipals().filter((p) => p.kind === 'agent');
   }
 
-  /** Paired devices and maker clouds (spec 6.1). */
+  /** Paired devices and maker clouds (spec 6.1). One that was unpaired is not among them, even while its acknowledgement is awaited. */
   listDevices(): Principal[] {
-    return this.store.listPrincipals().filter((p) => p.kind !== 'agent');
+    return this.store.listPrincipals().filter((p) => p.kind !== 'agent' && !p.unpaired);
+  }
+
+  /** Devices that were sent `unpaired` and have not acknowledged it yet (spec 7.6). */
+  listUnpairedDevices(): Principal[] {
+    return this.store.listPrincipals().filter((p) => p.kind !== 'agent' && p.unpaired !== undefined);
   }
 
   getAgent(idOrName: string): Principal {
@@ -352,13 +376,19 @@ export class Owner {
   }
 
   approveForget(requestId: string): string[] {
-    const { req, ids } = this.store.tx(() => {
+    const { req, ids, withdrawn } = this.store.tx(() => {
       const req = this.requireForgetRequest(requestId);
       const rec = this.store.getMemory(req.memory_id);
       this.store.deleteForgetRequest(requestId);
-      return { req, ids: rec ? this.node.forgetRecord(rec, OWNER, 'owner_confirmed', false) : [] };
+      // A device's late request to withdraw its own waiting proposal (spec 8.5): nothing to forget, it is deleted.
+      if (rec && (rec.memory.status === 'pending' || rec.memory.status === 'quarantined')) {
+        this.store.deleteMemory(rec.memory.id);
+        return { req, ids: [] as string[], withdrawn: rec.memory.id };
+      }
+      return { req, ids: rec ? this.node.forgetRecord(rec, OWNER, 'owner_confirmed', false) : [], withdrawn: undefined };
     });
     if (ids.length > 0) this.node.audit(OWNER, 'owner.forget.approve', ids, 'forgotten', { requested_by: req.principal });
+    else if (withdrawn) this.node.audit(OWNER, 'owner.forget.approve', [withdrawn], 'deleted', { requested_by: req.principal });
     return ids;
   }
 
@@ -402,6 +432,20 @@ export class Owner {
 
   tombstones(): Tombstone[] {
     return this.store.listTombstones();
+  }
+
+  /**
+   * Memories that say they were derived from a memory that has since been
+   * forgotten (spec 3.5). They are not forgotten with it: the owner is shown
+   * them, and may forget them too. Waiting proposals are included, since
+   * approving one would make it live. `from` lists the forgotten ids.
+   */
+  derivedFromForgotten(): { memory: Memory; from: string[] }[] {
+    const forgotten = new Set(this.store.listTombstones().map((t) => t.id));
+    if (forgotten.size === 0) return [];
+    return this.store.listByStatus('accepted', 'pending', 'quarantined')
+      .map((r) => ({ memory: r.memory, from: (r.memory.derived_from ?? []).filter((id) => forgotten.has(id)) }))
+      .filter((d) => d.from.length > 0);
   }
 
   /**
@@ -490,6 +534,8 @@ export class Owner {
     if (passphrase.length === 0) throw new OwnerError('The passphrase is empty.');
     const salt = randomBytes(sodium.crypto_pwhash_SALTBYTES);
     const nonce = randomBytes(sodium.crypto_aead_xchacha20poly1305_ietf_NPUBBYTES);
+    // Never below the least a writer may use (spec 10.1), whatever the constants are changed to.
+    if (PWHASH_OPSLIMIT < SEALED_EXPORT_LIMITS.minOpslimit || PWHASH_MEMLIMIT < SEALED_EXPORT_LIMITS.minMemlimit) throw new OwnerError('The key-derivation settings of this node are below what a sealed export requires.');
     const key = passphraseKey(passphrase.normalize('NFC'), salt, PWHASH_OPSLIMIT, PWHASH_MEMLIMIT);
     const ct = sodium.crypto_aead_xchacha20poly1305_ietf_encrypt(utf8.encode(JSON.stringify(file)), SEALED_EXPORT_AD, null, nonce, key);
     sodium.memzero(key);
@@ -510,7 +556,11 @@ export class Owner {
       if (!passphrase) throw new OwnerError('This export is sealed. Give its passphrase.');
       const sealed = parsed as SealedExportFile;
       const [salt, nonce, ct] = [fromB64u(sealed.kdf.salt), fromB64u(sealed.nonce), fromB64u(sealed.ct)];
-      // The file names its own Argon2id cost, and the schema sets no upper bound on it.
+      // The file names its own Argon2id cost. A crafted file must not be able to exhaust this machine:
+      // above the limits the spec lets a reader set, it is refused before any work is done (spec 10.1).
+      if (sealed.kdf.opslimit > SEALED_EXPORT_LIMITS.maxOpslimit || sealed.kdf.memlimit > SEALED_EXPORT_LIMITS.maxMemlimit) {
+        throw new OwnerError('This export asks for key-derivation settings this node cannot run.');
+      }
       const derive = (phrase: string) => {
         try {
           return passphraseKey(phrase, salt, sealed.kdf.opslimit, sealed.kdf.memlimit);
@@ -574,10 +624,9 @@ export class Owner {
         observed_at: m.observed_at,
         ...(derived.length > 0 && { derived_from: derived }),
       };
-      const name = `Import: ${m.source.name}`;
       try {
         const result = this.node.submit(input, {
-          source: { kind: 'import', id: batch, name: [...name].slice(0, 64).join('') },
+          source: { kind: 'import', id: batch, name: importSourceName(m.source) },
           trust: { kind: 'import', trusted: opts.trusted === true, recorded: { confirmed: m.confirmed, sensitivity: m.sensitivity } },
         });
         if (result.status === 'accepted') idMap.set(m.id, result.id);
@@ -681,7 +730,7 @@ export class Owner {
     const legacy = stored !== undefined && (stored.identity_seed !== undefined || stored.backup_key !== undefined);
     if (!legacy) {
       // An earlier attempt erased the secret but could not empty the write-ahead log: try again.
-      if (this.store.getSecret<boolean>('erase_pending') && this.store.flush()) this.store.deleteSecret('erase_pending');
+      this.store.finishErasing();
       return false;
     }
     if (typeof stored.identity_seed !== 'string' || typeof stored.backup_key !== 'string') throw new OwnerError('The stored identity of this node is incomplete. Restore a backup with your recovery key.');
@@ -850,6 +899,8 @@ export class Owner {
    * the daily housekeeping and any backup that is due.
    */
   housekeeping(): void {
+    // A forget whose erased pages could not be cleared from the write-ahead log at the time (spec 3.5).
+    this.store.finishErasing();
     if (this.checkReplaced()) return;
     this.sweepIfDue();
     this.backupIfDue();

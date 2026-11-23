@@ -14,6 +14,9 @@ import { slotName, timestamp } from './model.ts';
 // plaintext index column can be checked against it. Stores at 1 are re-sealed once, on open.
 const SCHEMA_VERSION = 2;
 
+/** How long an answer to a device is kept after the later of the answer and the message's `sent_at` (spec 8.5). */
+export const RESULT_KEEP_MS = 31 * 24 * 60 * 60 * 1000;
+
 const DDL = `
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS principals (
@@ -66,7 +69,10 @@ CREATE INDEX IF NOT EXISTS link_sent_memory ON link_sent (memory_id);
 CREATE TABLE IF NOT EXISTS link_tombstones (device TEXT NOT NULL, memory_id TEXT NOT NULL, seq INTEGER NOT NULL, acked INTEGER NOT NULL DEFAULT 0, at_ms INTEGER NOT NULL, tag BLOB NOT NULL, PRIMARY KEY (device, memory_id));
 CREATE INDEX IF NOT EXISTS link_tombstones_memory ON link_tombstones (memory_id);
 CREATE TABLE IF NOT EXISTS link_outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, inbox TEXT NOT NULL, device TEXT, created_ms INTEGER NOT NULL, envelope BLOB NOT NULL);
-CREATE TABLE IF NOT EXISTS link_results (device TEXT NOT NULL, ref TEXT NOT NULL, at_ms INTEGER NOT NULL, sealed BLOB NOT NULL, PRIMARY KEY (device, ref));
+-- The answers the node gave each device, by the id of the uplink message they answer (spec 8.5, "Answers").
+-- at_ms: when it was answered. keep_until_ms: 31 days after the later of that and the message's sent_at.
+-- last_sent_ms: when the result was last queued as a downlink message (0: never under the current node keys).
+CREATE TABLE IF NOT EXISTS link_results (device TEXT NOT NULL, ref TEXT NOT NULL, at_ms INTEGER NOT NULL, sealed BLOB NOT NULL, keep_until_ms INTEGER NOT NULL DEFAULT 0, last_sent_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (device, ref));
 CREATE TABLE IF NOT EXISTS link_buffer (device TEXT NOT NULL, seq INTEGER NOT NULL, received_ms INTEGER NOT NULL, sealed BLOB NOT NULL, PRIMARY KEY (device, seq));
 `;
 
@@ -120,6 +126,7 @@ export class Store {
     // Several agents may each run their own server process over the same file.
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;');
     this.db.exec(DDL);
+    this.addResultColumns();
     const check = this.db.prepare('SELECT value FROM meta WHERE key = ?').get('key_check') as { value: Uint8Array } | undefined;
     if (!check) {
       this.db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('key_check', seal(keys.record, 'meta:key_check', { schema: SCHEMA_VERSION }));
@@ -134,6 +141,27 @@ export class Store {
       if (schema < SCHEMA_VERSION) this.upgrade();
     }
     this.strict = true;
+  }
+
+  /**
+   * A store made before the node kept answers by message id has a link_results table without the
+   * two columns that rule needs. They are added in place: an old row is kept for 31 days from its
+   * answer, and counts as sent when it was answered.
+   */
+  private addResultColumns(): void {
+    const columns = (this.db.prepare('PRAGMA table_info(link_results)').all() as { name: string }[]).map((c) => c.name);
+    if (columns.includes('keep_until_ms') && columns.includes('last_sent_ms')) return;
+    this.tx(() => {
+      const now = (this.db.prepare('PRAGMA table_info(link_results)').all() as { name: string }[]).map((c) => c.name);
+      if (!now.includes('keep_until_ms')) {
+        this.db.exec('ALTER TABLE link_results ADD COLUMN keep_until_ms INTEGER NOT NULL DEFAULT 0');
+        this.db.prepare('UPDATE link_results SET keep_until_ms = at_ms + ?').run(RESULT_KEEP_MS);
+      }
+      if (!now.includes('last_sent_ms')) {
+        this.db.exec('ALTER TABLE link_results ADD COLUMN last_sent_ms INTEGER NOT NULL DEFAULT 0');
+        this.db.exec('UPDATE link_results SET last_sent_ms = at_ms');
+      }
+    });
   }
 
   /** While false (only during an upgrade), records sealed the old way are accepted. */
@@ -182,9 +210,11 @@ export class Store {
     if (this.txDepth > 0) return fn();
     this.db.exec('BEGIN IMMEDIATE');
     this.txDepth = 1;
+    let erased = false;
     try {
       const out = fn();
       this.db.exec('COMMIT');
+      erased = this.erasedInTx;
       return out;
     } catch (err) {
       this.db.exec('ROLLBACK');
@@ -192,7 +222,30 @@ export class Store {
     } finally {
       this.txDepth = 0;
       this.backupMarked = false;
+      this.erasedInTx = false;
+      // A memory was forgotten in this transaction. Its sealed record was overwritten in the database
+      // file (secure_delete), but the write-ahead log still holds the pages as they were before. Empty
+      // it now, so that the erased fields are physically gone (spec 3.5, step 2).
+      if (erased) this.emptyLogAfterErasing();
     }
+  }
+
+  private erasedInTx = false;
+
+  private emptyLogAfterErasing(): void {
+    try {
+      // Another process reading the store can keep the log from being emptied. Then the fact is kept,
+      // and every process that keeps the node open tries again (`finishErasing`).
+      if (!this.flush()) this.setSecret('erase_pending', true);
+    } catch { /* the store is busy or closing: the next forget, or the next start, empties the log */ }
+  }
+
+  /** Empties the write-ahead log if an earlier attempt after a forget could not. Returns false while it still cannot. */
+  finishErasing(): boolean {
+    if (!this.getSecret<boolean>('erase_pending')) return true;
+    if (!this.flush()) return false;
+    this.deleteSecret('erase_pending');
+    return true;
   }
 
   // ---- changes a restore must not lose (spec 10.3) ---------------------------
@@ -249,9 +302,11 @@ export class Store {
    * The results the node sent each device, by the id of the uplink message they
    * answer, for backups (spec 10.3, `answered`). The link owns the table.
    */
-  linkAnswered(sinceMs: number): { device: string; ref: string; at_ms: number; results: Record<string, unknown>[] }[] {
-    const rows = this.db.prepare('SELECT device, ref, at_ms, sealed FROM link_results WHERE at_ms >= ? ORDER BY device, at_ms, ref').all(sinceMs) as { device: string; ref: string; at_ms: number; sealed: Uint8Array }[];
-    return rows.map((r) => ({ device: r.device, ref: r.ref, at_ms: r.at_ms, results: open<Record<string, unknown>[]>(this.keys.record, `link_results:${r.device}:${r.ref}`, r.sealed) }));
+  linkAnswered(nowMs: number): { device: string; ref: string; at_ms: number; keep_until_ms: number; results: Record<string, unknown>[] }[] {
+    // Every answer the node still keeps: a restored node must be able to give each of them again, or it
+    // could apply a resent message a second time.
+    const rows = this.db.prepare('SELECT device, ref, at_ms, keep_until_ms, sealed FROM link_results WHERE keep_until_ms > ? ORDER BY device, at_ms, ref').all(nowMs) as { device: string; ref: string; at_ms: number; keep_until_ms: number; sealed: Uint8Array }[];
+    return rows.map((r) => ({ device: r.device, ref: r.ref, at_ms: r.at_ms, keep_until_ms: r.keep_until_ms, results: open<Record<string, unknown>[]>(this.keys.record, `link_results:${r.device}:${r.ref}`, r.sealed) }));
   }
 
   /** How many paired devices were sent any of these memories and have not yet been told to delete them. */
@@ -412,6 +467,16 @@ export class Store {
     return rows.map((r) => this.grantFromRow(r));
   }
 
+  /** Deletes every grant of one principal, at once (spec 7.6: an unpaired device). */
+  deleteGrantsOf(principal: string): number {
+    this.generation++;
+    return this.tx(() => {
+      const deleted = Number(this.db.prepare('DELETE FROM grants WHERE principal = ?').run(principal).changes);
+      if (deleted > 0) this.markBackupDue();
+      return deleted;
+    });
+  }
+
   deleteGrant(id: string): boolean {
     this.generation++;
     return this.tx(() => {
@@ -457,6 +522,12 @@ export class Store {
     this.tx(() => {
       this.db.prepare('UPDATE memories SET status = ?, source_id = NULL, slot_idx = NULL, updated_at_ms = ?, sealed = ?, lineage = ? WHERE id = ?')
         .run('forgotten', Date.parse(t.updated_at), seal(this.keys.record, `memories:${t.id}`, { tombstone: t, lineage }), lineage, t.id);
+      // Everything computed from the erased fields goes too (spec 3.5, step 2). This store keeps no search
+      // index, embedding or summary: search reads the sealed records. What it does keep is the slot index
+      // (cleared above) and, per device, a keyed fingerprint of the memory as it was sent. The row stays
+      // until the device has been told to delete; the fingerprint is erased now.
+      this.db.prepare("UPDATE link_sent SET stamp = '' WHERE memory_id = ?").run(t.id);
+      this.erasedInTx = true;
       // A forgotten memory must be gone from the newest backup soon (spec 10.3).
       this.markBackupDue();
     });

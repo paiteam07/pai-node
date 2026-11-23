@@ -292,7 +292,8 @@ describe('restoring a backup', () => {
     const q = owner.queue();
     assert.deepEqual(q.pending.map((r) => [r.memory.id, r.internal.reasons, r.internal.suggested_category]), [
       [ids.pending.id, ['high_sensitivity'], undefined],
-      [ids.misfiled.id, ['sensitive_content'], 'health.medical'],
+      // The content was raised to restricted, which is above the default auto-accept level: one reason for each (spec 9.5).
+      [ids.misfiled.id, ['sensitive_content', 'high_sensitivity'], 'health.medical'],
     ]);
     assert.deepEqual(q.quarantined.map((r) => [r.memory.id, r.internal.reasons]), [[ids.quarantined.id, ['payment', 'instruction_like']]]);
     assert.deepEqual(q.forgets.map((f) => [f.request.memory_id, f.request.principal, f.request.reason]), [[ids.zh.id, b.principal.id, 'The user said so.']]);

@@ -111,7 +111,7 @@ The flows below use the cloud placement. The app and hardware placements are the
 
 **When something is lost.** A device that has not acknowledged what it was sent gets the whole state again as a snapshot, after 6 hours, then a day, then every 3 days. This covers a message the relay lost when nothing followed it. It does not cover a relay that withholds everything (H24).
 
-**When the computer is off.** Devices work from their cache. Their proposals wait on the relay for up to 30 days and are processed, in order, when the node returns (§2.5).
+**When the node cannot be reached.** Devices work from their cache for up to 7 days after the last downlink message they processed in order (§8.5, "Freshness"). A running node sends each quiet device a `checkpoint` every 24 hours, so a cache lapses only when the node is off for a week or a relay holds messages back; that bound is the point of the rule. After it, the device stops using cached memories, tells its product, and asks for a resync. Proposals wait on the relay for up to 30 days and are processed when the node returns (§2.5).
 
 **When the node moves to a new computer.** After a restore, the new node has new keys and a new inbox and issues the next certificate. It sends each device the certificate and then a snapshot. The device checks the certificate against the identity key it stored at pairing, starts both streams again, and sends its unanswered requests to the new node. Nothing is paired again (§7.3, §8.5).
 

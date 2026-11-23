@@ -1,7 +1,10 @@
 // The link worker: the one part of the node that talks to the relay.
 //
-// It runs inside the long-lived owner processes (the desktop app, `pai-node
-// ui`, `pai-node run`). The servers that AI clients start never run it. All it
+// It runs in every process that keeps the node open: the desktop app,
+// `pai-node ui`, `pai-node run`, and the servers that AI clients start. A
+// tombstone, a grant change or a `checkpoint` must go out whenever the node
+// runs, including when it runs only to serve an agent (spec 3.5, step 4). The
+// lease lets one of them at a time talk to the relay. All a worker
 // does is move envelopes: what link.ts left in the outbox goes to the relay,
 // and what the relay holds for the node goes to link.ts. Every decision is
 // made there, in one transaction on the shared store, so a second worker that
@@ -37,6 +40,8 @@ export interface TickReport {
 }
 
 const UPLINK_PAGES_PER_TICK = 10;
+/** Outcomes of `Link.receive` for a message that was dealt with as its sender meant. Any other outcome is a drop, and is logged. */
+const HANDLED = new Set(['processed', 'processed_late', 'answered_again', 'too_old', 'duplicate', 'buffered', 'unpair_confirmed']);
 const POISON_ATTEMPTS = 3;
 const IDLE_RETRY_MS = 10 * 60_000;
 
@@ -167,6 +172,18 @@ export class LinkWorker {
         this.link.resendCertificate();
       }
       report.delivered = await this.flush(relay);
+      // After the node's keys were replaced: the inbox it used before is deleted once every device has
+      // switched to the new certificate, or after 30 days (spec 7.6).
+      for (const old of this.link.oldInboxesToDelete()) {
+        try {
+          await relay.deleteInbox(old.inbox, old.key.privateKey);
+          this.link.oldInboxDeleted(old.inbox);
+        } catch (err) {
+          // Gone already is as good as deleted. Anything else is tried again on a later pass.
+          if (err instanceof RelayError && err.status === 404) this.link.oldInboxDeleted(old.inbox);
+          else if (err instanceof RelayError && err.status === 0) throw err;
+        }
+      }
     } catch (err) {
       // A relay that is down or slow is normal. Everything is still in the store and the next pass tries again.
       report.problem = err instanceof RelayError ? (err.status === 0 ? 'unreachable' : `relay_${err.status}`) : err instanceof LinkError ? err.message : 'internal';
@@ -270,7 +287,7 @@ export class LinkWorker {
           outcome = 'failed';
         }
         done.push(m.msg_id);
-        if (outcome === 'processed' || outcome === 'duplicate' || outcome === 'buffered') handled++;
+        if (HANDLED.has(outcome)) handled++;
         else this.dropped[outcome] = (this.dropped[outcome] ?? 0) + 1;
       }
       if (done.length > 0) await relay.ack(config.inbox, key.privateKey, done);
@@ -319,13 +336,19 @@ export class LinkWorker {
 
   // ---- running continuously ---------------------------------------------------------
 
-  /** Starts ticking, and keeps a `listen` stream open so uplink messages are fetched as they arrive (spec 8.5). */
-  start(intervalMs = 2000): void {
+  /**
+   * Starts ticking, and keeps a `listen` stream open so uplink messages are fetched as they arrive (spec 8.5).
+   * With `listen: false` it only ticks, and fetches the inbox every `pollEveryMs`: for a process that must
+   * be able to end by itself, such as a server an AI client started, which an open stream would keep alive.
+   */
+  start(intervalMs = 2000, opts: { listen?: boolean } = {}): void {
     if (this.timer) return;
     this.timer = setInterval(() => void this.tick(), intervalMs);
     this.timer.unref();
-    this.listenAbort = new AbortController();
-    void this.listenLoop(this.listenAbort.signal);
+    if (opts.listen !== false) {
+      this.listenAbort = new AbortController();
+      void this.listenLoop(this.listenAbort.signal);
+    }
     void this.tick();
   }
 

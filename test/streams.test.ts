@@ -125,7 +125,8 @@ describe('link: forgetting reaches every device (spec 2.4, 8.5)', () => {
   after(() => b.close());
 
   it('tells each device that holds the memory, and counts confirmations', async () => {
-    const agent = b.t.agent('Assistant', [rw('*')]);
+    // A ceiling of high: the agent reads back the high-sensitivity memory it wrote, and so may forget it (spec 6.3).
+    const agent = b.t.agent('Assistant', [rw('*', { max_sensitivity: 'high' })]);
     const a = await b.pair(READ_ALL);
     const c = await b.pair(READ_ALL, { profile: CLOUD });
     const elsewhere = await b.pair([{ category: 'goal.*', actions: ['read'] }]);
@@ -142,9 +143,12 @@ describe('link: forgetting reaches every device (spec 2.4, 8.5)', () => {
     assert.equal(b.t.store.devicesHolding([m.id]), 2);
 
     assert.ok(!a.device.memories().some((x) => x.id === home.id));
-    assert.equal(b.t.call(agent, 'memory_forget', { id: home.id }).devices_notified, 0);
+    const nobody = b.t.call(agent, 'memory_forget', { id: home.id });
+    assert.deepEqual([nobody.devices_notified, nobody.message], [0, 'Forgotten. No device holds a copy.']);
     const forgotten = b.t.call(agent, 'memory_forget', { id: m.id });
     assert.equal(forgotten.devices_notified, 2, 'two devices hold it; the third never did');
+    // Forgotten here; on the devices it is still being removed until each acknowledges (spec 5.7).
+    assert.equal(forgotten.message, 'Forgotten. Removing it from 2 devices.');
     assert.deepEqual(b.link.deletionProgress([m.id]), { told: 2, confirmed: 0 });
     await b.tick();
     const events = await a.sync();
@@ -234,15 +238,19 @@ describe('link: what devices send (spec 8.4, 8.5)', () => {
     assert.ok(d.device.memories().some((m) => m.id === theirs.id), 'still there until the owner agrees');
   });
 
-  it('processes messages in seq order: duplicates are ignored, a gap is buffered, and after a day it is skipped', async () => {
+  it('processes messages in seq order: a gap is buffered, after a day it is skipped, and a propose is decided by its id', async () => {
     await b.tick();
     const base = await upSeq(d);
     const propose = (seq: number, text: string) => rawUplink(b, d, { type: 'propose', seq, body: { proposals: [{ category: 'schedule.habits', content: text }] } });
     const has = (text: string) => b.t.owner.listMemories().some((m) => m.content === text);
 
-    assert.equal(b.link.receive(await propose(base + 1, 'Walks on Monday.')), 'processed');
-    assert.equal(b.link.receive(await propose(base + 1, 'Walks on Monday again.')), 'duplicate');
-    assert.ok(!has('Walks on Monday again.'));
+    const monday = await propose(base + 1, 'Walks on Monday.');
+    assert.equal(b.link.receive(monday), 'processed');
+    // The same message again: it was answered, so it is never processed again (spec 8.5, "Answers").
+    assert.equal(b.link.receive(monday), 'answered_again');
+    assert.equal(b.t.owner.listMemories().filter((m) => m.content === 'Walks on Monday.').length, 1);
+    // Anything that is not a propose or forget at a seq already passed is a duplicate and is ignored.
+    assert.equal(b.link.receive(await rawUplink(b, d, { type: 'resync', seq: base + 1, body: {} })), 'duplicate');
 
     // seq base+2 is missing: base+3 and base+4 wait.
     assert.equal(b.link.receive(await propose(base + 3, 'Walks on Wednesday.')), 'buffered');
@@ -258,7 +266,11 @@ describe('link: what devices send (spec 8.4, 8.5)', () => {
     b.t.advance(2 * MINUTE);
     assert.equal(b.link.skipStaleGaps(), 1);
     assert.ok(has('Walks on Sunday.'));
-    assert.equal(b.link.receive(await propose(base + 5, 'Walks on Friday.')), 'duplicate', 'the gap was skipped; what was in it is now too late');
+    // The gap was skipped. A propose from it that arrives later was never answered: it is still processed, once.
+    const friday = await propose(base + 5, 'Walks on Friday.');
+    assert.equal(b.link.receive(friday), 'processed_late');
+    assert.equal(b.link.receive(friday), 'answered_again');
+    assert.equal(b.t.owner.listMemories().filter((m) => m.content === 'Walks on Friday.').length, 1);
 
     // Far too many messages ahead are not kept.
     for (let i = 0; i < LINK_LIMITS.bufferedMessages; i++) {
@@ -462,14 +474,22 @@ describe('link: grants and unpairing (spec 6.5, 7.6, 8.6)', () => {
     const late = await rawUplink(b, d, { type: 'propose', seq: st.up_seq + 1, body: { proposals: [{ category: 'profile.name', content: 'Goes by Alex.' }] } });
 
     b.link.unpair(d.principal.id);
-    assert.equal(b.t.store.getPrincipal(d.principal.id), undefined);
+    // Its grants are gone at once. Its record stays, only so that its acknowledgement can be read (spec 7.6).
     assert.equal(b.t.store.listGrants(d.principal.id).length, 0);
+    assert.ok(b.t.store.getPrincipal(d.principal.id)!.unpaired);
+    assert.ok(!b.t.owner.listDevices().some((p) => p.id === d.principal.id), 'it is not a paired device any more');
+    assert.throws(() => b.t.owner.addGrant(d.principal.id, { category: 'profile.*', actions: ['read'] }), /No device/);
+    assert.equal(b.link.receive(late), 'unpaired_sender', 'nothing it sends is accepted, except the acknowledgement');
     await b.tick();
     const events = await d.sync();
     assert.deepEqual(events.map((e) => e.type), ['purge', 'unpaired']);
     assert.equal(d.device.status, 'unpaired');
     assert.deepEqual(d.device.memories(), []);
     assert.equal((await d.storage.load())!.keys, undefined, 'the keys are gone too');
+    // Its acknowledgement arrives: the node deletes its keys, and the owner sees that it confirmed.
+    await b.tick();
+    assert.equal(b.t.store.getPrincipal(d.principal.id), undefined);
+    assert.equal(b.link.removedDevices().find((r) => r.id === d.principal.id)!.state, 'confirmed');
     assert.equal(b.link.receive(late), 'unknown_sender');
     assert.ok(!b.t.owner.listMemories().some((m) => m.content === 'Goes by Alex.'));
   });

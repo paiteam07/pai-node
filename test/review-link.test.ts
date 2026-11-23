@@ -299,7 +299,7 @@ describe('review: the device SDK', () => {
     assert.deepEqual(eventsOf((await restarted.sync()).events, 'purge').map((e) => e.ids), [[m2.id]]);
   });
 
-  it('gets an answer for a request the node skipped, so it does not send the same message for ever', async () => {
+  it('a request from a gap the node skipped is still applied, once, when it arrives later', async () => {
     const d = await b.pair([{ category: 'interest.*', actions: ['read', 'propose'] }]);
     const nodeKey = b.link.signingKey().privateKey;
     const inbox = b.link.config()!.inbox;
@@ -317,9 +317,10 @@ describe('review: the device SDK', () => {
     await b.tick();
     results.push(...eventsOf(await d.sync(), 'result'));
     assert.deepEqual(results.map((r) => r.ref).sort(), [lostRef, laterRef].sort());
+    // The node decides by message id, not by seq (spec 8.5, "Answers"): the message was never answered, so it is processed now.
     const skipped = results.find((r) => r.ref === lostRef)!;
-    assert.equal((skipped.results[0].error as { code: string }).code, 'internal');
-    assert.ok(!b.t.owner.listMemories().some((x) => x.content === 'Likes jazz.'));
+    assert.equal(skipped.results[0].status, 'accepted');
+    assert.equal(b.t.owner.listMemories().filter((x) => x.content === 'Likes jazz.').length, 1);
     // It is answered: nothing is resent an hour later.
     b.t.advance(2 * HOUR);
     await d.sync();

@@ -292,7 +292,15 @@ describe('backups after a change a restore must not lose (spec 10.3)', () => {
     // A device, put into the store as pairing does, and then unpaired through the link.
     const device = { id: 'dev_01JD8H0000000000000000000D', kind: 'device' as const, name: 'Glasses', created_at: iso(Date.now()), always_ask: false, has_key: false, device: { category: 'ai_glasses' as const, maker: 'Example', model: 'A', ...deviceKeys(), inbox: 'ibx_01JD8H0000000000000000000D' } };
     p.followedByBackup('a device is paired', () => { p.a.store.putPrincipal(device, null); }, (archive) => archive.principals.some((x) => x.id === device.id && x.sign_pk === device.device.sign_pk));
-    p.followedByBackup('a device is unpaired', () => { new Link(p.a.owner).unpair(device.id); }, (archive) => !archive.principals.some((x) => x.id === device.id));
+    // Unpaired: its record stays in the backup, marked, until it acknowledges or 30 days pass (spec 7.6, 10.3).
+    p.followedByBackup('a device is given a grant', () => { p.a.owner.addGrant(device.id, { category: 'goal.*', actions: ['read'] }); }, (archive) => archive.grants.some((g) => g.principal === device.id));
+    p.followedByBackup('a device is unpaired', () => { new Link(p.a.owner).unpair(device.id); }, (archive) => archive.principals.find((x) => x.id === device.id)?.unpaired_at !== undefined && !archive.grants.some((g) => g.principal === device.id));
+    p.followedByBackup('an unpaired device is given up on', () => {
+      const store = p.a.store;
+      const waiting = store.getPrincipal(device.id)!;
+      store.putPrincipal({ ...waiting, unpaired: { ...waiting.unpaired!, at: iso(Date.now() - 31 * 24 * 3600 * 1000) } });
+      assert.equal(new Link(p.a.owner).expireUnpaired(), 1);
+    }, (archive) => !archive.principals.some((x) => x.id === device.id));
     const before = p.a.owner.certificate()!.seq;
     p.followedByBackup('a new certificate is issued', () => { new Link(p.a.owner).rotateNodeKeys(p.a.recoveryKey); }, (archive) => Number(archive.node_cert.seq) > before);
     p.close();
@@ -344,7 +352,7 @@ describe('backups after a change a restore must not lose (spec 10.3)', () => {
     const agent = n.owner.addAgent('Assistant', [{ category: 'preference.*', actions: ['read', 'propose'] }]);
     n.owner.setBackupDir(backups);
     n.owner.backupNow();
-    const env = { PATH: process.env.PATH ?? '', PAI_NODE_HOME: home, PAI_CLIENT_KEY: agent.clientKey, PAI_HOUSEKEEPING_MS: '150' };
+    const env = { PATH: process.env.PATH ?? '', PAI_NODE_HOME: home, PAI_CLIENT_KEY: agent.clientKey, PAI_HOUSEKEEPING_MS: '150', PAI_RELAY_DEV_MAP: `${RELAY}=http://127.0.0.1:9` };
     const server = mcpServer(env);
     assert.equal((await server.call('memory_categories', {})).isError, undefined);
     const before = readdirSync(backups).length;
@@ -491,7 +499,7 @@ describe('a node that has been replaced (spec 2.2, 10.3 "Only one node writes")'
 
   it('notices at start-up, and an MCP server that is already running stops serving within its next check', async () => {
     const r = replaced();
-    const env = { PATH: process.env.PATH ?? '', PAI_NODE_HOME: r.home, PAI_CLIENT_KEY: r.agent.clientKey, PAI_HOUSEKEEPING_MS: '150' };
+    const env = { PATH: process.env.PATH ?? '', PAI_NODE_HOME: r.home, PAI_CLIENT_KEY: r.agent.clientKey, PAI_HOUSEKEEPING_MS: '150', PAI_RELAY_DEV_MAP: `${RELAY}=http://127.0.0.1:9` };
     const server = mcpServer(env);
     assert.equal((await server.call('memory_search', { query: 'tea' })).structuredContent.items.length, 1);
     r.moveAway().store.close();

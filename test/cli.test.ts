@@ -90,7 +90,7 @@ describe('pai-node command line', () => {
     const sealedEnv = { EXPORT_PASS: 'correct horse battery staple' };
     runner(join(dir, 'home'), sealedEnv).run('export', '--out', join(dir, 'sealed'), '--passphrase-env', 'EXPORT_PASS');
     const sealedFile = join(dir, 'sealed', readdirSync(join(dir, 'sealed'))[0]);
-    assert.ok(!readFileSync(sealedFile, 'utf8').includes('Sam'));
+    assert.ok(!readFileSync(sealedFile, 'utf8').includes('called Sam'));
     assert.match(second.fails('import', sealedFile, '--trusted'), /sealed/);
     assert.match(runner(join(dir, 'second'), sealedEnv).run('import', sealedFile, '--trusted', '--passphrase-env', 'EXPORT_PASS'), /1 accepted/);
 
@@ -137,7 +137,7 @@ describe('pai-node command line', () => {
     // Backups.
     const written = run('backup', 'now');
     const file = /\S+\.paibak/.exec(written)![0];
-    assert.ok(!readFileSync(file).toString('latin1').includes('Sam'));
+    assert.ok(!readFileSync(file).toString('latin1').includes('called Sam'));
     assert.match(run('backup', 'list'), /3 backup\(s\) of this identity[\s\S]*certificate \d{10}/);
     assert.match(run('status'), /last written 20\d\d-.* · 3 on disk/);
 

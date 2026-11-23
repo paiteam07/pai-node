@@ -23,7 +23,7 @@ import { sodium, utf8 } from './crypto.ts';
 import { type Identity, verifySeqSig } from './identity.ts';
 import type { AuditEntry, DeviceInfo, ForgetRequest, Grant, Memory, MemoryInternal, Principal, Tombstone } from './model.ts';
 import { PROTOCOL_VERSION } from './protocol.ts';
-import type { Store } from './store.ts';
+import { RESULT_KEEP_MS, type Store } from './store.ts';
 import { validateWith } from './validate.ts';
 
 export const BACKUP_SUFFIX = '.paibak';
@@ -35,8 +35,6 @@ const STREAM_HEADER_BYTES = sodium.crypto_secretstream_xchacha20poly1305_HEADERB
 const LOCAL_SETTINGS = new Set(['backup_dir', 'last_backup_ms', 'last_sweep_ms']);
 const HEADER_MAX_BYTES = 4096;
 const DAY = 24 * 60 * 60 * 1000;
-/** `answered` holds the results of the past 30 days (spec 10.3). */
-const ANSWERED_DAYS = 30;
 
 export class BackupError extends Error {}
 
@@ -108,6 +106,11 @@ export interface NodeExt {
    * (spec 10.3, "Checking devices"); the standard fields have no place for it.
    */
   device_last_seen?: Record<string, string>;
+  /**
+   * Per device and uplink message id: until when the answer is kept, where that is later than 31 days
+   * after the answer (spec 8.5: 31 days after the later of the answer and the message's `sent_at`).
+   */
+  answered_keep_until?: Record<string, Record<string, string>>;
 }
 
 /** What the secretstream holds (spec 10.3, schemas/backup-archive.schema.json). */
@@ -140,11 +143,15 @@ export function buildArchive(store: Store, identity: Identity, createdAt: string
   const lastSeen = Object.fromEntries(streams.filter((s) => s.state.last_seen_ms !== undefined).map((s) => [s.device, new Date(s.state.last_seen_ms!).toISOString()]));
   // What the node stores today for answered uplink messages: the results it keeps for a device that asks again.
   const answered = new Map<string, NonNullable<ArchiveStream['answered']>>();
-  for (const r of store.linkAnswered(Date.parse(createdAt) - ANSWERED_DAYS * DAY)) {
+  // Some are kept for longer than 31 days from the answer, because the message's own `sent_at` was later
+  // than the answer (a device clock that runs ahead). The standard fields have no place for that date.
+  const keepUntil: Record<string, Record<string, string>> = {};
+  for (const r of store.linkAnswered(Date.parse(createdAt))) {
     // The schema allows 1 to 20 results per message; anything else could not be restored.
     if (!devices.has(r.device) || !Array.isArray(r.results) || r.results.length < 1 || r.results.length > 20) continue;
     if (!answered.has(r.device)) answered.set(r.device, []);
     answered.get(r.device)!.push({ ref: r.ref, answered_at: new Date(r.at_ms).toISOString(), results: r.results });
+    if (r.keep_until_ms > r.at_ms + RESULT_KEEP_MS) (keepUntil[r.device] ??= {})[r.ref] = new Date(r.keep_until_ms).toISOString();
   }
   const ext: NodeExt = {
     state_version: 2,
@@ -156,6 +163,7 @@ export function buildArchive(store: Store, identity: Identity, createdAt: string
     forget_requests: store.listForgetRequests(),
     forget_events: store.listForgetEvents(),
     ...(Object.keys(lastSeen).length > 0 && { device_last_seen: lastSeen }),
+    ...(Object.keys(keepUntil).length > 0 && { answered_keep_until: keepUntil }),
   };
   return {
     format: 'pai-backup-archive',
@@ -170,6 +178,8 @@ export function buildArchive(store: Store, identity: Identity, createdAt: string
       ...(p.device && { device_category: p.device.category, maker: p.device.maker, model: p.device.model, sign_pk: p.device.sign_pk, enc_pk: p.device.enc_pk, inbox: p.device.inbox }),
       // This node accepts no key_update itself yet. It only hands on those a restored backup held, so the signed chain is not broken.
       ...(p.device?.key_updates && p.device.key_updates.length > 0 && { key_updates: p.device.key_updates }),
+      // A device that was sent `unpaired` and has not acknowledged it yet (spec 7.6). A restored node sends it `unpaired` again.
+      ...(p.device && p.unpaired && { unpaired_at: p.unpaired.at }),
     })),
     grants: store.listGrants(),
     streams: streams.map((s) => ({

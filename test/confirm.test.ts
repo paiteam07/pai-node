@@ -77,7 +77,7 @@ describe('confirming a proposal in the conversation', () => {
     // Misfiled content and restricted categories are asked about as well.
     const misfiled = { category: 'preference.food', content: 'The user has type 2 diabetes and avoids sugar.' };
     const m = t.answer(a, 'memory_propose', misfiled, t.ask(a, 'memory_propose', misfiled), undefined);
-    assert.deepEqual([m.reasons, m.suggested_category], [['sensitive_content'], 'health.medical']);
+    assert.deepEqual([m.reasons, m.suggested_category], [['sensitive_content', 'high_sensitivity'], 'health.medical']);
     const sleep = { category: 'health.sleep', content: 'The user slept six hours last night.' };
     assert.equal(t.answer(a, 'memory_propose', sleep, t.ask(a, 'memory_propose', sleep), { action: 'accept', confirm: true }).sensitivity, 'restricted');
   });
@@ -133,7 +133,7 @@ describe('confirming a forget in the conversation', () => {
     assert.equal(asked.message, 'Forget this memory from Writer? "The user likes tea."');
     assert.equal(t.owner.queue().forgets.length, 1, 'queued while the owner is asked');
     const r = t.answer(reader, 'memory_forget', args, asked, { action: 'accept', confirm: true });
-    assert.deepEqual(r, { id: m.id, status: 'forgotten', reasons: ['owner_confirmed'], message: 'Forgotten on every device.', devices_notified: 0 });
+    assert.deepEqual(r, { id: m.id, status: 'forgotten', reasons: ['owner_confirmed'], message: 'Forgotten. No device holds a copy.', devices_notified: 0 });
     assert.deepEqual([t.owner.queue().forgets.length, t.owner.tombstones().map((x) => x.id)], [0, [m.id]]);
   });
 

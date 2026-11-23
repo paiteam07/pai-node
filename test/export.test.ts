@@ -66,7 +66,8 @@ describe('export', () => {
     const sealed = t.owner.sealExport(file, 'correct horse battery staple');
     assert.equal(validateWith('export.schema.json', sealed), undefined);
     assert.deepEqual([sealed.format, sealed.kdf.alg, sealed.kdf.opslimit, sealed.kdf.memlimit], ['pai-export-sealed', 'argon2id13', 3, 268435456]);
-    assert.ok(!JSON.stringify(sealed).includes('Sam'));
+    // A whole phrase, not three letters: the ciphertext is base64 text, and three letters turn up in it by chance.
+    assert.ok(!JSON.stringify(sealed).includes('called Sam'));
     assert.deepEqual(t.owner.openExport(JSON.stringify(sealed), 'correct horse battery staple'), file);
     assert.throws(() => t.owner.openExport(JSON.stringify(sealed), 'wrong passphrase'), OwnerError);
     assert.throws(() => t.owner.openExport(JSON.stringify(sealed)), /sealed/);

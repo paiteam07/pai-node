@@ -1,5 +1,5 @@
 // The link's part of restoring a backup on a new machine (spec 7.3, steps 4 and 5; 10.3 "Checking devices").
-import { type BackupArchive, BackupError } from '../backup.ts';
+import { type BackupArchive, BackupError, EXT_KEY, type NodeExt } from '../backup.ts';
 import type { RecoveryKeys } from '../identity.ts';
 import type { Owner } from '../owner.ts';
 import { verifyNodeCert } from '../wire/pairing.ts';
@@ -34,7 +34,8 @@ export interface LinkRestore {
  * is the highest in the backup folder), and queues that certificate for every
  * device in the store. Devices trust the identity key, so nothing has to be
  * paired again. Those in `unpair` are told `unpaired` instead of getting a
- * snapshot. The stream positions in the backup are not continued: both
+ * snapshot; the node then waits for their acknowledgement as after any
+ * unpairing (spec 7.6). The stream positions in the backup are not continued: both
  * streams start again under the new keys (spec 8.5).
  */
 export function restoreLink(owner: Owner, keys: RecoveryKeys, archive: BackupArchive, opts: { previousSeq: number; unpair?: Iterable<string> }): LinkRestore {
@@ -46,8 +47,12 @@ export function restoreLink(owner: Owner, keys: RecoveryKeys, archive: BackupArc
   const config = link.adoptAfterRestore(keys, { relay: cert.relay, previousSeq: Math.max(opts.previousSeq, cert.seq), unpair });
   const remaining = new Set(owner.listDevices().map((p) => p.id));
   let answered = 0;
+  // This implementation's own note of answers that are kept for longer than 31 days (see backup.ts).
+  const keepUntil = (archive.ext?.[EXT_KEY] as Partial<NodeExt> | undefined)?.answered_keep_until ?? {};
   for (const stream of archive.streams) {
-    if (remaining.has(stream.principal) && stream.answered) answered += link.restoreAnswered(stream.principal, stream.answered);
+    // The restored `answered` results are used (spec 10.3): a device that resends a message the old node
+    // already answered gets that answer again, and the message is not applied a second time.
+    if (remaining.has(stream.principal) && stream.answered) answered += link.restoreAnswered(stream.principal, stream.answered, keepUntil[stream.principal] ?? {});
   }
   return { cert_seq: config.cert.seq, relay: config.relay, reconnected: remaining.size, unpaired: before - remaining.size, answered };
 }

@@ -298,7 +298,7 @@ describe('the interface: the owner\'s tasks', () => {
       // The interface sees what the agents' processes wrote, without a restart.
       assert.deepEqual((await get('/api/overview')).counts, { accepted: 2, pending: 1, quarantined: 2, forgets: 1, tombstones: 0, agents: 2, devices: 0, device_requests: 0 });
       const q = await get('/api/queue');
-      assert.deepEqual([q.pending[0].memory.id, q.pending[0].reasons, q.pending[0].suggested_category, q.pending[0].would_replace], [sick.id, ['sensitive_content'], 'health.medical', null]);
+      assert.deepEqual([q.pending[0].memory.id, q.pending[0].reasons, q.pending[0].suggested_category, q.pending[0].would_replace], [sick.id, ['sensitive_content', 'high_sensitivity'], 'health.medical', null]);
       assert.deepEqual(q.quarantined.map((x: any) => x.memory.id).sort(), [pay.id, pay2.id].sort());
       assert.ok(q.quarantined.every((x: any) => x.reasons.length > 0));
       assert.deepEqual([q.forgets[0].agent, q.forgets[0].memory.id, q.forgets[0].reason], ['Reader', tea.id, 'The user said this is wrong.']);
@@ -361,12 +361,16 @@ describe('the interface: the owner\'s tasks', () => {
     assert.equal(forced.status, 'accepted');
 
     const plain = await post('/api/memories/add', { category: 'preference.food', content: 'The user likes tea.' });
-    assert.deepEqual(await post('/api/memories/forget', { id: plain.id }), { forgotten: [plain.id], deleted: false });
-    assert.deepEqual(await post('/api/memories/forget', { id: risky.id }), { forgotten: [], deleted: true });
+    assert.deepEqual(await post('/api/memories/forget', { id: plain.id }), { forgotten: [plain.id], deleted: false, devices: 0 });
+    assert.deepEqual(await post('/api/memories/forget', { id: risky.id }), { forgotten: [], deleted: true, devices: 0 });
     const gone = await post('/api/memories/forget', { id: 'profile.name#preferred' });
     assert.equal(gone.forgotten.length, 2, 'the whole history goes');
     assert.equal((await refused('/api/memories/forget', { id: plain.id })).status, 400);
     assert.deepEqual([(await get('/api/memories')).memories.length, (await get('/api/memories')).tombstones], [1, 3]);
+    // Memories derived from a forgotten one are listed for the owner (spec 3.5); here there are none.
+    assert.deepEqual((await get('/api/memories')).derived_from_forgotten, []);
+    // Removed devices, with whether each confirmed (spec 7.6); here there are none.
+    assert.deepEqual((await get('/api/devices')).removed, []);
   });
 
   it('writes backups, and restores one into a new home', async () => {

@@ -1,7 +1,11 @@
 // Tool execution errors (spec 5.2.6).
 import type { Action } from './model.ts';
 
-export type ErrorCode = 'invalid_argument' | 'permission_denied' | 'not_found' | 'rate_limited' | 'node_locked' | 'internal';
+/**
+ * `node_unreachable` comes only from a device bridge whose cache is no longer current (spec 5.2.6, 5.11).
+ * A node never returns it; it is listed so that the type covers every code in the schemas.
+ */
+export type ErrorCode = 'invalid_argument' | 'permission_denied' | 'not_found' | 'rate_limited' | 'node_locked' | 'node_unreachable' | 'internal';
 
 export interface ToolErrorBody {
   code: ErrorCode;

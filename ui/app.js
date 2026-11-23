@@ -781,8 +781,9 @@ async function memoryDialog(id) {
     run: async () => {
       const yes = await ask({ title: t('memory.forget.title'), text: t('memory.forget.text', { content: m.content }), confirm: t('memory.forget'), danger: true });
       if (!yes) return false;
-      await post('/api/memories/forget', { id: m.id });
-      toast(t('memory.forgotten'));
+      const done = await post('/api/memories/forget', { id: m.id });
+      // Forgotten here at once; devices that hold a copy are still being told (the Devices page shows which confirmed).
+      toast(done.devices > 0 ? t('memory.forgotten.devices', { n: done.devices }) : t('memory.forgotten'));
       await renderView();
       await poll();
       return true;
@@ -831,6 +832,14 @@ async function memoriesView(page) {
   } else {
     draw();
     add(page, h('div', { class: 'toolbar' }, search, filter), count, list);
+  }
+  // Memories that say they were derived from one that has been forgotten: shown, with the offer to forget them too.
+  if (data.derived_from_forgotten.length > 0) {
+    add(page, h('article', { class: 'card risky' },
+      h('h2', {}, t('memories.derived.title')),
+      h('p', { class: 'note' }, t('memories.derived.lead')),
+      h('div', { class: 'list' }, data.derived_from_forgotten.map((m) => h('button', { class: 'list-row', type: 'button', onclick: () => attempt(() => memoryDialog(m.id)) }, memoryBlock(m)))),
+    ));
   }
   if (data.tombstones > 0) add(page, h('p', { class: 'foot' }, t('memories.tombstones', { n: data.tombstones })));
   return true;
@@ -1101,7 +1110,8 @@ function qrImage(rows) {
 }
 
 function requestedText(requested) {
-  return requested.length === 0 ? t('devices.request.nothing') : requested.map((r) => `${r.category}: ${r.actions.map((a) => label('action', a)).join(t('grant.and'))}`).join(' · ');
+  // Each entry with the ceiling it asks for: medium unless the request names another (spec 7.4).
+  return requested.length === 0 ? t('devices.request.nothing') : requested.map((r) => `${r.category}: ${r.actions.map((a) => label('action', a)).join(t('grant.and'))} (${t('devices.request.upto', { level: label('sens', r.max_sensitivity ?? 'medium') })})`).join(' · ');
 }
 
 /**
@@ -1114,6 +1124,11 @@ function noticeWithMaker(key, maker) {
   return h('p', { class: 'notice' }, before, h('strong', {}, `\u201c${maker}\u201d`), after);
 }
 
+/** What a device says about itself, set in quotation marks: it must not read as part of the interface's own words (spec 7.4). */
+function quoted(text) {
+  return `\u201c${text}\u201d`;
+}
+
 /** The owner's answer to a pairing request: all, some or none of what was asked, never more. */
 function approveDialog(invite) {
   const r = invite.request;
@@ -1123,15 +1138,17 @@ function approveDialog(invite) {
     const top = g.category.split('.')[0];
     const restricted = meta.categories.some((c) => c.restricted && c.category === top);
     const box = h('input', { type: 'checkbox', checked: !restricted });
-    const max = h('select', {}, levels.map((l) => h('option', { value: l, selected: l === (restricted ? 'restricted' : 'medium') }, label('sens', l))));
-    return { g, box, max, restricted };
+    // The ceiling can only be lowered: the choices end at the one the device asked for (medium if it named none).
+    const asked = g.max_sensitivity ?? 'medium';
+    const max = h('select', {}, levels.slice(0, levels.indexOf(asked) + 1).map((l) => h('option', { value: l, selected: l === asked }, label('sens', l))));
+    return { g, box, max, restricted, asked };
   });
   const read = () => rows.filter((x) => x.box.checked).map((x) => ({ category: x.g.category, actions: x.g.actions, max_sensitivity: x.max.value }));
   dialog({
     title: t('devices.approve.title'),
     wide: true,
     body: h('div', { class: 'stack' },
-      h('p', {}, h('strong', {}, r.name), ` · ${r.generic_name} · ${r.maker} ${r.model}`),
+      h('p', {}, h('strong', {}, quoted(r.name)), ` · ${r.generic_name} · ${quoted(r.maker)} ${quoted(r.model)}`),
       noticeWithMaker(r.kind === 'cloud' ? 'devices.notice.cloud' : 'devices.notice.device', r.maker),
       field(t('devices.approve.name'), name, t('devices.approve.name.hint')),
       h('h3', {}, t('devices.approve.asks')),
@@ -1139,7 +1156,7 @@ function approveDialog(invite) {
         ? h('p', { class: 'note' }, t('devices.request.nothing'))
         : h('div', { class: 'grant-list' }, rows.map((x) => h('label', { class: 'grant' },
           h('span', { class: 'grant-text' }, x.box, h('code', {}, x.g.category), x.g.actions.map((a) => chip(label('action', a))), x.restricted && chip(t('devices.approve.restricted'), 'bad')),
-          h('span', { class: 'dim' }, t('devices.approve.upto'), ' ', x.max),
+          h('span', { class: 'dim' }, t('devices.request.upto', { level: label('sens', x.asked) }), ' · ', t('devices.approve.upto'), ' ', x.max),
         ))),
       h('p', { class: 'note' }, t('devices.approve.hint')),
     ),
@@ -1245,14 +1262,24 @@ async function devicesView(page) {
     const r = invite.request;
     add(page, h('article', { class: 'card risky' },
       h('h2', {}, t('devices.request.title', { name: r.name })),
-      h('p', { class: 'dim' }, `${r.generic_name} · ${r.maker} ${r.model}`),
+      h('p', { class: 'dim' }, `${r.generic_name} · ${quoted(r.maker)} ${quoted(r.model)}`),
       h('p', {}, t('devices.request.asks'), ' ', requestedText(r.requested)),
       h('div', { class: 'row' }, button(t('devices.request.review'), () => approveDialog(invite), 'primary'), button(t('devices.decline'), change('/api/devices/decline', { id: invite.id }), 'danger')),
     ));
   }
 
+  // Removed devices, and whether each confirmed that it deleted what it held.
+  const removedCard = () => data.removed.length > 0 && add(page, h('article', { class: 'card' },
+    h('h2', {}, t('devices.removed.title')),
+    h('p', { class: 'note' }, t('devices.removed.lead')),
+    data.removed.map((r) => h('p', {}, h('strong', {}, r.name), ` · ${r.generic_name} · `,
+      r.state === 'waiting' ? t('devices.removed.waiting', { when: when(r.unpaired_at) })
+        : r.state === 'confirmed' ? t('devices.removed.confirmed', { when: when(r.ended_at) })
+          : t('devices.removed.unconfirmed', { when: when(r.unpaired_at) }))),
+  ));
   if (data.devices.length === 0 && data.requests.length === 0) {
     add(page, empty(t('devices.empty.title'), t('devices.empty.text'), button(t('devices.add'), addDeviceDialog, 'primary')));
+    removedCard();
     return true;
   }
   for (const dv of data.devices) {
@@ -1292,6 +1319,7 @@ async function devicesView(page) {
       ),
     ));
   }
+  removedCard();
   return true;
 }
 

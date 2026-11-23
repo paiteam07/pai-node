@@ -20,7 +20,7 @@ describe('memory_forget', () => {
     const m = t.call(a, 'memory_propose', { category: 'preference.food', key: 'coffee', content: 'The user drinks flat whites.', value: { drink: 'flat white' }, lang: 'en', confidence: 0.8 });
     t.advance(MINUTE);
     const r = t.call(a, 'memory_forget', { id: m.id });
-    assert.deepEqual(r, { id: m.id, status: 'forgotten', reasons: ['own_memory'], message: 'Forgotten on every device.', devices_notified: 0 });
+    assert.deepEqual(r, { id: m.id, status: 'forgotten', reasons: ['own_memory'], message: 'Forgotten. No device holds a copy.', devices_notified: 0 });
     const tombstone = t.owner.tombstones().find((x) => x.id === m.id)!;
     assert.deepEqual(Object.keys(tombstone).sort(), ['category', 'created_at', 'id', 'key', 'status', 'updated_at', 'version']);
     assert.deepEqual([tombstone.status, tombstone.category, tombstone.key, tombstone.version], ['forgotten', 'preference.food', 'coffee', 1]);

@@ -16,6 +16,10 @@ import { assertMatchesOutputSchema } from './helpers.ts';
 
 const CLI = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
 const clients: Client[] = [];
+// The server an AI client starts also passes on what is waiting for devices, so it talks to the node's relay.
+// The nodes of these tests name a relay that is mapped to a closed loopback port: nothing leaves the machine.
+const RELAY = 'https://relay.pai.test';
+const OFFLINE = { PAI_DEFAULT_RELAY: RELAY, PAI_RELAY_DEV_MAP: `${RELAY}=http://127.0.0.1:9` };
 
 function tempHome(): string {
   return join(mkdtempSync(join(tmpdir(), 'pai-node-mcp-')), 'home');
@@ -24,7 +28,7 @@ function tempHome(): string {
 /** Connects on MCP 2026-07-28, the revision the PAI spec builds on, unless `legacy` asks for the 2025 handshake. */
 async function connect(home: string, clientKey?: string, extraEnv: Record<string, string> = {}, legacy = false): Promise<Client> {
   const client = new Client({ name: 'pai-node-tests', version: '0.0.0' }, legacy ? {} : { versionNegotiation: { mode: { pin: '2026-07-28' } } });
-  const env: Record<string, string> = { PAI_NODE_HOME: home, PATH: process.env.PATH ?? '', ...extraEnv };
+  const env: Record<string, string> = { PAI_NODE_HOME: home, PATH: process.env.PATH ?? '', ...OFFLINE, ...extraEnv };
   if (clientKey) env.PAI_CLIENT_KEY = clientKey;
   await client.connect(new StdioClientTransport({ command: process.execPath, args: [CLI, 'serve'], env, stderr: 'ignore' }));
   clients.push(client);
@@ -47,7 +51,7 @@ function checked(tool: string, result: any): any {
 
 function setUp(): { home: string; node: OpenNode; assistantKey: string; readerKey: string } {
   const home = tempHome();
-  const node = initNode(home, 'file');
+  const node = initNode(home, 'file', {}, { relay: RELAY });
   const assistant = node.owner.addAgent('Assistant', ['profile.*', 'preference.*', 'schedule.*'].map((category) => ({ category, actions: ['read', 'propose'] })));
   const reader = node.owner.addAgent('Reader', [{ category: 'preference.*', actions: ['read'] }]);
   return { home, node, assistantKey: assistant.clientKey, readerKey: reader.clientKey };
@@ -56,7 +60,7 @@ function setUp(): { home: string; node: OpenNode; assistantKey: string; readerKe
 /** Sends one raw JSON-RPC request to a fresh server process and returns the first response line. */
 function raw(home: string, request: object, clientKey?: string): Promise<any> {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [CLI, 'serve'], { env: { PAI_NODE_HOME: home, PATH: process.env.PATH ?? '', ...(clientKey && { PAI_CLIENT_KEY: clientKey }) }, stdio: ['pipe', 'pipe', 'ignore'] });
+    const child = spawn(process.execPath, [CLI, 'serve'], { env: { PAI_NODE_HOME: home, PATH: process.env.PATH ?? '', ...OFFLINE, ...(clientKey && { PAI_CLIENT_KEY: clientKey }) }, stdio: ['pipe', 'pipe', 'ignore'] });
     let buffer = '';
     const timer = setTimeout(() => { child.kill(); reject(new Error('no response')); }, 10_000);
     child.stdout.on('data', (chunk) => {
@@ -255,7 +259,7 @@ describe('MCP over stdio', () => {
   for (const era of ['2026-07-28', '2025-11-25'] as const) {
     it(`asks the owner inside the conversation through MCP elicitation (${era})`, async () => {
       const home = tempHome();
-      const node = initNode(home, 'file');
+      const node = initNode(home, 'file', {}, { relay: RELAY });
       const writer = node.owner.addAgent('Writer', [{ category: 'preference.*', actions: ['read', 'propose'] }, { category: 'relationship.*', actions: ['read', 'propose'], max_sensitivity: 'high' }]);
       const reader = node.owner.addAgent('Reader', [{ category: 'preference.*', actions: ['read'] }]);
 
@@ -268,7 +272,7 @@ describe('MCP over stdio', () => {
           seen.push(request.params);
           return reply;
         });
-        await client.connect(new StdioClientTransport({ command: process.execPath, args: [CLI, 'serve'], env: { PAI_NODE_HOME: home, PATH: process.env.PATH ?? '', PAI_CLIENT_KEY: key }, stderr: 'ignore' }));
+        await client.connect(new StdioClientTransport({ command: process.execPath, args: [CLI, 'serve'], env: { PAI_NODE_HOME: home, PATH: process.env.PATH ?? '', ...OFFLINE, PAI_CLIENT_KEY: key }, stderr: 'ignore' }));
         clients.push(client);
         assert.equal(client.getNegotiatedProtocolVersion(), era);
         return client;
@@ -351,7 +355,7 @@ describe('MCP over stdio', () => {
 
   it('answers node_locked while the node waits for the owner to unlock it', async () => {
     const home = tempHome();
-    const node = initNode(home, 'passphrase', { PAI_NODE_PASSPHRASE: 'open sesame' });
+    const node = initNode(home, 'passphrase', { PAI_NODE_PASSPHRASE: 'open sesame' }, { relay: RELAY });
     const agent = node.owner.addAgent('Assistant', [{ category: 'preference.*', actions: ['read', 'propose'] }]);
     node.store.close();
 

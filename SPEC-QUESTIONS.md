@@ -322,7 +322,19 @@ Found on 2026-11-20 while designing the device side ([`docs/DESIGN-devices.md`](
 | H10, H11 | `listen` is server-sent events, closed by the relay after 24 hours. A party that does not listen fetches at least every 24 hours. |
 | H16, H17 | The device bridge is spec §5.11. It is not built here yet. |
 
-H13 (saving silently on a device) and H14 (canonical JSON on small devices) are open in the protocol repository. H18 to H30 below are new, found while building and reviewing.
+**Protocol commit `4a2acec` (2026-11-23)** answered more, and the code follows it:
+
+| Item | What the spec now says, and the code does |
+|---|---|
+| H13 | A device may save without telling the user each time. Asked what it remembers, it answers truthfully and never denies keeping memory (§2.4). |
+| H19 | `unpaired` is processed as soon as it arrives, whatever its `seq`. The device deletes, acknowledges, then deletes its keys and inbox (§7.6, §8.5). |
+| H20 | `tombstone` covers every removal from a cache: forgotten, superseded, above a lowered ceiling, moved to another category (§8.4, §8.6). |
+| H24 | A cache is current for 7 days after the last downlink message processed in order; a quiet node sends `checkpoint` every 24 hours (§8.5). |
+| H25 | A certificate's `seq` follows the clock, so one issued after a restore is above every one the old node issued (§7.3). |
+| H27 | The node shows `maker`, `model` and `name` as quoted values, cleaned of control and direction characters (§7.4). |
+| H29 | Inbox objects nested more than 32 levels are dropped; numbers are doubles and integers stay below 2^53 (§8.4). The SDKs' limit was 64 and is now 32. |
+
+Still open in the protocol repository: H14 (canonical JSON on small devices), H18 (the default relay's address: taken from configuration until it is fixed), H21, H22, H23, H26, H28 and H30. H18 to H30 below were found while building and reviewing, and are kept as written.
 
 The items H1 to H17 are kept as they were written, for the record.
 
