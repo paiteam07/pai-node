@@ -18,8 +18,8 @@
     "grants": { "type": "array", "items": { "$ref": "grant.schema.json" } },
     "streams": { "type": "array", "items": { "$ref": "#/$defs/streamState" } },
     "node_cert": {
-      "description": "The current node certificate, or null if the node has not issued one yet.",
-      "anyOf": [{ "$ref": "identity.schema.json#/$defs/nodeCert" }, { "type": "null" }]
+      "description": "The current node certificate. Every node has one from setup (spec 7.2). Its seq equals the header's seq.",
+      "$ref": "identity.schema.json#/$defs/nodeCert"
     },
     "audit": { "type": "array", "items": { "$ref": "#/$defs/auditEntry" } },
     "settings": {
@@ -51,6 +51,8 @@
         "inbox": { "$ref": "identity.schema.json#/$defs/inboxId" },
         "always_ask": { "type": "boolean", "description": "The owner reviews everything from this source (spec 9.5)." },
         "confirm_in_conversation": { "type": "boolean", "description": "False if the owner turned off in-conversation confirmation for this agent (spec 5.2.5)." },
+        "key_updates": { "type": "array", "items": { "$ref": "identity.schema.json#/$defs/keyUpdate" }, "description": "Every key_update the node accepted from this device, oldest first. A restore takes newer keys from another backup only along this signed chain (spec 10.3)." },
+        "unpaired_at": { "$ref": "memory.schema.json#/$defs/timestamp", "description": "When the node sent this device unpaired, while it waits for the acknowledgement (spec 7.6). A restored node sends unpaired again instead of a snapshot." },
         "created_at": { "$ref": "memory.schema.json#/$defs/timestamp" }
       },
       "required": ["id", "kind", "name", "created_at"],
@@ -77,7 +79,21 @@
         "principal": { "type": "string", "pattern": "^(?:dev|cld)_[0-9A-HJKMNP-TV-Z]{26}$" },
         "uplink_last": { "type": "integer", "minimum": 0 },
         "downlink_last": { "type": "integer", "minimum": 0 },
-        "downlink_acked": { "type": "integer", "minimum": 0 }
+        "downlink_acked": { "type": "integer", "minimum": 0 },
+        "answered": {
+          "description": "Results the node sent this device in the past 30 days, by the id of the uplink message they answer (spec 8.5). A restored node answers a resent message from these, instead of applying it again.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "ref": { "type": "string", "pattern": "^msg_[0-9A-HJKMNP-TV-Z]{26}$" },
+              "answered_at": { "$ref": "memory.schema.json#/$defs/timestamp" },
+              "results": { "type": "array", "items": { "type": "object" }, "minItems": 1, "maxItems": 20 }
+            },
+            "required": ["ref", "answered_at", "results"],
+            "additionalProperties": false
+          }
+        }
       },
       "required": ["principal", "uplink_last", "downlink_last", "downlink_acked"],
       "additionalProperties": false

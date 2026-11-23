@@ -38,7 +38,8 @@
       "type": "object",
       "properties": {
         "category": { "$ref": "grant.schema.json#/$defs/categoryFilter" },
-        "actions": { "$ref": "grant.schema.json#/$defs/actions" }
+        "actions": { "$ref": "grant.schema.json#/$defs/actions" },
+        "max_sensitivity": { "$ref": "memory.schema.json#/$defs/sensitivity", "description": "The ceiling the device asks for. Absent means medium, the default ceiling (spec 7.4)." }
       },
       "required": ["category", "actions"],
       "additionalProperties": false
@@ -50,7 +51,7 @@
         "actions": { "$ref": "grant.schema.json#/$defs/actions" },
         "max_sensitivity": { "$ref": "memory.schema.json#/$defs/sensitivity" },
         "auto_accept_up_to": { "$ref": "grant.schema.json#/$defs/autoAccept" },
-        "expires_at": { "$ref": "memory.schema.json#/$defs/timestamp" }
+        "expires_at": { "$ref": "grant.schema.json#/properties/expires_at", "description": "When the grant ends, or null for no end." }
       },
       "required": ["category", "actions", "max_sensitivity"],
       "additionalProperties": false
@@ -69,7 +70,7 @@
         "node_enc_pk": { "$ref": "#/$defs/publicKey" },
         "inbox": { "$ref": "#/$defs/inboxId" },
         "relay": { "$ref": "#/$defs/relayUrl" },
-        "seq": { "type": "integer", "minimum": 1 },
+        "seq": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
         "issued_at": { "$ref": "memory.schema.json#/$defs/timestamp" },
         "sig": { "$ref": "#/$defs/signature" }
       },

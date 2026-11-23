@@ -55,6 +55,14 @@
         "maxLength": 130,
         "pattern": "^(?:\\*|[a-z][a-z0-9_]{0,31}(?:\\.[a-z][a-z0-9_]{0,31}){0,4}(?:\\.\\*)?)$"
       },
+      "expires_at": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "format": "date-time",
+        "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:\\d{2})$"
+      },
       "grantSummary": {
         "type": "object",
         "properties": {
@@ -82,7 +90,8 @@
             "description": "True if this client's proposals in this category are accepted without asking the user."
           },
           "expires_at": {
-            "$ref": "#/$defs/timestamp"
+            "$ref": "#/$defs/expires_at",
+            "description": "When the grant ends, or null for no end."
           }
         },
         "required": [
@@ -167,12 +176,6 @@
         ],
         "additionalProperties": false
       },
-      "timestamp": {
-        "description": "RFC 3339 date-time with an explicit offset.",
-        "type": "string",
-        "format": "date-time",
-        "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:\\d{2})$"
-      },
       "toolError": {
         "description": "Returned with isError: true.",
         "type": "object",
@@ -188,6 +191,7 @@
                   "not_found",
                   "rate_limited",
                   "node_locked",
+                  "node_unreachable",
                   "internal"
                 ]
               },

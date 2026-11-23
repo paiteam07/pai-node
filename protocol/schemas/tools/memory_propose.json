@@ -50,7 +50,7 @@
         "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:\\d{2})$"
       },
       "derived_from": {
-        "description": "Ids of memories this one was inferred from.",
+        "description": "Ids of memories this one was inferred from. Save an inferred fact only after the user confirms it.",
         "type": "array",
         "items": {
           "description": "mem_ followed by a 26-character ULID in Crockford base32.",
@@ -188,7 +188,9 @@
           "duplicate",
           "high_sensitivity",
           "restricted_category",
+          "above_auto_accept",
           "sensitive_content",
+          "derived",
           "conflict",
           "confirmed_memory",
           "owner_review",
@@ -224,6 +226,7 @@
                   "not_found",
                   "rate_limited",
                   "node_locked",
+                  "node_unreachable",
                   "internal"
                 ]
               },

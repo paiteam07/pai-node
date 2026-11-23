@@ -662,6 +662,7 @@
                   "not_found",
                   "rate_limited",
                   "node_locked",
+                  "node_unreachable",
                   "internal"
                 ]
               },
@@ -703,7 +704,7 @@
         "additionalProperties": false
       },
       "value": {
-        "description": "Structured form of the statement. Registered slots fix its format (slots.schema.json).",
+        "description": "Structured form of the statement. Registered slots fix its format (slots.schema.json). At most 4,096 bytes as compact UTF-8 JSON and 8 levels deep; the node enforces this (spec 5.2.4).",
         "type": "object"
       },
       "weekday": {

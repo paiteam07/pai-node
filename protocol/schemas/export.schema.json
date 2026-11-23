@@ -72,9 +72,11 @@
         "format": { "const": "pai-backup" },
         "v": { "const": "0.1" },
         "fp": { "$ref": "identity.schema.json#/$defs/fingerprint" },
+        "seq": { "description": "The seq of the node certificate the backup was written under. It names the backup key (spec 7.2).", "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+        "seq_sig": { "$ref": "identity.schema.json#/$defs/signature", "description": "Identity-key signature over PAI-BACKUP-SEQ/0.1\\n, fp, \\n and seq in decimal (spec 10.3)." },
         "created_at": { "$ref": "memory.schema.json#/$defs/timestamp" }
       },
-      "required": ["format", "v", "fp", "created_at"],
+      "required": ["format", "v", "fp", "seq", "seq_sig", "created_at"],
       "additionalProperties": false
     }
   }

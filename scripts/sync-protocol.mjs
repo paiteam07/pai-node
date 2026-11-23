@@ -103,7 +103,12 @@ function parseTaxonomy(spec) {
       .filter((s) => CATEGORY_RE.test(s) && s.startsWith(category + '.'));
     categories.push({ category, description: holds, default_sensitivity: sensitivity, restricted: sensitivity === 'restricted', subcategories });
   }
-  if (categories.length !== 12 || !extension) throw new Error(`Expected 12 core categories and the x row in spec 4.2, found ${categories.length}`);
+  // Since protocol commit 4a2acec the maker extensions are no row of the table: a sentence below it gives their floor.
+  if (!extension) {
+    const sentence = /`x` is not a core category\. It holds maker extensions[^`]*, whose floor is `(low|medium|high|restricted)`\./.exec(spec);
+    if (sentence) extension = { category: 'x', description: 'Maker extensions (§4.5)', floor: sentence[1] };
+  }
+  if (categories.length !== 12 || !extension) throw new Error(`Expected 12 core categories and the floor of maker extensions in spec 4.2, found ${categories.length}`);
 
   const slots = [];
   for (const row of tableRows(section(spec, '### 4.6 Registered slots', '**Rules**\n- A memory in `schedule.today#focus`'))) {

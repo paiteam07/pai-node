@@ -20,6 +20,7 @@
             "tombstone",
             "grant_update",
             "snapshot",
+            "checkpoint",
             "unpaired"
           ]
         },
@@ -39,7 +40,8 @@
         },
         "seq": {
           "type": "integer",
-          "minimum": 1
+          "minimum": 1,
+          "maximum": 9007199254740991
         },
         "sent_at": {
           "$ref": "#/$defs/timestamp"
@@ -171,7 +173,7 @@
                           "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:\\d{2})$"
                         },
                         "derived_from": {
-                          "description": "Ids of memories this one was inferred from.",
+                          "description": "Ids of memories this one was inferred from. Save an inferred fact only after the user confirms it.",
                           "type": "array",
                           "items": {
                             "description": "mem_ followed by a 26-character ULID in Crockford base32.",
@@ -261,7 +263,8 @@
                 "properties": {
                   "up_to": {
                     "type": "integer",
-                    "minimum": 0
+                    "minimum": 0,
+                    "maximum": 9007199254740991
                   }
                 },
                 "required": [
@@ -576,6 +579,26 @@
                   "grants",
                   "memories"
                 ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "checkpoint"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "then": {
+            "properties": {
+              "body": {
+                "type": "object",
                 "additionalProperties": false
               }
             }
@@ -964,6 +987,14 @@
         "other"
       ]
     },
+    "expires_at": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:\\d{2})$"
+    },
     "grantedAccess": {
       "type": "object",
       "properties": {
@@ -980,7 +1011,8 @@
           "$ref": "#/$defs/autoAccept"
         },
         "expires_at": {
-          "$ref": "#/$defs/timestamp"
+          "$ref": "#/$defs/expires_at",
+          "description": "When the grant ends, or null for no end."
         }
       },
       "required": [
@@ -1101,7 +1133,8 @@
         },
         "seq": {
           "type": "integer",
-          "minimum": 1
+          "minimum": 1,
+          "maximum": 9007199254740991
         },
         "issued_at": {
           "$ref": "#/$defs/timestamp"
@@ -1382,7 +1415,9 @@
         "duplicate",
         "high_sensitivity",
         "restricted_category",
+        "above_auto_accept",
         "sensitive_content",
+        "derived",
         "conflict",
         "confirmed_memory",
         "owner_review",
@@ -1408,6 +1443,10 @@
         },
         "actions": {
           "$ref": "#/$defs/actions"
+        },
+        "max_sensitivity": {
+          "$ref": "#/$defs/sensitivity",
+          "description": "The ceiling the device asks for. Absent means medium, the default ceiling (spec 7.4)."
         }
       },
       "required": [
@@ -1626,6 +1665,7 @@
                 "not_found",
                 "rate_limited",
                 "node_locked",
+                "node_unreachable",
                 "internal"
               ]
             },
@@ -1671,7 +1711,7 @@
       "pattern": "^usr_[0-9A-HJKMNP-TV-Z]{16}$"
     },
     "value": {
-      "description": "Structured form of the statement. Registered slots fix its format (slots.schema.json).",
+      "description": "Structured form of the statement. Registered slots fix its format (slots.schema.json). At most 4,096 bytes as compact UTF-8 JSON and 8 levels deep; the node enforces this (spec 5.2.4).",
       "type": "object"
     },
     "version": {

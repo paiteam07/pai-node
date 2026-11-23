@@ -64,7 +64,8 @@
       "restricted": false,
       "subcategories": [
         "work.role",
-        "work.project"
+        "work.project",
+        "work.project.atlas"
       ]
     },
     {

@@ -60,7 +60,7 @@
       "maxLength": 500
     },
     "value": {
-      "description": "Structured form of the statement. Registered slots fix its format (slots.schema.json).",
+      "description": "Structured form of the statement. Registered slots fix its format (slots.schema.json). At most 4,096 bytes as compact UTF-8 JSON and 8 levels deep; the node enforces this (spec 5.2.4).",
       "type": "object"
     },
     "lang": {
@@ -81,7 +81,7 @@
       "maximum": 1
     },
     "derivedFrom": {
-      "description": "Ids of the memories this one was inferred from. Sensitivity inherits the highest of them.",
+      "description": "Ids of the memories this one was inferred from. Sensitivity inherits the highest of them that the caller may read. Inference from another source's unconfirmed memory, or from an id the caller cannot read, waits for the owner (spec 3.2).",
       "type": "array",
       "items": { "$ref": "#/$defs/memoryId" },
       "uniqueItems": true,

@@ -1,7 +1,7 @@
 {
   "name": "memory_forget",
   "title": "Forget a memory",
-  "description": "Forget a memory on every device, by id or by slot (which forgets the slot's whole history). Use it when the user asks you to forget something. Give exactly one of id or slot. Memories this client wrote are forgotten at once; others may need the user's confirmation.",
+  "description": "Forget a memory, by id or by slot (which forgets the slot's whole history), and have it removed from every device that holds a copy. Use it when the user asks you to forget something. Give exactly one of id or slot. Memories this client wrote are forgotten at once; others may need the user's confirmation.",
   "inputSchema": {
     "type": "object",
     "properties": {
@@ -103,6 +103,7 @@
                   "not_found",
                   "rate_limited",
                   "node_locked",
+                  "node_unreachable",
                   "internal"
                 ]
               },
