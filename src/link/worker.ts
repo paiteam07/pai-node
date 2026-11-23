@@ -320,6 +320,8 @@ export class LinkWorker {
       if (rows.length === 0) break;
       for (const row of rows) {
         if (blocked.has(row.inbox)) continue;
+        // Withdrawn since these rows were read (its device was removed, spec 7.6): it is not sent.
+        if (!this.link.queued(row.id)) continue;
         try {
           await relay.deliver(row.inbox, row.envelope);
         } catch (err) {

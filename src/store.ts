@@ -223,9 +223,10 @@ export class Store {
       this.txDepth = 0;
       this.backupMarked = false;
       this.erasedInTx = false;
-      // A memory was forgotten in this transaction. Its sealed record was overwritten in the database
-      // file (secure_delete), but the write-ahead log still holds the pages as they were before. Empty
-      // it now, so that the erased fields are physically gone (spec 3.5, step 2).
+      // Memory content was erased in this transaction: a memory was forgotten, or a waiting proposal was
+      // deleted. Its sealed record was overwritten in the database file (secure_delete), but the
+      // write-ahead log still holds the pages as they were before. Empty it now, so that the erased
+      // fields are physically gone (spec 3.3; 3.5, step 2).
       if (erased) this.emptyLogAfterErasing();
     }
   }
@@ -240,12 +241,43 @@ export class Store {
     } catch { /* the store is busy or closing: the next forget, or the next start, empties the log */ }
   }
 
-  /** Empties the write-ahead log if an earlier attempt after a forget could not. Returns false while it still cannot. */
+  /** Empties the write-ahead log if an earlier attempt after a forget or a deletion could not. Returns false while it still cannot. */
   finishErasing(): boolean {
     if (!this.getSecret<boolean>('erase_pending')) return true;
     if (!this.flush()) return false;
     this.deleteSecret('erase_pending');
     return true;
+  }
+
+  // ---- the time the node has seen ---------------------------------------------
+
+  /**
+   * The latest time this node has seen, in any process: a high-water mark of its clock that never
+   * goes down. A clock can be set back (by the user, a time server, a dead battery); two guarantees
+   * must hold all the same. An answer to a device is kept for 31 days and its message applied only
+   * within 30 (spec 8.5: "whatever either clock says"), and a later backup must sort after an earlier
+   * one (spec 10.3). Both are decided by the larger of the clock and this mark.
+   *
+   * A backup carries the mark (`ext`), so a node restored on a machine whose clock is behind keeps it.
+   */
+  clockSeen(): number {
+    const seen = this.getSecret<number>('clock_seen');
+    return typeof seen === 'number' && Number.isFinite(seen) ? seen : 0;
+  }
+
+  /**
+   * Records that the node's clock showed `nowMs`, and returns the latest time seen so far: `nowMs`,
+   * or the mark if the clock is behind it. Called in the transactions that write anyway (every
+   * audited action, every message from a device, every pruning pass, every backup), so the mark is
+   * stored together with what was decided by it.
+   */
+  noteClock(nowMs: number): number {
+    return this.tx(() => {
+      const seen = this.clockSeen();
+      if (!(nowMs > seen)) return seen;
+      this.setSecret('clock_seen', nowMs);
+      return nowMs;
+    });
   }
 
   // ---- changes a restore must not lose (spec 10.3) ---------------------------
@@ -307,6 +339,32 @@ export class Store {
     // could apply a resent message a second time.
     const rows = this.db.prepare('SELECT device, ref, at_ms, keep_until_ms, sealed FROM link_results WHERE keep_until_ms > ? ORDER BY device, at_ms, ref').all(nowMs) as { device: string; ref: string; at_ms: number; keep_until_ms: number; sealed: Uint8Array }[];
     return rows.map((r) => ({ device: r.device, ref: r.ref, at_ms: r.at_ms, keep_until_ms: r.keep_until_ms, results: open<Record<string, unknown>[]>(this.keys.record, `link_results:${r.device}:${r.ref}`, r.sealed) }));
+  }
+
+  /**
+   * Per device: the newest `sent_at` of a propose or forget from it that the node has applied
+   * (0: none). It is kept apart from the stream state because it must outlive the streams: they
+   * start again when the node's keys are replaced or a backup is restored, and a forget that was
+   * sent before a message the node has already applied is late whatever its new seq (spec 8.5).
+   */
+  linkApplied(device: string): number {
+    const at = this.getSecret<number>(`link_applied:${device}`);
+    return typeof at === 'number' && Number.isFinite(at) ? at : 0;
+  }
+
+  setLinkApplied(device: string, sentAtMs: number): void {
+    this.setSecret(`link_applied:${device}`, sentAtMs);
+  }
+
+  clearLinkApplied(device: string): void {
+    this.deleteSecret(`link_applied:${device}`);
+  }
+
+  /** Every device's mark, for backups. */
+  linkAppliedAll(): Record<string, number> {
+    const prefix = 'secret:link_applied:';
+    const rows = this.db.prepare('SELECT key FROM meta WHERE substr(key, 1, ?) = ? ORDER BY key').all(prefix.length, prefix) as { key: string }[];
+    return Object.fromEntries(rows.map((r) => r.key.slice(prefix.length)).map((device) => [device, this.linkApplied(device)]));
   }
 
   /** How many paired devices were sent any of these memories and have not yet been told to delete them. */
@@ -431,6 +489,7 @@ export class Store {
       for (const table of ['link_streams', 'link_sent', 'link_tombstones', 'link_results', 'link_buffer']) {
         this.db.prepare(`DELETE FROM ${table} WHERE device = ?`).run(id);
       }
+      this.clearLinkApplied(id);
       // A removed or unpaired principal must not come back with a restore (spec 10.3).
       this.markBackupDue();
     });
@@ -580,10 +639,16 @@ export class Store {
     return rows.map((r) => this.fromRow(r)).filter((s) => s.kind === 'tombstone').map((s) => (s as { tombstone: Tombstone }).tombstone);
   }
 
-  /** Deletes a row outright. Only for proposals that never reached anyone (spec 3.3). */
+  /**
+   * Deletes a row outright. Only for proposals that never reached anyone (spec 3.3). The content is
+   * erased like a forgotten memory's: once the transaction is through, the write-ahead log, which
+   * still holds the sealed record, is emptied.
+   */
   deleteMemory(id: string): void {
     this.generation++;
-    this.db.prepare('DELETE FROM memories WHERE id = ?').run(id);
+    this.tx(() => {
+      if (this.db.prepare('DELETE FROM memories WHERE id = ?').run(id).changes > 0) this.erasedInTx = true;
+    });
   }
 
   /** Ids of pending or quarantined proposals not touched since the cutoff. */
@@ -662,8 +727,12 @@ export class Store {
 
   appendAudit(entry: Omit<AuditEntry, 'seq' | 'at'>, atMs: number): void {
     const { principal, ...rest } = entry;
-    // AUTOINCREMENT never reuses a seq, so binding the blob to at_ms and principal is enough.
-    this.db.prepare('INSERT INTO audit (at_ms, principal, sealed) VALUES (?, ?, ?)').run(atMs, principal, seal(this.keys.record, `audit:${atMs}:${principal}`, rest));
+    this.tx(() => {
+      // AUTOINCREMENT never reuses a seq, so binding the blob to at_ms and principal is enough.
+      this.db.prepare('INSERT INTO audit (at_ms, principal, sealed) VALUES (?, ?, ?)').run(atMs, principal, seal(this.keys.record, `audit:${atMs}:${principal}`, rest));
+      // Nearly everything the node does is logged: this is where the time it has seen is kept up.
+      this.noteClock(atMs);
+    });
   }
 
   listAudit(opts: { limit?: number; principal?: string; sinceMs?: number } = {}): AuditEntry[] {

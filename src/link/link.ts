@@ -14,7 +14,7 @@ import { type Grant, isExpired, type Memory, type Principal, timestamp } from '.
 import { RESULT_KEEP_MS } from '../store.ts';
 import { AskOwner, type PaiNode } from '../node.ts';
 import type { GrantInput, Owner } from '../owner.ts';
-import { filterMatches } from '../taxonomy.ts';
+import { filterMatches, rank } from '../taxonomy.ts';
 import { INBOX_ID_RE, newInboxId } from '../wire/base32.ts';
 import { EnvelopeError, MAX_PLAINTEXT_BYTES, openEnvelope, sealEnvelope } from '../wire/envelope.ts';
 import { canonicalize } from '../wire/jcs.ts';
@@ -146,6 +146,12 @@ interface StreamState {
    * acknowledgement: a lost checkpoint loses nothing. Absent in older stores, where it is `down_seq`.
    */
   content_seq?: number;
+  /**
+   * The outbox row of the device's pairing confirmation. When the device is unpaired, everything else
+   * still waiting for it is withdrawn; the confirmation is not, because without it the device does not
+   * know the node's key and could not act on `unpaired`. A row id is never used twice.
+   */
+  confirm_row?: number;
 }
 
 /** What became of a device the owner removed (spec 7.6): whether it confirmed that it deleted everything. */
@@ -244,6 +250,23 @@ function chunksThatFit<T>(items: T[], fixedBytes: number): T[][] {
   }
   if (current.length > 0) groups.push(current);
   return groups;
+}
+
+/**
+ * The read grants in `grantsSent` (the canonical JSON of what a device was last told) whose
+ * `expires_at` has passed. An expiry that cannot be read counts as passed, as it does on a device.
+ */
+function lapsedReadGrants(grantsSent: string, nowMs: number): GrantedAccess[] {
+  if (grantsSent === '') return [];
+  let told: unknown;
+  try {
+    told = JSON.parse(grantsSent);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(told)) return [];
+  return (told as GrantedAccess[]).filter((g) => Array.isArray(g?.actions) && g.actions.includes('read') && typeof g.category === 'string'
+    && g.expires_at !== undefined && g.expires_at !== null && !(Date.parse(g.expires_at) > nowMs));
 }
 
 export class Link {
@@ -349,20 +372,24 @@ export class Link {
     // A device that was already sent `unpaired` and has not acknowledged it is told again under the new
     // keys (spec 10.3): an acknowledgement sealed to the old keys could no longer be read.
     for (const p of [...this.owner.listDevices(), ...this.owner.listUnpairedDevices()]) {
-      // The certificate first, as it is: it is signed by the identity key, which is all the device trusts.
-      this.push(p.device!.inbox, p.id, JSON.stringify(config.cert), p.device!.enc_pk);
+      const gone = p.unpaired !== undefined || unpair.has(p.id);
       // Streams belong to the node signing key (spec 8.5): under the new key both start again at 1.
       const st = this.freshStream();
+      st.confirm_row = this.stream(p.id).confirm_row;
+      // A device that is, or is now, removed gets nothing that was queued for it before (spec 7.6).
+      if (gone) this.withdrawQueued(p.id, st);
+      // The certificate first, as it is: it is signed by the identity key, which is all the device trusts.
+      this.push(p.device!.inbox, p.id, JSON.stringify(config.cert), p.device!.enc_pk);
       this.db.prepare('DELETE FROM link_sent WHERE device = ?').run(p.id);
       this.db.prepare('DELETE FROM link_buffer WHERE device = ?').run(p.id);
       // The results the node keeps are still the answers to those messages. But a `result` signed with the
       // old key means nothing to the device any more, so none of them counts as sent under the new one:
       // a device that resends such a message, with its new seq, is answered at once (spec 8.5).
       this.db.prepare('UPDATE link_results SET last_sent_ms = 0 WHERE device = ?').run(p.id);
-      if (p.unpaired || unpair.has(p.id)) {
+      if (gone) {
         // The certificate and `unpaired`, and no snapshot (spec 10.3, "Checking devices"). The certificate is
         // not sent again every 7 days: the node sends an unpaired device nothing more (spec 7.6).
-        this.markUnpaired(p, st);
+        this.markUnpaired(p, st, { keepQueued: true });
         if (!p.unpaired) this.node.audit('user', 'owner.device.unpair', [], 'ok', { principal: p.id, at: 'restore' });
       } else {
         this.saveStream(p.id, st);
@@ -543,9 +570,20 @@ export class Link {
 
   // ---- outbox -------------------------------------------------------------------------
 
-  private push(inbox: string, device: string | null, plaintext: string, recipientEncPk: string): void {
+  /** Seals a message to its recipient and leaves it for the worker. Returns the outbox row. */
+  private push(inbox: string, device: string | null, plaintext: string, recipientEncPk: string): number {
     const envelope = sealEnvelope(plaintext, fromB64u(recipientEncPk));
-    this.db.prepare('INSERT INTO link_outbox (inbox, device, created_ms, envelope) VALUES (?, ?, ?, ?)').run(inbox, device, this.node.now(), envelope);
+    return Number(this.db.prepare('INSERT INTO link_outbox (inbox, device, created_ms, envelope) VALUES (?, ?, ?, ?)').run(inbox, device, this.node.now(), envelope).lastInsertRowid);
+  }
+
+  /**
+   * Withdraws what is still waiting to be handed to the relay for a device that is being removed
+   * (spec 7.6: "The node sends it nothing more"): memories, grants and answers queued while the relay
+   * could not be reached must not follow it out. Only its pairing confirmation stays, if that has
+   * not gone out yet: it holds no memory, and it is what lets the device check `unpaired` at all.
+   */
+  private withdrawQueued(device: string, st: StreamState): void {
+    this.db.prepare('DELETE FROM link_outbox WHERE device = ? AND id IS NOT ?').run(device, st.confirm_row ?? null);
   }
 
   /**
@@ -561,6 +599,14 @@ export class Link {
 
   private backlog(device: string): number {
     return (this.db.prepare('SELECT COUNT(*) AS n FROM link_outbox WHERE device = ?').get(device) as { n: number }).n;
+  }
+
+  /**
+   * Whether this envelope is still waiting. The worker asks right before it hands one over: the
+   * rows it read a moment ago may have been withdrawn since, by this process or another.
+   */
+  queued(rowId: number): boolean {
+    return this.db.prepare('SELECT 1 FROM link_outbox WHERE id = ?').get(rowId) !== undefined;
   }
 
   /** The relay took this envelope. */
@@ -736,9 +782,10 @@ export class Link {
       };
       this.store.putPrincipal(principal, null);
       const grants = inputs.map((g) => this.owner.writeGrant(principal.id, g));
-      this.saveStream(principal.id, this.freshStream());
       const confirm = buildPairConfirm({ device_id: principal.id, request: requestHash(request), node_cert: config.cert, grants: grantedAccess(grants), issued_at: timestamp(now) }, this.signingKey().privateKey);
-      this.push(request.inbox, principal.id, JSON.stringify(confirm), request.enc_pk);
+      const st = this.freshStream();
+      st.confirm_row = this.push(request.inbox, principal.id, JSON.stringify(confirm), request.enc_pk);
+      this.saveStream(principal.id, st);
       this.removeInvite(invite.id);
       this.node.audit('user', 'owner.device.pair', [], 'ok', { principal: principal.id, kind: principal.kind, grants: grants.length });
       return principal;
@@ -852,12 +899,17 @@ export class Link {
     });
   }
 
-  private markUnpaired(p: Principal, st: StreamState): void {
-    // Queued behind whatever is still waiting for this device, so it arrives in order. Nothing follows it.
+  /** `keepQueued`: the caller has already withdrawn what was waiting, and queued the new certificate since. */
+  private markUnpaired(p: Principal, st: StreamState, opts: { keepQueued?: boolean } = {}): void {
+    // What was queued for the device while it was still paired does not go out any more: its grants end
+    // now, and with them its right to anything those envelopes hold. Nothing is lost by the gap in its
+    // stream, because a device acts on `unpaired` wherever it falls (spec 8.5). Nothing follows it.
+    if (!opts.keepQueued) this.withdrawQueued(p.id, st);
     const seq = this.enqueue(p, st, 'unpaired', {});
     this.store.deleteGrantsOf(p.id);
     // Everything the link kept about what the device holds is over: it holds nothing once it has acted on this.
     for (const table of ['link_sent', 'link_tombstones', 'link_results', 'link_buffer']) this.db.prepare(`DELETE FROM ${table} WHERE device = ?`).run(p.id);
+    this.store.clearLinkApplied(p.id);
     st.sent_count = 0;
     this.saveStream(p.id, st);
     // The record stays, without grants, until the device acknowledges. A backup taken meanwhile says so
@@ -982,6 +1034,8 @@ export class Link {
 
   /** Signs, seals and queues one downlink message, and returns its seq. The caller saves the stream. */
   private enqueue(p: Principal, st: StreamState, type: DownlinkType, body: Record<string, unknown>): number {
+    // Whatever path leads here: a device that was removed is sent `unpaired` and nothing else (spec 7.6).
+    if (type !== 'unpaired' && this.store.getPrincipal(p.id)?.unpaired) throw new LinkError(`"${p.id}" was removed: nothing more is sent to it.`);
     st.down_seq += 1;
     const message = buildMessage({ type, from: 'node', to: p.id, seq: st.down_seq, body }, this.signingKey().privateKey, this.node.now());
     this.push(p.device!.inbox, p.id, JSON.stringify(message), p.device!.enc_pk);
@@ -1132,6 +1186,15 @@ export class Link {
       return finish();
     }
 
+    // A read grant the device was told about whose `expires_at` has passed since. The device stopped
+    // using what that grant let it read by its own clock, and dropped it, without being told
+    // (spec 2.4, rule 5), whether or not another grant it knew of covered the same memory: it may have
+    // heard of that other grant only afterwards. So whatever such a grant covered counts as no longer
+    // held. If the device may still read it, under a renewed grant or any other, it is sent again
+    // below; if not, it is named in a `tombstone` as before. Each grant is seen here once: the list
+    // the device was told about is replaced in this same pass.
+    const lapsed = lapsedReadGrants(st.grants_sent, now);
+
     if (grantsKey !== st.grants_sent) {
       // The filters the device may no longer read under. It deletes what it cached in them (spec 2.4, rule 4).
       const purge = st.read_filters.filter((f) => !filters.includes(f));
@@ -1160,7 +1223,8 @@ export class Link {
       st.read_filters = filters;
     }
 
-    const changed = [...should].filter(([id, s]) => sent.get(id) !== s.stamp);
+    const dropped = (s: { view: ReturnType<PaiNode['view']> }): boolean => lapsed.some((g) => filterMatches(g.category, s.view.category) && rank(g.max_sensitivity) >= rank(s.view.sensitivity));
+    const changed = [...should].filter(([id, s]) => sent.get(id) !== s.stamp || (lapsed.length > 0 && sent.has(id) && dropped(s)));
     for (const group of chunksThatFit(changed.map(([, s]) => s.view), 0)) this.enqueue(p, st, 'upsert', { memories: group });
     for (const [id, s] of changed) markSent(id, s.stamp);
 
@@ -1206,6 +1270,9 @@ export class Link {
       if (!p || !p.device) return 'unknown_sender';
       if (!verifyMessage(message, fromB64u(p.device.sign_pk))) return 'bad_signature';
       const now = this.node.now();
+      // The latest time this node has seen. Where its clock was set back, that, not the clock, says how old
+      // a message is and how long an answer has been kept (spec 8.5: "whatever either clock says").
+      const seen = this.store.noteClock(now);
       if (p.unpaired) {
         // An unpaired device has one thing left to say: that it acted on `unpaired` (spec 7.6). Its `ack`
         // covers that message's seq. Wherever the ack falls in its own stream, it is read: there is no
@@ -1226,28 +1293,29 @@ export class Link {
         // For propose and forget the node decides by message id, whatever the seq (spec 8.5, "Answers"):
         // answered before, it is answered again; never answered, it arrived late and is applied now.
         // Anything else at or below `last` is a duplicate and is ignored.
-        outcome = request ? this.handleRequest(p, st, message, now, true) : 'duplicate';
+        outcome = request ? this.handleRequest(p, st, message, seen, true) : 'duplicate';
       } else if (place === 'ahead') {
         // A message resent with a new seq after the streams started again may run ahead of a gap. If it
         // was answered before, the device gets that answer now; its place in the stream is kept all the same.
         if (request) this.answerAgain(p, st, message.id, now);
-        outcome = this.buffer(p, st, message, now) ? 'buffered' : 'dropped_ahead';
+        outcome = this.buffer(p, st, message, now, seen) ? 'buffered' : 'dropped_ahead';
       } else {
-        this.process(p, st, message, now);
+        // In order. Only a forget that was sent before something already applied is told apart (`handleRequest`).
+        outcome = this.process(p, st, message, seen) === 'processed_late' ? 'processed_late' : 'processed';
         st.up_last = message.seq;
         this.drain(p, st, now);
-        outcome = 'processed';
       }
       this.saveStream(p.id, st);
       return outcome;
     });
   }
 
-  private buffer(p: Principal, st: StreamState, message: StreamMessage, now: number): boolean {
+  /** `receivedMs`: when the message arrived, by the latest time the node has seen. Its age is judged by that when its turn comes. */
+  private buffer(p: Principal, st: StreamState, message: StreamMessage, now: number, receivedMs: number): boolean {
     const held = (this.db.prepare('SELECT COUNT(*) AS n FROM link_buffer WHERE device = ?').get(p.id) as { n: number }).n;
     if (held >= LINK_LIMITS.bufferedMessages) return false;
     this.db.prepare('INSERT INTO link_buffer (device, seq, received_ms, sealed) VALUES (?, ?, ?, ?) ON CONFLICT (device, seq) DO NOTHING')
-      .run(p.id, message.seq, now, this.store.sealValue(`link_buffer:${p.id}:${message.seq}`, message));
+      .run(p.id, message.seq, receivedMs, this.store.sealValue(`link_buffer:${p.id}:${message.seq}`, message));
     st.up_gap_since_ms ??= now;
     return true;
   }
@@ -1306,14 +1374,13 @@ export class Link {
   }
 
   /** Handles a message that is next in its stream. `receivedMs` is when it arrived, which for a buffered message is earlier than now. */
-  private process(p: Principal, st: StreamState, message: StreamMessage, receivedMs: number): void {
+  private process(p: Principal, st: StreamState, message: StreamMessage, receivedMs: number): string | undefined {
     const now = this.node.now();
     const body = message.body as Record<string, any>;
     switch (message.type) {
       case 'propose':
       case 'forget':
-        this.handleRequest(p, st, message, receivedMs, false);
-        break;
+        return this.handleRequest(p, st, message, receivedMs, false);
       case 'ack': {
         // A device cannot acknowledge what was never sent to it.
         const upTo = Math.min(body.up_to as number, st.down_seq);
@@ -1336,6 +1403,7 @@ export class Link {
       default:
         break;
     }
+    return undefined;
   }
 
   /**
@@ -1343,11 +1411,18 @@ export class Link {
    *
    *   - already answered: never processed again. The stored result goes out again as a new downlink
    *     message, at most once an hour for the same id;
-   *   - too old (its `sent_at` is more than 30 days before it arrived, by this node's clock): not
-   *     applied, and answered with an error that is kept like any other answer;
-   *   - otherwise processed, once. If it is `late`, that is, its seq is not above the stream's
-   *     position because the node skipped a gap, a forget waits for the owner: later messages of the
-   *     same device were already applied, and forgetting now could remove something newer.
+   *   - too old (its `sent_at` is more than 30 days before it arrived, by the latest time this node
+   *     has seen: its clock, or an earlier reading of it if the clock was set back since): not applied,
+   *     and answered with an error that is kept like any other answer;
+   *   - otherwise processed, once. If it is late, a forget waits for the owner: later messages of the
+   *     same device were already applied, and forgetting now could remove something newer. It is
+   *     late if its seq is not above the stream's position (`late`: the node skipped a gap), or if
+   *     its `sent_at` is before that of a propose or forget from the same device that was applied
+   *     already. The second is what still tells after the streams started again (new node keys, a
+   *     restore): the device then sends the old message with a new seq that is in order, but with
+   *     the `sent_at` it always had.
+   *
+   * `receivedMs` is when the message arrived, by the latest time the node had seen then.
    *
    * The caller's transaction holds the change and its stored answer together, so a crash cannot
    * leave one without the other.
@@ -1358,13 +1433,19 @@ export class Link {
     const body = message.body as Record<string, any>;
     const count = message.type === 'propose' ? (body.proposals as unknown[]).length : 1;
     const sentAt = Date.parse(message.sent_at);
+    // An answer is dropped once the node has seen a time 31 days after the message's sent_at (`prune`).
+    // From then on nothing says whether the message was applied, so it never is: that covers a message
+    // that waited in the buffer while the node saw that time, whenever it had arrived.
+    const answerMayBeGone = this.store.noteClock(now) - sentAt >= LINK_LIMITS.resultRetentionMs;
     // A sent_at this node cannot read gives no proof of being recent, so it is not applied either.
-    if (Number.isNaN(sentAt) || receivedMs - sentAt > LINK_LIMITS.maxMessageAgeMs) {
+    if (Number.isNaN(sentAt) || receivedMs - sentAt > LINK_LIMITS.maxMessageAgeMs || answerMayBeGone) {
       const tooOld = { error: { code: 'invalid_argument', field: 'sent_at', message: 'This message was sent more than 30 days ago, so it was not applied. Send the request again as a new message.' } };
       this.answer(p, st, message, Array.from({ length: count }, () => tooOld), now);
       this.node.audit(p.id, `inbox.${message.type}`, [], 'too_old');
       return 'too_old';
     }
+    // The newest sent_at of a propose or forget from this device that was applied before this one.
+    const applied = this.store.linkApplied(p.id);
     if (message.type === 'propose') {
       // Each proposal goes through the same pipeline as memory_propose, with the device as its source (spec 2.3).
       // Beyond the node's own rate, proposals are refused here, without a log entry for each one.
@@ -1377,9 +1458,12 @@ export class Link {
       // The proposals themselves are in the log as tool calls; this entry records the message (spec 6.7).
       this.node.audit(p.id, 'inbox.propose', [], late ? 'late' : 'ok', { proposals: results.length });
     } else {
+      // Sent before a message of this device that was already applied: late, whatever its seq says.
+      late ||= sentAt < applied;
       this.answer(p, st, message, [this.callAs(p, 'memory_forget', body, { late })], now);
       this.node.audit(p.id, 'inbox.forget', [], late ? 'late' : 'ok');
     }
+    if (sentAt > applied) this.store.setLinkApplied(p.id, sentAt);
     return late ? 'processed_late' : 'processed';
   }
 
@@ -1387,11 +1471,13 @@ export class Link {
    * Stores the answer to a propose or forget message under the message's id, and queues the `result`.
    * It is kept until 31 days after the later of now and the message's `sent_at` (spec 8.5): a message
    * is applied only within 30 days of its `sent_at`, so its answer always outlives the time in which
-   * the node would still apply it, whatever the device's clock says.
+   * the node would still apply it, whatever the device's clock says. "Now" is the latest time the
+   * node has seen, so the same holds when the node's own clock was set back.
    */
   private answer(p: Principal, st: StreamState, message: StreamMessage, results: Record<string, unknown>[], now: number): void {
     const sentAt = Date.parse(message.sent_at);
-    const keepUntil = Math.max(now, Number.isNaN(sentAt) ? now : sentAt) + LINK_LIMITS.resultRetentionMs;
+    const seen = this.store.noteClock(now);
+    const keepUntil = Math.max(seen, Number.isNaN(sentAt) ? seen : sentAt) + LINK_LIMITS.resultRetentionMs;
     // With too much already waiting for this device, the answer is only kept. It gets it when it asks again.
     const send = this.backlog(p.id) < LINK_LIMITS.queuedPerDevice;
     this.db.prepare('INSERT INTO link_results (device, ref, at_ms, sealed, keep_until_ms, last_sent_ms) VALUES (?, ?, ?, ?, ?, ?)')
@@ -1424,7 +1510,9 @@ export class Link {
     this.expireUnpaired();
     this.store.tx(() => {
       const now = this.node.now();
-      this.db.prepare('DELETE FROM link_results WHERE keep_until_ms <= ?').run(now);
+      // By the latest time the node has seen, recorded in this same transaction: once an answer is
+      // dropped, no reading of the clock can make its message look young enough to be applied (`handleRequest`).
+      this.db.prepare('DELETE FROM link_results WHERE keep_until_ms <= ?').run(this.store.noteClock(now));
       this.db.prepare('DELETE FROM link_tombstones WHERE acked = 1 AND at_ms < ?').run(now - 90 * DAY);
       const stale = this.db.prepare('SELECT DISTINCT device FROM link_outbox WHERE created_ms < ? AND device IS NOT NULL').all(now - LINK_LIMITS.outboxRetentionMs) as { device: string }[];
       this.db.prepare('DELETE FROM link_outbox WHERE created_ms < ?').run(now - LINK_LIMITS.outboxRetentionMs);

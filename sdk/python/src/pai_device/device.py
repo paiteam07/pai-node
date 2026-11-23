@@ -54,6 +54,8 @@ RESEND_AT_LEAST_MS = _DAY
 GIVE_UP_MS = 30 * _DAY
 #: A cache is current for this long after the last downlink message processed in order (spec 8.5, "Freshness").
 FRESH_MS = 7 * _DAY
+#: How far the clock may read behind the last message's time before the cache's age counts as unknown.
+CLOCK_SKEW_MS = 5 * _MINUTE
 BUFFERED_MESSAGES = 64
 PAGES_PER_SYNC = 20
 #: Bounds on what a node can make this end point hold. A maker's cloud pairs with nodes it does not control.
@@ -343,7 +345,13 @@ class PaiDevice:
         # Only what the node sent, in order, moves fresh_ms. A state stored before this rule existed has
         # none yet: the next sync gives it one.
         since = st.get("fresh_ms")
-        return not st.get("paired") or since is None or self._now() - since <= FRESH_MS
+        if not st.get("paired") or since is None:
+            return True
+        age = self._now() - since
+        # A clock that has gone back (a device without a battery-backed clock does this at every start)
+        # must not make an old cache look new: the age cannot be told, so the cache is not used until
+        # the node is heard from again.
+        return -CLOCK_SKEW_MS <= age <= FRESH_MS
 
     @property
     def grants(self) -> list[dict[str, Any]]:
@@ -987,7 +995,7 @@ class PaiDevice:
         st = self._state
         st["events"].append({"type": "purge", "ids": "all", "reason": "unpaired"})
         st["events"].append({"type": "unpaired"})
-        self._state = {**self._blank(), "keys": st["keys"], "inbox": st["inbox"], "paired": {**st["paired"], "grants": []}, "up_seq": st["up_seq"], "leaving": {"seq": seq}}
+        self._state = {**self._blank(), "keys": st["keys"], "inbox": st["inbox"], "paired": {**st["paired"], "grants": []}, "up_seq": st["up_seq"], "leaving": {"seq": seq, "since_ms": self._now()}}
 
     def _leave(self) -> None:
         """Sends the acknowledgement of `unpaired`, then deletes the keys and the inbox. Does nothing while the product still has deletions to confirm."""
@@ -1002,7 +1010,14 @@ class PaiDevice:
         item = st["queue"][0]
         cert = st["paired"]["cert"]
         client = self._relay(normalize_relay_url(cert["relay"]))
-        self._net(client.deliver, cert["inbox"], seal_envelope(item["json"], crypto.from_b64u(cert["node_enc_pk"])))
+        try:
+            self._net(client.deliver, cert["inbox"], seal_envelope(item["json"], crypto.from_b64u(cert["node_enc_pk"])))
+        except RelayError as err:
+            # The node's inbox is gone (it changed its keys since), or the relay has been out of reach for
+            # 30 days: the acknowledgement can never arrive. The keys are deleted all the same; keeping
+            # them would serve nothing. Any other failure is tried again at the next sync.
+            if not (err.status == 404 or self._now() - st["leaving"].get("since_ms", self._now()) > GIVE_UP_MS):
+                raise
         sign_sk = crypto.from_b64u(st["keys"]["sign_sk"])
         inbox = st["inbox"]
         self._state = self._blank()

@@ -186,6 +186,38 @@ describe('device rules of protocol 4a2acec', () => {
     await done(d);
   });
 
+  it('a clock that went back does not make an old cache look new', async () => {
+    const d = await pair();
+    await send(d, 'upsert', { memories: [view(7)] });
+    await d.sync();
+    await uplink();
+    b.t.advance(-4 * MINUTE);
+    assert.equal(d.device.cacheCurrent, true, 'a few minutes of drift are nothing');
+    // The device starts again with its clock a year behind.
+    b.t.advance(-365 * DAY);
+    assert.equal(d.device.cacheCurrent, false);
+    assert.deepEqual(d.device.memories(), []);
+    b.t.advance(365 * DAY + 4 * MINUTE);
+    assert.equal(d.device.cacheCurrent, true);
+    await done(d);
+  });
+
+  it('a removed device gives up on its acknowledgement after 30 days without the relay', async () => {
+    const d = await pair();
+    await send(d, 'unpaired', {});
+    const result = await d.device.sync();
+    b.net.down = true;
+    await d.device.handled(result.token);
+    b.t.advance(29 * DAY);
+    assert.equal((await d.device.sync()).problem, 'unreachable');
+    assert.ok((await stateOf(d)).keys);
+    b.t.advance(2 * DAY);
+    await d.device.sync();
+    assert.equal((await stateOf(d)).keys, undefined);
+    b.net.down = false;
+    await done(d);
+  });
+
   it('a grant with no end may say so with null', async () => {
     const d = await pair();
     await send(d, 'grant_update', { grants: [{ category: 'goal.*', actions: ['read'], max_sensitivity: 'medium', expires_at: null }], purge: [] });

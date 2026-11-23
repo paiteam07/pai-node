@@ -2,7 +2,7 @@
 
 This guide is for the people who build an AI product (a ring, earbuds, glasses, a desk device, or the cloud service behind one) and want it to read and write its user's PAI memory.
 
-It follows PAI Protocol 0.1 (`pai-protocol` commit `b60ffbf`). The protocol's specification is the authority; this guide explains how to meet it with the SDKs in this repository. The design behind it is in [DESIGN-devices.md](DESIGN-devices.md). A Chinese version is in [INTEGRATING.zh-CN.md](INTEGRATING.zh-CN.md).
+It follows PAI Protocol 0.1 (`pai-protocol` commit `4a2acec`). The protocol's specification is the authority; this guide explains how to meet it with the SDKs in this repository. The design behind it is in [DESIGN-devices.md](DESIGN-devices.md). A Chinese version is in [INTEGRATING.zh-CN.md](INTEGRATING.zh-CN.md).
 
 **Where things stand.** There are three SDKs: TypeScript and Python, for a service that runs on a server, and Dart, for Flutter apps. The Dart SDK has not yet been run inside an app on a phone. There is no SDK yet for native phone apps (Kotlin, Swift) or microcontrollers, and nobody operates a public relay yet. Today you can build and test an integration end to end on your own machines; you cannot ship it to users.
 
@@ -39,8 +39,8 @@ The PAI end point is whatever holds the keys and the cache. It can be in one of 
 | Placement | Fits | What the person sees | SDK |
 |---|---|---|---|
 | **Your cloud** | Any product whose AI runs in your cloud. One integration covers every model you sell. | "‹your product› — a maker cloud" | TypeScript, Python |
-| **Your phone app** | You do not want your cloud to keep a copy | "‹your product›" | Not available yet |
-| **The hardware** | The device acts on memory by itself | "‹your product›" | Not available yet |
+| **Your phone app** | You do not want your cloud to keep a copy | "‹your product›" | Dart (Flutter apps). Not yet run in an app on a phone |
+| **The hardware** | The device acts on memory by itself | "‹your product›" | Not available yet (no C SDK) |
 
 **If your AI runs in your cloud, use the cloud placement.** It is the honest description of who reads the memory, and it needs no change to firmware and no cryptography in your app: the app only scans a QR code, or the person types a 12-character code.
 
@@ -213,7 +213,7 @@ The token is what makes this safe when two parts of your service sync the same u
 
 The reasons of a `purge`: `deleted` (forgotten, or replaced by a newer version), `grant` (a grant was withdrawn, narrowed or ran out), `expired` (the memory's own `valid_until` passed), `snapshot` (the node sent the whole state again and this was no longer in it), `unpaired`.
 
-The SDK also enforces three rules on its own, without waiting for the node and without needing the relay: a memory past its `valid_until` is not returned any more, a grant that has run out no longer covers anything, and a cache that is no longer current (7 days, see `cache_stale`) is not used at all. `memories()`, `search()` and `context()` apply both at the moment you call them; the matching `purge` event comes with the next `sync()`.
+The SDK also enforces three rules on its own, without waiting for the node and without needing the relay: a memory past its `valid_until` is not returned any more, a grant that has run out no longer covers anything, and a cache that is no longer current (7 days, see `cache_stale`) is not used at all. The 7 days are measured with your own clock: keep it right. A clock that reads more than five minutes before the last message's time makes the cache count as not current, because its age can no longer be told. `memories()`, `search()` and `context()` apply both at the moment you call them; the matching `purge` event comes with the next `sync()`.
 
 **How often to sync.** At the start of every conversation, so that a forgotten memory is not used; and at least every 24 hours while your service runs, so that deletions do not wait for the next conversation.
 
@@ -254,7 +254,7 @@ Each entry of a result is one of:
 | `status: "superseded"`, `"rejected"` | Replaced by something newer, or declined. |
 | `error` | Not processed: `permission_denied` (no grant for that category), `invalid_argument`, `rate_limited`, or `internal` ("not processed, send it again as a new message"). |
 
-`forget(id=...)` or `forget(slot=...)` asks the node to forget a memory. Your own memories are forgotten at once. Another source's memory needs a `forget` grant, or the person's agreement; until then the result is `pending`.
+`forget(id=...)` or `forget(slot=...)` asks the node to forget a memory. A memory you wrote is forgotten at once, as long as a grant of yours still covers it (its category, and a ceiling at or above its sensitivity). Another source's memory needs a `forget` grant, or the person's agreement; until then the result is `pending`. A forget request that reaches the node late, after later messages of yours were already applied, also waits for the person.
 
 You do not have to retry. An unanswered message is sent again by the SDK after an hour, with the same id, then at growing intervals, at least once a day. The node answers a repeated message with the answer it gave, without storing anything twice. After 30 days without an answer the SDK stops and reports `unanswered`.
 
@@ -324,8 +324,7 @@ export PAI_RELAY_DEV_MAP="https://relay.pai.test=http://127.0.0.1:4725"
 ```bash
 # A throwaway node.
 export PAI_NODE_HOME=/tmp/pai-node-home
-node dist/cli.js init --key-store file
-node dist/cli.js relay set https://relay.pai.test
+node dist/cli.js init --key-store file --relay https://relay.pai.test
 node dist/cli.js run          # leave it running: this is what keeps devices in sync
 ```
 

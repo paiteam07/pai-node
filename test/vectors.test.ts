@@ -251,7 +251,7 @@ describe('the backup archive against the protocol\'s schema (spec 10.3)', () => 
     checkArchive(archive);
     assert.deepEqual(archive.principals.map((p) => [p.name, p.always_ask, p.confirm_in_conversation]), [['Writer', true, undefined], ['Other', false, false]]);
     const ext = archive.ext!['pai-node'] as any;
-    assert.deepEqual(Object.keys(ext).sort(), ['forget_events', 'forget_requests', 'memories', 'state_version']);
+    assert.deepEqual(Object.keys(ext).sort(), ['clock_seen', 'forget_events', 'forget_requests', 'memories', 'state_version']);
     assert.ok(!('principals' in ext), 'nothing a standard field carries is repeated in ext');
 
     const store = new Store(':memory:', deriveKeys(randomBytes(32)));

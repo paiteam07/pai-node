@@ -449,7 +449,32 @@ async function main(): Promise<void> {
       worker = new LinkWorker(link, n.node, { log: (line) => err(`pai-node: ${line}`) });
       worker.start(SERVE_LINK_MS, { listen: false });
     };
-    process.stdin.once('close', () => { void worker?.stop(); });
+    // When the server ends (the client closed the connection, or stopped the process), whatever it
+    // changed that a restore must not lose goes into a backup first, as after every other command
+    // (spec 10.3). The next housekeeping would be up to a minute away, and this process will not see it.
+    const backupBeforeEnding = (): void => {
+      if (!opened) return;
+      try {
+        opened.owner.backupIfDue();
+      } catch (e) {
+        err(`pai-node: the backup could not be written (${e instanceof Error ? e.message : 'unexpected error'}). It will be tried again.`);
+      }
+    };
+    let ending = false;
+    const end = (exit: boolean): void => {
+      if (ending) return;
+      ending = true;
+      // At once, before anything is waited for: a process that is being stopped may not get much longer.
+      backupBeforeEnding();
+      void (worker?.stop() ?? Promise.resolve()).catch(() => undefined).then(() => {
+        // The worker's last pass may have brought a change of its own.
+        backupBeforeEnding();
+        if (exit) process.exit(0);
+      });
+    };
+    process.stdin.once('close', () => end(false));
+    process.once('SIGTERM', () => end(true));
+    process.once('SIGINT', () => end(true));
     serve({
       // Opened lazily and retried while locked, so the owner can unlock a running node.
       getNode: () => {

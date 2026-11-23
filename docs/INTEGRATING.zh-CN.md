@@ -2,7 +2,7 @@
 
 这份指南写给做 AI 产品的人：戒指、耳机、眼镜、桌面设备，或者它们背后的云服务。目标是让产品能读写用户的 PAI 记忆。
 
-依据的是 PAI 协议 0.1（`pai-protocol` 提交 `b60ffbf`）。协议规范是最终依据，本指南说明如何用本仓库的 SDK 满足规范。背后的设计见 [DESIGN-devices.md](DESIGN-devices.md)。英文版见 [INTEGRATING.md](INTEGRATING.md)，两个版本内容一致，如有出入以英文版为准。
+依据的是 PAI 协议 0.1（`pai-protocol` 提交 `4a2acec`）。协议规范是最终依据，本指南说明如何用本仓库的 SDK 满足规范。背后的设计见 [DESIGN-devices.md](DESIGN-devices.md)。英文版见 [INTEGRATING.md](INTEGRATING.md)，两个版本内容一致，如有出入以英文版为准。
 
 **目前的状态。** 有三个 SDK：TypeScript 和 Python 运行在服务端，Dart 用于 Flutter app。Dart SDK 还没有在手机上的 app 里运行过。原生手机 app（Kotlin、Swift）和单片机的 SDK 还没有，公网中继也还没有人运营。今天你可以在自己的机器上把接入做完并完整测试，但还不能交付给用户。
 
@@ -39,8 +39,8 @@ PAI 的接入点，就是持有密钥和缓存的那一方。有三种位置。
 | 位置 | 适合 | 用户看到的 | SDK |
 |---|---|---|---|
 | **你的云** | AI 在云端运行的所有产品。接一次，你卖的所有型号都能用。 | "‹你的产品›，厂商云" | TypeScript、Python |
-| **你的手机 app** | 你不希望云端保留副本 | "‹你的产品›" | 暂无 |
-| **硬件本身** | 设备要自己根据记忆行动 | "‹你的产品›" | 暂无 |
+| **你的手机 app** | 你不希望云端保留副本 | "‹你的产品›" | Dart（Flutter app）。还没有在手机上的 app 里运行过 |
+| **硬件本身** | 设备要自己根据记忆行动 | "‹你的产品›" | 暂无（没有 C SDK） |
 
 **如果你的 AI 在云端运行，就用云的位置。** 它如实反映了是谁在读记忆，而且不需要改固件，app 里也不需要做加密：app 只负责扫一个二维码，或者让用户输入 12 位配对码。
 
@@ -213,7 +213,7 @@ systemPrompt += '\n\n${device.context(limit: 20)}';
 
 `purge` 的原因：`deleted`（被遗忘，或被新版本取代）、`grant`（授权被撤回、收窄或到期）、`expired`（记忆自身的 `valid_until` 已过）、`snapshot`（节点重发了全部状态，这条已不在其中）、`unpaired`。
 
-另外有三条规则 SDK 会自己执行，不等节点通知，也不需要连上中继：过了 `valid_until` 的记忆不再返回；到期的授权不再覆盖任何内容；不再是最新的缓存（7 天，见 `cache_stale`）完全不使用。`memories()`、`search()` 和 `context()` 在你调用的那一刻就执行这两条规则；对应的 `purge` 事件随下一次 `sync()` 到来。
+另外有三条规则 SDK 会自己执行，不等节点通知，也不需要连上中继：过了 `valid_until` 的记忆不再返回；到期的授权不再覆盖任何内容；不再是最新的缓存（7 天，见 `cache_stale`）完全不使用。这 7 天按你自己的时钟计算，请保持时钟准确。如果时钟比最后一条消息的时间还早五分钟以上，缓存也按“不是最新”处理，因为已经无法判断它有多旧。`memories()`、`search()` 和 `context()` 在你调用的那一刻就执行这两条规则；对应的 `purge` 事件随下一次 `sync()` 到来。
 
 **多久同步一次。** 每次对话开始时同步，避免用到已被遗忘的记忆；服务运行期间至少每 24 小时一次，避免删除要等到下一次对话才执行。
 
@@ -254,7 +254,7 @@ systemPrompt += '\n\n${device.context(limit: 20)}';
 | `status: "superseded"`、`"rejected"` | 被更新的内容取代，或被拒绝。 |
 | `error` | 没有处理：`permission_denied`（没有该类别的授权）、`invalid_argument`、`rate_limited`，或 `internal`（"未处理，请作为新消息重新发送"）。 |
 
-`forget(id=...)` 或 `forget(slot=...)` 请求节点遗忘一条记忆。你自己写入的会立即遗忘。其他来源的记忆需要 `forget` 授权，或者用户同意；在此之前结果是 `pending`。
+`forget(id=...)` 或 `forget(slot=...)` 请求节点遗忘一条记忆。你自己写入的记忆，只要你的某项授权仍然覆盖它（类别相符，且上限不低于它的敏感度），就会立即遗忘。其他来源的记忆需要 `forget` 授权，或者用户同意；遗忘请求如果很晚才到达节点、而你之后的消息已经被处理，也要等用户确认。在此之前结果是 `pending`。
 
 你不需要自己重试。没有得到答复的消息，SDK 会在一小时后用同一个编号重发，之后间隔逐渐拉长，但至少每天一次。节点对重复的消息给出它当初的答复，不会存两次。30 天仍无答复，SDK 停止重发并报告 `unanswered`。
 
@@ -324,8 +324,7 @@ export PAI_RELAY_DEV_MAP="https://relay.pai.test=http://127.0.0.1:4725"
 ```bash
 # 一个临时节点。
 export PAI_NODE_HOME=/tmp/pai-node-home
-node dist/cli.js init --key-store file
-node dist/cli.js relay set https://relay.pai.test
+node dist/cli.js init --key-store file --relay https://relay.pai.test
 node dist/cli.js run          # 保持运行：设备靠它同步
 ```
 

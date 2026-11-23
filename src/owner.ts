@@ -1,8 +1,9 @@
 // Operations the spec gives only to the owner, in the node's own interface:
 // adding agents and grants (6.2, 7.5), the pending and quarantine queues (9.6),
 // forgetting, history (3.6), export and import (chapter 10), and the audit log (6.7).
-import { resolve } from 'node:path';
-import { type BackupFile, type BackupHeader, backupOfNewerCertificate, buildArchive, checkArchive, encodeBackup, rotateBackups, signedBackups, writeBackupFile } from './backup.ts';
+import { existsSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { type BackupFile, backupFileName, type BackupHeader, backupOfNewerCertificate, buildArchive, checkArchive, encodeBackup, rotateBackups, signedBackups, writeBackupFile } from './backup.ts';
 import { type BackupCredential, credentialForExisting, issueCertificate, type LinkConfig, setupRelay } from './certificate.ts';
 import { b64u, blake2b, fromB64u, passphraseKey, PWHASH_MEMLIMIT, PWHASH_OPSLIMIT, randomBytes, sodium, utf8 } from './crypto.ts';
 import { formatRecoveryKey, type Identity, type LegacyIdentitySecrets, openLegacySecrets, openRecoveryKey, withRecoveryKey } from './identity.ts';
@@ -847,7 +848,19 @@ export class Owner {
     // The backup key belongs to exactly one certificate. Writing under any other would make a file no restore could open.
     if (credential.seq !== cert.seq) throw new OwnerError('The backup key of this node does not belong to its certificate. Enter your recovery key to issue a new one: pai-node node rotate-keys.');
     const now = this.node.now();
-    const createdAt = timestamp(now);
+    // Backups under one certificate are ordered by their date (spec 10.3): a restore takes the newest,
+    // and carries over what newer ones record. So a backup is never dated before one this node wrote
+    // earlier, even if its clock was set back in between: the date is the latest time the node has
+    // seen, and strictly after the newest backup it wrote under this certificate. What it wrote is
+    // taken from the store, not from the folder's headers, whose dates anyone who can write there can set.
+    const written = this.store.getSecret<{ seq: number; created_ms: number }>('backup_last');
+    let createdMs = Math.max(this.store.noteClock(now), written?.seq === cert.seq ? written.created_ms + 1 : 0);
+    // A backup's file is named after its date. One that is there already is never written over: it may
+    // be the backup of an earlier certificate that this node was restored from, dated the same millisecond.
+    for (let tries = 0; existsSync(join(dir, backupFileName(timestamp(createdMs)))); createdMs++) {
+      if (++tries > 1000) throw new OwnerError('The backup folder already holds a file under every name this backup could take. Check the folder.');
+    }
+    const createdAt = timestamp(createdMs);
     const header: BackupHeader = { format: 'pai-backup', v: PROTOCOL_VERSION, fp: identity.fingerprint, seq: credential.seq, seq_sig: credential.seq_sig, created_at: createdAt };
     // One consistent snapshot, checked against the protocol's schemas before it is written:
     // a backup that could not be restored must fail now, not on the day it is needed.
@@ -863,7 +876,9 @@ export class Owner {
       sodium.memzero(key);
     }
     const path = writeBackupFile(dir, createdAt, bytes);
-    const deleted = rotateBackups(dir, identity, cert.seq, now, Math.min(30, Math.max(1, opts.keepDays ?? 30)));
+    this.store.setSecret('backup_last', { seq: cert.seq, created_ms: createdMs });
+    // Ages are counted from this backup's date, the same scale the other files' dates are on.
+    const deleted = rotateBackups(dir, identity, cert.seq, createdMs, Math.min(30, Math.max(1, opts.keepDays ?? 30)));
     // A backup written somewhere else (`backup now --out`) leaves the owner's folder as far behind as it was.
     // `becomesFolder`: the caller is about to make `dir` the backup folder, having tried it out with this backup.
     if (!opts.dir || opts.becomesFolder || resolve(opts.dir) === this.backupDir()) {
@@ -887,7 +902,9 @@ export class Owner {
   backupIfDue(): boolean {
     if (!this.identity() || !this.backupDir() || this.replaced()) return false;
     const last = this.store.getSetting<number>('last_backup_ms') ?? 0;
-    if (!this.backupPending() && this.node.now() - last < DAY) return false;
+    // A last backup that lies ahead of the clock says the clock was set back: that does not put the daily backup off.
+    const since = this.node.now() - last;
+    if (!this.backupPending() && since >= 0 && since < DAY) return false;
     if (this.checkReplaced()) return false;
     this.backupNow();
     return true;

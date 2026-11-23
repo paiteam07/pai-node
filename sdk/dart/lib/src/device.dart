@@ -51,6 +51,9 @@ abstract final class DeviceLimits {
 
   /// A cache is current for this long after the last downlink message processed in order (spec 8.5, "Freshness").
   static const int freshMs = 7 * _day;
+
+  /// How far the clock may read behind the last message's time before the cache's age counts as unknown.
+  static const int clockSkewMs = 5 * _minute;
   static const int bufferedMessages = 64;
   static const int pagesPerSync = 20;
 
@@ -306,7 +309,12 @@ class PaiDevice {
     // Only what the node sent, in order, moves fresh_ms. A state stored before this rule existed has none
     // yet: the next sync gives it one.
     final since = _state['fresh_ms'] as num?;
-    return _paired == null || since == null || _now() - since <= DeviceLimits.freshMs;
+    if (_paired == null || since == null) return true;
+    final age = _now() - since;
+    // A clock that has gone back (a device without a battery-backed clock does this at every start)
+    // must not make an old cache look new: the age cannot be told, so the cache is not used until the
+    // node is heard from again.
+    return age <= DeviceLimits.freshMs && age >= -DeviceLimits.clockSkewMs;
   }
 
   /// The access the owner gave, once paired.
@@ -992,7 +1000,7 @@ class PaiDevice {
       'inbox': st['inbox'],
       'paired': {...st['paired'] as _Json, 'grants': <dynamic>[]},
       'up_seq': st['up_seq'],
-      'leaving': {'seq': seq},
+      'leaving': {'seq': seq, 'since_ms': _now()},
     };
   }
 
@@ -1012,7 +1020,15 @@ class PaiDevice {
     final item = _queue.first as _Json;
     final cert = paired['cert'] as _Json;
     final client = _relay(normalizeRelayUrl(cert['relay']));
-    await client.deliver(cert['inbox'] as String, sealEnvelope(item['json'] as String, fromB64u(cert['node_enc_pk'] as String)));
+    try {
+      await client.deliver(cert['inbox'] as String, sealEnvelope(item['json'] as String, fromB64u(cert['node_enc_pk'] as String)));
+    } on RelayError catch (err) {
+      // The node's inbox is gone (it changed its keys since), or the relay has been out of reach for 30
+      // days: the acknowledgement can never arrive. The keys are deleted all the same; keeping them
+      // would serve nothing. Any other failure is tried again at the next sync.
+      final since = (leaving['since_ms'] as num?) ?? _now();
+      if (!(err.status == 404 || _now() - since > DeviceLimits.giveUpMs)) rethrow;
+    }
     final signSk = fromB64u(keys['sign_sk'] as String);
     _state = _blank();
     _inboxReady = false;

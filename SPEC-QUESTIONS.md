@@ -607,3 +607,9 @@ Found on 2026-11-23 and 2026-11-24 while moving the node, the relay and the devi
 - **Problem:** a node that does not yet accept `key_update` cannot complete a change of relays while devices are paired. The spec does not say what such a node should do.
 - **This node:** does not accept `key_update` yet. It changes relays, with the recovery key, only while no device is paired, and otherwise refuses and tells the owner to remove the devices first.
 - **Suggested fix:** none for the spec. Listed so that the limit is on record until `key_update` is built.
+
+### I11. Clocks that move back, and a late forget after the streams start again
+- **Spec:** §8.5 "Answers" keeps results "whatever either clock says" and makes a forget late when "later messages from the same device have already been applied"; "Freshness" measures 7 days with the device's clock.
+- **Problem:** (1) "late" is defined through `seq`, but after the streams start again a resent forget has a new, in-order `seq`. (2) A node whose clock steps back after pruning old answers would accept a replayed message as new. (3) A device whose clock steps back, as hardware without a battery-backed clock does at every start, would see an old cache as fresh.
+- **This node and the SDKs:** the node keeps, per device, the newest `sent_at` it applied, across restarts and in its backups; a forget older than that waits for the owner. The node keeps a time it never goes back behind, and uses it for answers and for a backup's `created_at`. A device whose clock reads more than five minutes before the last message's time does not use its cache until it hears from the node again.
+- **Suggested fix:** define a late forget by `sent_at`, say that a node's notion of time never decreases, and say what a device does when its clock is behind the last message.

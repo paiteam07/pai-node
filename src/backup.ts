@@ -111,6 +111,18 @@ export interface NodeExt {
    * after the answer (spec 8.5: 31 days after the later of the answer and the message's `sent_at`).
    */
   answered_keep_until?: Record<string, Record<string, string>>;
+  /**
+   * The latest time the node had seen when the backup was written: its clock, or an earlier reading
+   * of it if the clock was set back since. A restored node goes on from it, so that a message whose
+   * answer was dropped after 31 days is not applied again on a machine whose clock is behind (spec 8.5).
+   */
+  clock_seen?: string;
+  /**
+   * Per device: the newest `sent_at` of a propose or forget from it that the node applied. The
+   * streams start again after a restore, and a forget sent before that moment still has to wait
+   * for the owner (spec 8.5, "Answers").
+   */
+  uplink_applied?: Record<string, string>;
 }
 
 /** What the secretstream holds (spec 10.3, schemas/backup-archive.schema.json). */
@@ -153,6 +165,15 @@ export function buildArchive(store: Store, identity: Identity, createdAt: string
     answered.get(r.device)!.push({ ref: r.ref, answered_at: new Date(r.at_ms).toISOString(), results: r.results });
     if (r.keep_until_ms > r.at_ms + RESULT_KEEP_MS) (keepUntil[r.device] ??= {})[r.ref] = new Date(r.keep_until_ms).toISOString();
   }
+  const isoOrNone = (ms: number): string | undefined => {
+    const date = new Date(ms);
+    return ms > 0 && !Number.isNaN(date.getTime()) ? date.toISOString() : undefined;
+  };
+  const clockSeen = isoOrNone(store.clockSeen());
+  const applied = Object.fromEntries(Object.entries(store.linkAppliedAll())
+    .filter(([device]) => devices.has(device))
+    .map(([device, ms]) => [device, isoOrNone(ms)] as const)
+    .filter((entry): entry is readonly [string, string] => entry[1] !== undefined));
   const ext: NodeExt = {
     state_version: 2,
     memories: Object.fromEntries(stored.map((s) => {
@@ -164,6 +185,8 @@ export function buildArchive(store: Store, identity: Identity, createdAt: string
     forget_events: store.listForgetEvents(),
     ...(Object.keys(lastSeen).length > 0 && { device_last_seen: lastSeen }),
     ...(Object.keys(keepUntil).length > 0 && { answered_keep_until: keepUntil }),
+    ...(clockSeen !== undefined && { clock_seen: clockSeen }),
+    ...(Object.keys(applied).length > 0 && { uplink_applied: applied }),
   };
   return {
     format: 'pai-backup-archive',
@@ -350,7 +373,13 @@ export function restoreArchive(store: Store, archive: BackupArchive): RestoreSum
       }
       store.putPrincipal(principal, null);
       agents.add(p.id);
+      // The device's streams start again on this node, but what it sent before is still as old as it was.
+      const applied = p.kind !== 'agent' && !p.unpaired_at ? Date.parse(String(state?.uplink_applied?.[p.id] ?? '')) : Number.NaN;
+      if (!Number.isNaN(applied)) store.setLinkApplied(p.id, applied);
     }
+    // The node that wrote the backup had seen these times; this one goes on from the latest of them,
+    // whatever this machine's clock says. (Every audit entry below counts too.)
+    for (const seen of [Date.parse(archive.created_at), Date.parse(String(state?.clock_seen ?? ''))]) store.noteClock(seen);
     for (const g of archive.grants) {
       if (!agents.has(g.principal)) continue;
       store.putGrant(g);

@@ -685,6 +685,44 @@ class Protocol4a2acec(Bench):
         # It can pair again.
         self.pair()
 
+    def test_a_clock_that_went_back_does_not_make_an_old_cache_look_new(self):
+        self.pair(memories=[memory(M1, "goal.fitness", "Runs.")])
+        self.clock -= 4 * MINUTE
+        self.assertTrue(self.device.cache_current, "a few minutes of drift are nothing")
+        # The device starts again with its clock a year behind, forty days into a silence.
+        self.clock -= 365 * DAY
+        self.assertFalse(self.device.cache_current)
+        self.assertEqual(self.device.memories(), [])
+        self.assertEqual(self.types(self.device.sync()["events"]), ["cache_stale"])
+        self.assertIn("resync", self.types(self.node.received()))
+        # Heard from again, the cache counts from the device's own time of receipt.
+        self.node.send("checkpoint", {})
+        self.assertIn("cache_current", self.types(self.device.sync()["events"]))
+        self.assertEqual(len(self.device.memories()), 1)
+
+    def test_a_removed_device_lets_go_of_its_keys_when_its_acknowledgement_can_never_arrive(self):
+        # The node's inbox is gone: it changed its keys after removing the device.
+        self.pair()
+        self.node.send("unpaired", {})
+        result = self.device.sync()
+        del self.relay.inboxes[self.node.inbox]
+        self.device.handled(result["token"])
+        self.assertEqual((self.storage.load().get("keys"), self.storage.load().get("leaving")), (None, None))
+
+    def test_a_removed_device_gives_up_on_its_acknowledgement_after_30_days_without_the_relay(self):
+        self.pair()
+        self.node.send("unpaired", {})
+        result = self.device.sync()
+        self.relay.down = True
+        self.device.handled(result["token"])
+        self.clock += 29 * DAY
+        self.assertEqual(self.device.sync()["problem"], "unreachable")
+        self.assertIsNotNone(self.storage.load().get("keys"))
+        self.clock += 2 * DAY
+        self.device.sync()
+        self.assertIsNone(self.storage.load().get("keys"))
+        self.relay.down = False
+
     def test_refuses_a_certificate_that_replaces_one_node_key_alone(self):
         self.pair()
         cert = self.storage.load()["paired"]["cert"]

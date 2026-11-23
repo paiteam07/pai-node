@@ -41,6 +41,8 @@ export const DEVICE_LIMITS = {
   giveUpMs: 30 * DAY,
   /** A cache is current for this long after the last downlink message processed in order (spec 8.5, "Freshness"). */
   freshMs: 7 * DAY,
+  /** How far the clock may read behind the last message's time before the cache's age counts as unknown. */
+  clockSkewMs: 5 * MINUTE,
   bufferedMessages: 64,
   pagesPerSync: 20,
   /** Bounds on what a node can make this end point hold. A maker's cloud pairs with nodes it does not control. */
@@ -110,7 +112,7 @@ export interface DeviceState {
    * The node sent `unpaired`. Everything cached is gone; the keys stay until the product has confirmed
    * its own deletions and the acknowledgement has reached the node's inbox (spec 7.6).
    */
-  leaving?: { seq: number };
+  leaving?: { seq: number; since_ms?: number };
   up_seq: number;
   queue: QueuedMessage[];
   cache: Record<string, AgentView>;
@@ -382,7 +384,12 @@ export class PaiDevice {
     const st = this.state;
     // Only what the node sent, in order, moves fresh_ms. A state stored before this rule existed has none
     // yet: the next sync gives it one.
-    return !st.paired || st.fresh_ms === undefined || this.now() - st.fresh_ms <= DEVICE_LIMITS.freshMs;
+    if (!st.paired || st.fresh_ms === undefined) return true;
+    const age = this.now() - st.fresh_ms;
+    // A clock that has gone back (a device without a battery-backed clock does this at every start)
+    // must not make an old cache look new: the age cannot be told, so the cache is not used until the
+    // node is heard from again.
+    return age <= DEVICE_LIMITS.freshMs && age >= -DEVICE_LIMITS.clockSkewMs;
   }
 
   get grants(): GrantedAccess[] {
@@ -938,7 +945,7 @@ export class PaiDevice {
   private removed(seq: number): void {
     const st = this.state;
     st.events.push({ type: 'purge', ids: 'all', reason: 'unpaired' }, { type: 'unpaired' });
-    this.state = { ...this.blank(), keys: st.keys, inbox: st.inbox, paired: { ...st.paired!, grants: [] }, up_seq: st.up_seq, leaving: { seq } };
+    this.state = { ...this.blank(), keys: st.keys, inbox: st.inbox, paired: { ...st.paired!, grants: [] }, up_seq: st.up_seq, leaving: { seq, since_ms: this.now() } };
   }
 
   /** Sends the acknowledgement of `unpaired`, then deletes the keys and the inbox. Does nothing while the product still has deletions to confirm. */
@@ -952,7 +959,15 @@ export class PaiDevice {
     }
     const item = st.queue[0];
     const client = this.relay(normalizeRelayUrl(st.paired.cert.relay));
-    await client.deliver(st.paired.cert.inbox, sealEnvelope(item.json, fromB64u(st.paired.cert.node_enc_pk)));
+    try {
+      await client.deliver(st.paired.cert.inbox, sealEnvelope(item.json, fromB64u(st.paired.cert.node_enc_pk)));
+    } catch (err) {
+      // The node's inbox is gone (it changed its keys since), or the relay has been out of reach for 30
+      // days: the acknowledgement can never arrive. The keys are deleted all the same; keeping them
+      // would serve nothing. Any other failure is tried again at the next sync.
+      const gone = err instanceof RelayError && (err.status === 404 || this.now() - (st.leaving.since_ms ?? this.now()) > DEVICE_LIMITS.giveUpMs);
+      if (!gone) throw err;
+    }
     const sign = { publicKey: fromB64u(st.keys.sign_pk), privateKey: fromB64u(st.keys.sign_sk) };
     const inbox = st.inbox;
     this.state = this.blank();

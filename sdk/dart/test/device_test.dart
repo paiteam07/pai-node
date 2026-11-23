@@ -889,6 +889,48 @@ void main() {
       await b.pair();
     });
 
+    test('a clock that went back does not make an old cache look new', () async {
+      await b.pair(memories: [memory(m1, 'goal.fitness', 'Runs.')]);
+      b.clock -= 4 * minute;
+      expect(b.device.cacheCurrent, isTrue, reason: 'a few minutes of drift are nothing');
+      // The device starts again with its clock a year behind, forty days into a silence.
+      b.clock -= 365 * day;
+      expect(b.device.cacheCurrent, isFalse);
+      expect(b.device.memories(), isEmpty);
+      expect(types((await b.device.sync()).events), ['cache_stale']);
+      expect(types(b.node.received()), contains('resync'));
+      // Heard from again, the cache counts from the device's own time of receipt.
+      b.node.send('checkpoint', {});
+      expect(types((await b.device.sync()).events), contains('cache_current'));
+      expect(b.device.memories(), hasLength(1));
+    });
+
+    test('a removed device lets go of its keys when its acknowledgement can never arrive', () async {
+      // The node's inbox is gone: it changed its keys after removing the device.
+      await b.pair();
+      b.node.send('unpaired', {});
+      final result = await b.device.sync();
+      b.relay.inboxes.remove(b.node.inbox);
+      await b.device.handled(result.token);
+      final state = await b.stored();
+      expect([state['keys'], state['leaving']], [null, null]);
+    });
+
+    test('a removed device gives up on its acknowledgement after 30 days without the relay', () async {
+      await b.pair();
+      b.node.send('unpaired', {});
+      final result = await b.device.sync();
+      b.relay.down = true;
+      await b.device.handled(result.token);
+      b.clock += 29 * day;
+      expect((await b.device.sync()).problem, 'unreachable');
+      expect((await b.stored())['keys'], isNotNull);
+      b.clock += 2 * day;
+      await b.device.sync();
+      expect((await b.stored())['keys'], isNull);
+      b.relay.down = false;
+    });
+
     test('refuses a certificate that replaces one node key alone', () async {
       await b.pair();
       final cert = ((await b.stored())['paired'] as Map)['cert'] as Json;

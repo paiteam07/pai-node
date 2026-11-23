@@ -156,6 +156,9 @@ describe('a home from before the node stopped keeping the identity key', () => {
     assert.deepEqual(n.store.getSecret('identity'), { user_id: owner.user_id, fingerprint: owner.fingerprint, identity_pk: owner.identity_pk });
     assert.equal(holdsNoneOf(everythingStored(n.store), owner.secretForms), -1);
     assert.equal(n.store.getSecret('erase_pending'), undefined);
+    // Looked for now, with the store still open: closing it would empty the log anyway, and so would hide
+    // a migration that left the old sealed secret there.
+    assert.ok(!onDisk(home).includes(trace), 'the old sealed secret is gone from the database and its log as soon as the node is open');
     assert.equal(n.owner.auditLog({ limit: 50 }).filter((e) => e.action === 'owner.identity.migrate').length, 1);
     // It goes on working: backups, checking the recovery key, and a restore of what it now writes.
     assert.equal(n.owner.verifyRecoveryKey(recoveryKey), true);
@@ -184,6 +187,9 @@ describe('a home from before the node stopped keeping the identity key', () => {
     assert.equal(verifySeqSig(owner.identity_pk, 2, credential.seq_sig), true);
     assert.equal(holdsNoneOf(everythingStored(n.store), owner.secretForms), -1);
     assert.equal(n.store.getSecret('link_cert_base'), undefined);
+    // With the store still open (see above).
+    assert.ok(!onDisk(home).includes(trace), 'the old sealed secret is gone from the database and its log as soon as the node is open');
+    assert.equal(holdsNoneOf(onDisk(home), owner.secretForms), -1);
     const backup = n.owner.backupNow({ dir: join(dir, 'backups') });
     assert.equal(backup.header.seq, 2);
     // From now on a new certificate needs the recovery key, and its seq follows the clock.
