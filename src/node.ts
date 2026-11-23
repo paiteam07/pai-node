@@ -173,8 +173,8 @@ const RISK_WORDS: Record<RiskReason, [string, string]> = {
 
 /** What a forget result tells the agent: forgotten here, and still being removed from that many devices (spec 5.7). */
 function forgottenMessage(devices: number, zh: boolean): string {
-  if (devices === 0) return zh ? '已忘记。没有设备存有副本。' : 'Forgotten. No device holds a copy.';
-  return zh ? `已忘记。正在从 ${devices} 台设备上删除。` : `Forgotten. Removing it from ${devices} ${devices === 1 ? 'device' : 'devices'}.`;
+  if (devices === 0) return zh ? '已遗忘。没有设备存有副本。' : 'Forgotten. No device holds a copy.';
+  return zh ? `已遗忘。正在从 ${devices} 台设备上删除。` : `Forgotten. Removing it from ${devices} ${devices === 1 ? 'device' : 'devices'}.`;
 }
 
 function proposeMessage(status: ProposeResult['status'], reasons: ProposeReason[], zh: boolean): string {

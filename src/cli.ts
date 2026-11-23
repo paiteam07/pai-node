@@ -356,7 +356,7 @@ async function main(): Promise<void> {
     out(`Created a PAI node in ${home}`);
     out(`Database key: ${kind === 'keychain' ? 'macOS keychain' : kind === 'file' ? join(home, 'node.key') + ' (readable only by you)' : 'wrapped under your passphrase'}`);
     showRecoveryKey(n.recoveryKey);
-    out(backupDir ? `Encrypted backups go to ${backupDir}, one a day.` : 'No backup folder is set yet. Pick one, ideally on another disk or in a synced folder: pai-node backup set-folder DIR');
+    out(backupDir ? `Encrypted backups go to ${backupDir}: one a day, and one within minutes of anything a restore must not lose.` : 'No backup folder is set yet. Pick one, ideally on another disk or in a synced folder: pai-node backup set-folder DIR');
     out(`Devices will reach this node through ${relay}. To use another relay: pai-node relay set https://...`);
     out('Next: pai-node agent add --name "My assistant" --preset general');
     return;

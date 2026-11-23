@@ -1,10 +1,35 @@
 # Questions for the PAI Protocol 0.1 spec
 
-Found while building this node against `pai-protocol` commit `a572425` (spec v0.1 draft, 2026-11-18). Commit `3c19fa9` (2026-11-20) settled A1, D1, F1, F2 and F3; those items are kept below, marked **Resolved**, with what changed in the node. The node now follows commit `b60ffbf` (2026-11-20), which answered most of section H.
+Found while building this node against `pai-protocol` commit `a572425` (spec v0.1 draft, 2026-11-18). Commit `3c19fa9` (2026-11-20) settled A1, D1, F1, F2 and F3; those items are kept below, marked **Resolved**, with what changed in the node. Commit `b60ffbf` (2026-11-20) answered most of section H. The node now follows commit `4a2acec` (2026-11-23), which settled more items in sections A to H; the table below and the one in section H say which. Section I holds what was found while following that commit.
 
-Each item says what the spec says, why it is a problem, what this node does today (always the most conservative reading we could find), and what would settle it. Nothing in the protocol repo was changed. Section numbers refer to `spec/pai-spec-0.1.md`. Section H was added on 2026-11-20 from the design of the device side, and extended while that side was built: its status table says where each item stands.
+Each item says what the spec says, why it is a problem, what this node does today (always the most conservative reading we could find), and what would settle it. Nothing in the protocol repo was changed. Section numbers refer to `spec/pai-spec-0.1.md`. Section H was added on 2026-11-20 from the design of the device side, and extended while that side was built: its status table says where each item stands. Section I was added on 2026-11-24.
 
-Items marked **(blocks interop)** change what another implementation would put on the wire or in a file. Of the six, D2 is the one still open. The rest are behavior a second implementation could reasonably do differently.
+Items marked **(blocks interop)** change what another implementation would put on the wire or in a file. All six are now settled in the spec; D2 was the last, in `4a2acec`. The rest are behavior a second implementation could reasonably do differently.
+
+**Sections A to G after protocol commit `4a2acec`.** The items below are kept as they were written. Where the text of an item and this table differ, the table says what the spec says now and what the node does now.
+
+| Item | What the spec now says, and the code does |
+|---|---|
+| A3 | `pai_load_context` tells the agent to call `memory_profile`; the prompt holds no memory content (§5.9). This is what the node did. |
+| B2 | `memory_get` is listed to any principal with a read or a propose grant. For the caller's own proposal that still waits, it returns the status and reasons, not the content (§5.1, §5.5). |
+| B3 | Read-back reaches only `memory_get` and `memory_forget`. Search, the profile and the downlink use read grants alone (§6.3). In `memory_propose` the node also takes read grants alone: see I5. |
+| B5 | `duplicate` counts only against a memory the caller may read, and `conflicts_with` names the other memory only then (§5.6). |
+| B6 | Forgetting the caller's own memories does not count toward the bulk limit (§5.7). |
+| C1 | `above_auto_accept` exists. `high_sensitivity` covers `high` and `restricted` in a category that is not restricted. An untrusted import uses `owner_review` (§5.6, §9.5). The node no longer returns `owner_review` for a proposal above a lowered auto-accept level. |
+| C7 | `value` is at most 4,096 bytes as compact UTF-8 JSON and at most 8 levels (§5.2.4). The node's limits were 8,192 bytes and 16 levels. See I7 for how levels are counted. |
+| C11 | "Always", "never" and the like are a signal only in clauses that tell someone what to do (§9.3). |
+| C15 | When the summary does not fit, whole lines are left out, lowest in the order first, and `more` is then true (§5.3). |
+| C16 | `x` is not a core category; `memory_categories` lists the core categories only (§4.2, §5.8). |
+| C17 | `devices_notified` counts the devices that may hold a copy, and `message` says the memory is being removed from them: "Forgotten. Removing it from 3 devices." (§5.7). |
+| D2 | For a trusted import, check 4 only sets the sensitivity. An item with no quarantine reason and no conflict is accepted with `owner_rule`; `sensitive_content` no longer makes it wait (§9.5, §10.2). |
+| D5 | The import source name keeps the innermost original name, so prefixes do not stack. A name over 64 characters is cut to 63 and "…" (§10.2). |
+| D6 | A reader may refuse an `opslimit` above 10 or a `memlimit` above 1 GiB (§10.1). The node refuses both. |
+| F4 | Nobody keeps the identity key. The node keeps the backup key of its current certificate and the `seq_sig` for it, and nothing else derived from the recovery key (§7.1, §7.2). A home that still held the identity seed is migrated once, on its first start. |
+| F7 | Every node has a certificate from setup, so `node_cert` is never null (§7.2, §10.3). |
+| F8 | §7.1 now says that the fingerprint in the backup header links the backups to the user id for whoever can see the folder. |
+| G1 | The in-conversation question is named as the one exception in §9.7. |
+
+Backups also changed in `4a2acec` (F2, F3, F5 to F10 describe the earlier file): the header carries `seq` and `seq_sig`, each certificate has its own backup key, and the node refuses a backup without them as being in the old format.
 
 ## A. MCP interface
 
@@ -310,7 +335,7 @@ Already open in OPEN-QUESTIONS ("Content classifier"). Two things the corpus cou
 
 Found on 2026-11-20 while designing the device side ([`docs/DESIGN-devices.md`](docs/DESIGN-devices.md)), against commit `3c19fa9`.
 
-**Status.** Protocol commit `b60ffbf` (2026-11-20) answered H1 to H12 and H15 to H17 in the spec, and the node, the relay and the device SDK in this repository now follow that commit. Where the spec went further than the reading below, the code follows the spec:
+**Status.** Protocol commit `b60ffbf` (2026-11-20) answered H1 to H12 and H15 to H17 in the spec, and the node, the relay and the device SDK in this repository were changed to follow it. Where the spec went further than the reading below, the code follows the spec:
 
 | Item | What the spec now says, and the code does |
 |---|---|
@@ -414,7 +439,8 @@ The items H1 to H17 are kept as they were written, for the record.
 ### H13. Must a device tell the user when it saves?
 - **Spec:** the Skill tells agents to save and "then to tell the user in one line" (Appendix B). Nothing is said for devices.
 - **Problem:** a voice device with no screen cannot do this gracefully, and at least one existing product instructs its model to save silently and never mention a memory system.
-- **This node:** a device may save without saying so, because the owner sees every save in the node. It must answer truthfully when asked what it remembers, and must never deny keeping memory. This is a product decision that the project owner has not confirmed.
+- **This node:** a device may save without saying so, because the owner sees every save in the node. It must answer truthfully when asked what it remembers, and must never deny keeping memory.
+- **Resolved in `4a2acec`:** §2.4 ("Saving quietly") says exactly this.
 
 ### H14. Checking signatures on small devices
 - **Spec:** a signature covers the object "canonicalized with the JSON Canonicalization Scheme (RFC 8785)" (§7.1).
@@ -517,3 +543,67 @@ The items H1 to H17 are kept as they were written, for the record.
 - **Problem:** HTTP allows a date there as well as seconds, and lenient parsers accept `1e9` or `0x10`.
 - **Every SDK:** read it only when it is 1 to 9 decimal digits and above zero; anything else counts as no advice.
 - **Suggested fix:** say "whole seconds".
+
+## I. Found while following commit `4a2acec`
+
+Found on 2026-11-23 and 2026-11-24 while moving the node, the relay and the device SDKs from commit `b60ffbf` to `4a2acec`. All are open.
+
+### I1. No error code for a node that has stopped
+- **Spec:** a node that finds a signed backup under a newer certificate "MUST then stop: it serves no agents and no devices" (§10.3, "Only one node writes"). §5.2.6 lists the error codes.
+- **Problem:** an agent still calls the stopped node, and no code says "this node has been replaced". `node_unreachable` is only for a device bridge, and `node_locked` suggests that unlocking would help.
+- **This node:** answers every tool call with `internal`, and a message that tells the agent to send the user to the PAI on the other machine.
+- **Suggested fix:** a code such as `node_replaced`, or a statement that `internal` is the answer.
+
+### I2. Which certificate counts as stolen
+- **Spec:** after a theft, "every backup under that `seq` may have been written by the thief", and the node "offers first the newest backup under an earlier certificate" (§10.3, "After a theft").
+- **Problem:** "that `seq`" is the stolen node's certificate, but the owner cannot name it. A folder can hold backups under several certificates: each restore, relay change and node key rotation issues a new one. If a restored node was itself replaced before the theft was noticed, the stolen `seq` is not the highest.
+- **This node:** takes the highest `seq` among the headers whose `seq_sig` verifies as the stolen one.
+- **Suggested fix:** say so, or let the owner pick the certificate from the list of signed headers with their dates.
+
+### I3. `seq_sig` covers neither the date nor the content of a backup
+- **Spec:** `seq_sig` signs `fp` and `seq` (§10.3). The node restores the newest backup "by `seq` and then by `created_at`".
+- **Problem:** someone who can write to the folder, but has no key, can copy a real header onto any bytes and give it a later `created_at`. The file sorts as the newest. It cannot be decrypted, but a node that insists on the newest backup then cannot restore at all.
+- **This node:** the default is the newest backup that can actually be read. The files it passed over stay in the plan as newer backups that cannot be read, and the owner has to confirm restoring without them, because a real newer backup that is still syncing looks the same.
+- **Suggested fix:** describe this fallback, so that every node behaves the same toward such a file.
+
+### I4. "Last heard from" has no place in the archive
+- **Spec:** before a restore the node shows the owner the devices it is about to reconnect (§7.3 step 3, §10.3 "Checking devices").
+- **Problem:** to judge a device the owner needs to know when the node last heard from it. `backup-archive.schema.json` has no such field for a principal or a stream.
+- **This node:** writes the time under `ext["pai-node"].device_last_seen`, and shows "unknown" when a backup has none. Another implementation's backup therefore always shows "unknown" here.
+- **Suggested fix:** a `last_heard_at` field on each stream in the archive.
+
+### I5. "May read" in `memory_propose` for a source that may only write
+- **Spec:** §6.3 says read-back "reaches only `memory_get` and `memory_forget`". §5.6 and §3.2 use "the caller may read (§6.3)" for duplicates, `replaces`, `conflicts_with` and `derived_from`.
+- **Problem:** for a propose-only source, such as a sensor, it is not said whether "may read" in `memory_propose` includes its own memories. If it does not, an exact repeat of its own memory is not a `duplicate`, it cannot name its own memory in `replaces`, and a memory it derives from its own earlier one waits with `derived`.
+- **This node:** takes read grants alone throughout `memory_propose`. A repeat by the same source is then an update of its own slot (`updated_own`), `replaces` of an unreadable own memory is `not_found`, and `derived_from` an unreadable own memory adds `derived`.
+- **Suggested fix:** say in §5.6 whether read-back counts there. Counting it for the caller's own memories would reveal nothing new to the caller.
+
+### I6. `sensitive_content` together with the reason from the auto-accept level
+- **Spec:** check 4 step 1 raises the sensitivity and sets `pending` (§4.3, §9.5); step 3 adds one of `restricted_category`, `high_sensitivity` or `above_auto_accept` when the final sensitivity is above L.
+- **Problem:** content that the classifier raises is usually above L as well. It is not said whether the result then carries both reasons or only `sensitive_content`.
+- **This node:** returns both, for example `["sensitive_content", "high_sensitivity"]`.
+- **Suggested fix:** one sentence in §9.5.
+
+### I7. How the 8 levels of `value` are counted
+- **Spec:** `value` has "at most 8 levels of nesting" (§5.2.4).
+- **Problem:** it is not said whether the `value` object itself is level 1 or level 0. The two readings differ by one, and a memory that one node accepts another refuses.
+- **This node:** the `value` object is level 1, so `{"a": 1}` has one level and an object eight deep is the deepest accepted.
+- **Suggested fix:** state the count, with an example in the conformance data at the limit and one beyond it.
+
+### I8. A `sent_at` far in the future
+- **Spec:** the node keeps each result "until 31 days after the later of the answer's time and the message's `sent_at`" (§8.5, "Answers"). A message is too old when its `sent_at` is more than 30 days before it arrived.
+- **Problem:** nothing bounds a `sent_at` in the future. A device with a wrong clock, or a hostile one, sends messages dated years ahead, and the node keeps each answer, and carries it in every backup, until then.
+- **This node:** follows the spec: no cap.
+- **Suggested fix:** treat a `sent_at` more than a few minutes after the node received the message as the time of receipt, as `observed_at` is clamped in §3.2.
+
+### I9. An acknowledgement of `unpaired` that reached an inbox the node then left
+- **Spec:** the device acknowledges `unpaired` and deletes its keys and inbox (§7.6). After a node key rotation the old node inbox is deleted "once every device has switched, or after 30 days", and its messages were sealed to keys the node no longer has.
+- **Problem:** a device acknowledges `unpaired`, and before the node fetches that message the owner rotates the node's keys or restores the node. The acknowledgement can no longer be read, and the device is gone, so it cannot answer again.
+- **This node:** sends such a device the new certificate and `unpaired` again. A device that has already deleted its keys never answers, so after 30 days the owner is shown "did not confirm", although it did.
+- **Suggested fix:** have the node fetch and process its old inbox once more before it replaces its keys; or say that this case shows as unconfirmed.
+
+### I10. Changing relays needs `key_update`, which a node may not have yet
+- **Spec:** after a change of relays each device answers with a `key_update` that names its inbox on the new relay (§8.7, §7.6).
+- **Problem:** a node that does not yet accept `key_update` cannot complete a change of relays while devices are paired. The spec does not say what such a node should do.
+- **This node:** does not accept `key_update` yet. It changes relays, with the recovery key, only while no device is paired, and otherwise refuses and tells the owner to remove the devices first.
+- **Suggested fix:** none for the spec. Listed so that the limit is on record until `key_update` is built.

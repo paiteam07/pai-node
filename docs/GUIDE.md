@@ -42,7 +42,7 @@ The desktop app and the browser interface show the same pages. This guide calls 
 
 **Two things to keep safe:**
 
-- **The recovery key**: 32 characters, shown once when you create the node. It gets your memory back on a new computer.
+- **The recovery key**: 32 characters, shown once when you create the node. It gets your memory back on a new computer. The node does not keep it, so you also type it for a few rare changes ([section 3](#3-create-the-node-and-the-recovery-key)).
 - **Client keys**: one per assistant, starting with `paik_`, shown once when you add the assistant. It is how the assistant proves who it is.
 
 ---
@@ -89,10 +89,18 @@ The first time you open the interface you see "Your memory lives here".
 3. Your **recovery key** appears: 8 groups of 4 characters. **Write it down on paper now.**
    - It is shown only this once. The node does not keep it.
    - Do not take a screenshot, do not save it in a file on this computer, do not send it to anyone.
-   - Anyone who has it can read your backups. Without it nobody can restore a backup, including you.
+   - Anyone who has it can read your backups and take over your PAI identity. Without it nobody can restore a backup, including you.
 4. Click "I wrote it down", type the two groups the page asks for from your paper, and click "Finish". If you get one wrong, "Show the key again" takes you back.
 
 While the key is on screen, closing the window or reloading the page asks first, because the key cannot be shown again.
+
+**When you will need the key again.** This computer does not keep it. You type it:
+
+- to restore a backup ([section 11](#11-a-new-or-lost-computer-restore));
+- to change the relay that devices use ([section 17](#17-devices-ai-hardware-and-maker-clouds-for-testing));
+- to replace the node's own keys (`node dist/cli.js node rotate-keys`), for example if you think someone copied the node's folder.
+
+Nothing else asks for it. If a web page, an assistant or a person asks for your recovery key, do not give it.
 
 From the command line:
 
@@ -115,8 +123,12 @@ Without backups, losing the computer means losing your memory. After you create 
 From then on:
 
 - **One backup a day, by itself.** Whenever the desktop app is open or an assistant is using the node, it checks and writes one if needed.
+- **One more within ten minutes of a change that must not be lost:** you forgot a memory, changed or revoked a grant, added or removed an assistant or a device. This is what lets a restore know what you forgot or removed.
 - **Thirty days are kept.** Older backups are deleted, always keeping the newest. So anything you forget is gone from every backup within 30 days.
 - **Only the recovery key opens them.** A backup holds every memory with its history, your assistants and grants and the activity log, and, if you paired devices, what is needed to stay paired with them. It holds no private keys of any kind.
+- **Backups written by earlier versions of the node cannot be restored any more.** After you update, check that the Backups page lists a new backup.
+
+**One node at a time.** If you restore your memory on another computer and that computer uses the same backup folder, this node notices the other one's backup and stops. Every page then says "Your PAI has moved to another computer". See [section 14](#14-when-something-goes-wrong).
 
 At the bottom of the Backups page you can **check your recovery key**: type what you wrote down to make sure it is right. Do it once after creating the node. Capitals, hyphens and spaces do not matter; the letter O is read as zero, and the letters I and L as one.
 
@@ -218,14 +230,14 @@ Once connected, talk to the assistant as usual.
 
 | The node's decision | When | Result |
 |---|---|---|
-| Saved at once | Inside the grant, sensitivity low or medium | In effect immediately; other assistants with access can read it |
-| Waits for you | Highly sensitive, looks like health, finance or identity information, conflicts with another source, would change a memory you confirmed, and so on | Goes to the Review page; not in your memory until you approve |
+| Saved at once | Inside the grant, and not more sensitive than the grant's "Save without asking up to" level (medium unless you changed it) | In effect immediately; other assistants with access can read it |
+| Waits for you | More sensitive than that level, looks like health, finance or identity information, conflicts with another source, would change a memory you confirmed, was inferred from another source's memory that you have not confirmed, and so on | Goes to the Review page; not in your memory until you approve |
 | Quarantined | Reads like an instruction to an AI, holds payment details or a password, looks like an attempt to manipulate an AI | Kept out of your memory; no assistant can see it |
 | Refused | The assistant has no grant for that category | The assistant tells you which grant you could turn on |
 
 **Have it look something up.** "What did I say about how I like answers?" The assistant searches the memories it may read. A memory it may not read does not exist as far as it can tell.
 
-**Have it forget.** "Forget that I like tea." An assistant can forget what it wrote itself. For something another source wrote, it either has the "forget" action, or its request waits for you.
+**Have it forget.** "Forget that I like tea." An assistant can forget what it wrote itself. For something another source wrote, it either has the "forget" action, or its request waits for you. The node answers "Forgotten. Removing it from 2 devices." when paired devices hold a copy: the memory is gone from the node at once, and each device is told to delete its copy ([section 17](#17-devices-ai-hardware-and-maker-clouds-for-testing)).
 
 **Confirming inside the conversation.** If the client supports it, something that needs you appears as a yes/no question in that client, quoting the memory and naming where it came from.
 - Yes: saved, and marked as confirmed by you.
@@ -236,7 +248,7 @@ The question is shown by the client application; the model cannot answer it for 
 
 **Shared between assistants.** A preference one assistant saved is there for another assistant that may read it, in its next conversation. That is the point of the node.
 
-**Limits:** a memory holds up to 500 characters; each assistant may make 120 requests a minute.
+**Limits:** a memory holds up to 500 characters, and its optional structured value up to 4,096 bytes; each assistant may make 120 requests a minute.
 
 ---
 
@@ -248,7 +260,10 @@ It has three parts.
 
 ### Waiting for your yes
 
-Things an assistant wants to remember that need your consent. Each says why it waits.
+Things an assistant or a device wants to remember that need your consent. Each says why it waits. Two of the reasons:
+
+- "it is more sensitive than what you let this source save without asking": the grant's "Save without asking up to" level is lower than this memory's sensitivity ([section 9](#9-manage-assistants-and-grants)).
+- "it was inferred from a memory of another source that you have not confirmed, or from one this source cannot read": one source concluded something from what another source wrote. Such a memory always waits for you, so that one source cannot get a fact into a category it may not write by way of another.
 
 - **Approve**: saved, and marked as confirmed by you.
 - **Approve under a category**: when the node thinks the content belongs in a more sensitive category (a diagnosis filed under food preferences, say), it suggests that category. This is usually the right choice. After that, only assistants granted that category can read it.
@@ -295,7 +310,8 @@ Open the Memories page.
 - **Find**: the search box filters by content, category and source; the menu next to it filters by top-level category.
 - **Details**: click a memory to see its category, sensitivity, source, times, structured value and history.
 - **Mark as confirmed**: tells the node this one is right. An assistant then cannot change it without asking.
-- **Forget**: erases the memory and its whole history. **This cannot be undone.** The node keeps only a marker without content (the protocol uses it to tell paired devices to delete their copy). The same fact can be saved again later, as a new memory. The bottom of the page says how many have been forgotten.
+- **Forget**: erases the memory and its whole history. **This cannot be undone.** The node keeps only a marker without content (the protocol uses it to tell paired devices to delete their copy). If devices hold a copy, the page says "Forgotten. Removing it from 2 device(s)."; the Devices page shows, for each device, how many deletions it has not confirmed yet. The same fact can be saved again later, as a new memory. The bottom of the page says how many have been forgotten.
+- **Derived from something you forgot**: a memory can say that it was inferred from another one. Forgetting the first does not forget the second. When there are such memories, a card with this title lists them at the top of the page. Open one to forget it too.
 - **Add a memory**: write one yourself.
   - "What to remember": one fact as a sentence, such as "The user prefers short answers."
   - "Category": from the table below, such as `preference.food`.
@@ -333,8 +349,8 @@ Open the Assistants page. Each assistant has a card.
 |---|---|
 | Category | What it covers. `schedule.today` is that one category; `preference.*` is `preference` and everything below it; `*` is every ordinary category |
 | Actions | Read, propose (writes go through the node's checks), forget (may forget what other sources wrote) |
-| Read up to sensitivity | Memories above this level cannot be read, and the assistant cannot tell they exist. Default: medium |
-| Save without asking up to | Proposals at or below this level are not put to you. Default: medium; "nothing" makes every proposal wait |
+| Read up to sensitivity | Memories above this level cannot be read or forgotten, and the assistant cannot tell they exist. Default: medium |
+| Save without asking up to | Proposals at or below this level are saved without asking; anything more sensitive waits on the Review page. Default: medium; "nothing" makes every proposal wait |
 
 Worth knowing:
 
@@ -343,6 +359,8 @@ Worth knowing:
 - **Saving high or restricted content without asking** is allowed only for one exact subcategory, for example a sleep band writing `health.sleep`.
 - A grant can have an expiry time, after which it stops working.
 - An assistant can have several grants; they add up.
+- **This level is about sensitivity only.** A proposal that looks like health, finance or identity information, one inferred from another source's unconfirmed memory, and everything from an assistant with "Review everything it proposes" still wait.
+- **What an assistant wrote itself** it can look up by id and forget. In search it finds only what its read grants cover.
 - **Changes apply at once**, on the assistant's next request. Nothing needs restarting.
 
 "Add a grant" creates one; "Revoke" next to a grant removes it. While you fill in the form, the page writes out in one sentence what the assistant will be able to do, with any warnings.
@@ -375,26 +393,56 @@ node dist/cli.js audit --agent "Desktop assistant" --limit 100
 
 ## 11. A new or lost computer: restore
 
-You need two things: **a backup file** and **the recovery key**.
+You need two things: **the folder with your backups** and **the recovery key**.
 
 1. Install on the new computer ([section 2](#2-install)) and open the interface.
 2. On "Your memory lives here", click "Restore from a backup".
-3. Type the folder that holds your backups (or one backup file) and click "Look for backups".
-4. Pick the backup to restore. The newest is selected.
-5. Type the recovery key and click "Restore". A wrong key is reported at once, and no half-made node is left behind.
-6. Two things remain:
+3. Type the folder that holds your backups and click "Look for backups". Give the whole folder, not one file, so that the node can see every backup. The page says how many it found. Files in an older backup format are counted separately and ignored.
+4. Type the recovery key and click "Show what would be restored". A wrong key is reported at once.
+5. Read "What this restore will do". Nothing has been restored yet.
+   - **Which backup.** The newest is selected. You can pick an older one, or tick "Leave this backup out altogether" for one you do not trust.
+   - **Carried over from newer backups.** If you pick an older backup, whatever you forgot, revoked or removed after it was written is still forgotten, revoked or removed. A restore never brings those back.
+   - **A newer backup that cannot be read**, for example because it is still syncing. What it records cannot be carried over, so something you forgot could come back. Wait for it, leave it out, or tick "Restore anyway, without them".
+   - **Devices that will be reconnected.** Untick any that should not come back: it is told to unpair and delete what it holds.
+   - **Paired after this backup: pair these again.** Devices the chosen backup does not know.
+   - **Check these devices.** A device whose keys differ from one backup to another. Make sure it is yours.
+   - Changes you made after the newest backup was written are in no backup. If you forgot something in that time, forget it again afterwards.
+6. Click "Restore". If the backups in the folder changed while you were reading, nothing is restored and the page asks you to look at the plan again.
+7. Three things remain:
    - **Give each assistant a new key.** Assistants and grants come back, but a backup holds no keys. On the Assistants page click "New key" for each and paste the new configuration into that client.
-   - **Pick a backup folder again.** That setting belongs to each computer.
+   - **Pick a backup folder.** That setting belongs to each computer. If the old computer may still be running, pick the folder it used: the old node stops by itself when it sees this computer's first backup there.
+   - **Pair again** any device listed under "Paired after this backup".
 
-Your recovery key stays the same.
+Your recovery key stays the same. Paired devices follow the new computer by themselves ([section 17](#17-devices-ai-hardware-and-maker-clouds-for-testing)).
 
 A backup can only be restored where there is no node yet. It never overwrites one.
 
-Command line:
+### If the old computer was stolen
+
+Tick "The old computer was stolen" in step 5. Whoever has the computer may have written backups into your folder, so:
+
+- the newest backup written under an earlier certificate of the node is offered first, if there is one. A node gets a new certificate when it is restored, when its relay changes and when its keys are replaced. A node that never did any of these has had one certificate only, and its folder holds no such backup. The page then says so, and asks you to check the devices yourself;
+- what only the stolen computer's backups would remove is listed, and you can tick "Leave this out" for each.
+
+After the restore, your devices follow the new computer and no longer listen to the stolen one. The assistants' keys on the stolen computer do not work on the new node. The recovery key is not stored on the stolen computer.
+
+### Command line
 
 ```bash
-node dist/cli.js restore /path/to/pai-backup-….paibak --home ~/.pai-node
+node dist/cli.js restore /path/to/backup-folder --home ~/.pai-node
 ```
+
+The command asks for the recovery key, prints the plan, and asks before it restores. In a terminal it also asks about each device. The choices of step 5 are options:
+
+| Choice | Option |
+|---|---|
+| Restore another backup than the newest | `--backup FILE` |
+| Leave a backup out altogether | `--exclude FILE` |
+| The old computer was stolen | `--stolen` |
+| Leave out a removal that only the stolen node's backups record | `--keep ID` |
+| Do not reconnect a device | `--remove-device ID` |
+| Restore although a newer backup cannot be read | `--accept-unreadable` |
+| Set the backup folder of the new node at once | `--backup-dir DIR` |
 
 ---
 
@@ -473,13 +521,22 @@ The risk rules err on the side of holding things. On the Review page click "Keep
 Click "New key" on the Assistants page. The old key stops working at once.
 
 **I lost the recovery key.**
-The node keeps working, but if the computer breaks, no backup can be restored. A node's recovery key cannot be replaced today. The safe way out: export everything, create a new node (which gives you a new recovery key), and import. An export holds memories only, not assistants or grants, so add your assistants again in the new node.
+The node keeps working, but if the computer breaks, no backup can be restored. You also cannot change the relay or replace the node's keys. A node's recovery key cannot be replaced today. The safe way out: export everything, create a new node (which gives you a new recovery key), and import. An export holds memories only, not assistants, grants or devices, so add your assistants and pair your devices again in the new node.
 
 **Someone may have seen my recovery key.**
-With a backup file, they can read your memory. The recovery key cannot be replaced today. Move the backup folder somewhere they cannot reach, then move to a new node as described above.
+With a backup file, they can read your memory. They can also take over your PAI identity, which is what your devices trust. The recovery key cannot be replaced today. Move the backup folder somewhere they cannot reach, then move to a new node as described above, and pair your devices with the new node.
+
+**The page says "Your PAI has moved to another computer".**
+The backup folder holds a backup from a newer node of yours, so this node has stopped: it serves no assistants and no devices, and writes no more backups. This is what should happen to the old computer after a restore. Use the PAI on the other computer. A stopped node does not start again. If you did not move your PAI, someone who has your recovery key did, or someone restored your backup elsewhere: restore your newest backup on a computer you trust ([section 11](#11-a-new-or-lost-computer-restore)).
+
+**My computer was stolen.**
+Restore on another computer and tick "The old computer was stolen" ([section 11](#11-a-new-or-lost-computer-restore)).
 
 **A backup failed.**
-Most likely the backup folder is missing or cannot be written to (an external disk that is not plugged in, for example). Save the folder again on the Backups page, or click "Back up now" to see the error.
+Most likely the backup folder is missing or cannot be written to (an external disk that is not plugged in, for example). Save the folder again on the Backups page, or click "Back up now" to see the error. The node tries again by itself once a minute.
+
+**A restore says my backups are in an old format.**
+Backups written by earlier versions of the node cannot be read any more. If the node that wrote them still exists, update it, let it write a new backup, and restore that one.
 
 **I want to start over.**
 Quit the app and every AI client, and delete the node's folder (`~/.pai-node` by default). If you used the macOS keychain, also delete the entry named "PAI node database key" in Keychain Access. This deletes all your memory for good, unless you have a backup and the recovery key.
@@ -488,11 +545,12 @@ Quit the app and every AI client, and delete the node's folder (`~/.pai-node` by
 
 ## 15. What it cannot do yet
 
-- **AI hardware you can buy:** connecting devices is built and can be tried with simulated devices (section 17). There is no public relay yet, and no SDK for phone apps or small hardware, so real products cannot connect for now.
+- **AI hardware you can buy:** connecting devices is built and can be tried with simulated devices (section 17). There is no public relay yet, so real products cannot connect for now.
+- **Changing the relay while devices are paired:** refused. Remove the devices, change the relay, and pair them again.
 - **Assistants on a second computer:** they cannot connect to the node on this one yet.
 - **AI on the web or on a phone**: it cannot reach the node on your computer until the node supports remote connections.
 - **A release build**: the desktop app has no Developer ID signature or notarization, no installer, no automatic updates, and no Windows or Linux build.
-- **Export and import in the interface**: command line only.
+- **Export and import in the interface**: command line only. The same goes for replacing the node's own keys.
 - **Replacing the recovery key**: not possible; the protocol does not define it yet either.
 - **Importing another assistant's memory export**: not built.
 - **Search by meaning**: search matches words, not paraphrases.
@@ -506,7 +564,7 @@ Every command starts with `node dist/cli.js` (left out below). The full list: `n
 | Task | Command |
 |---|---|
 | Open the browser interface | `ui [--port N] [--no-open]` |
-| Create the node | `init [--key-store keychain\|file\|passphrase]` |
+| Create the node | `init [--key-store keychain\|file\|passphrase] [--backup-dir DIR] [--relay URL]` |
 | Show the node's status | `status` |
 | Add an assistant | `agent add --name NAME --preset general\|work` |
 | List assistants | `agent list` |
@@ -523,9 +581,11 @@ Every command starts with `node dist/cli.js` (left out below). The full list: `n
 | Show one / its history | `memory show ID`, `memory history ID` |
 | Add a memory | `memory add --category CATEGORY --content "TEXT" [--key KEY]` |
 | Confirm / forget | `memory confirm ID`, `memory forget ID` |
+| Memories derived from one you forgot | `memory derived` |
 | Backups | `backup set-folder DIR`, `backup now`, `backup list` |
 | Check the recovery key | `recovery verify` |
-| Restore | `restore BACKUP-FILE --home NEW-HOME` |
+| Restore | `restore BACKUP-FOLDER --home NEW-HOME` (options in [section 11](#11-a-new-or-lost-computer-restore)) |
+| Replace the node's own keys | `node rotate-keys` |
 | Export / import | `export --out DIR`, `import FILE [--trusted]` |
 | Text for another assistant | `bridge export --categories "FILTER,FILTER"` |
 | Activity | `audit [--agent NAME] [--limit N]` |
@@ -546,11 +606,21 @@ Devices do not use your home network. They go through a **relay**:
 - Nothing has to be opened on this computer.
 - The relay sees sealed messages of fixed lengths. It sees no content and has no accounts.
 
-Devices sync while the PAI app (or `pai-node run`) is running. When it is not, a device uses its own cached copy and its proposals wait on the relay.
+Devices sync while the PAI app (or `pai-node run`) is running. An assistant that is using the node also passes messages on, so a memory you forget in a conversation reaches your devices without the app. When nothing is running, a device uses its own cached copy, for at most 7 days, and its proposals wait on the relay.
+
+### The relay
+
+Every node has a relay from the moment it is created. A node created without one names PAI's default relay, which does not exist yet. So for testing, name your relay when you create the node:
+
+```bash
+node dist/cli.js init --relay https://relay.example
+```
+
+The Devices page shows "Through …" with the relay's address. "Change relay" next to it asks for the new address and your recovery key. A relay can be changed only while no device is paired.
 
 ### Adding a device
 
-1. Open **Devices**. The first time, enter the relay address.
+1. Open **Devices**.
 2. Choose **Add a device**. The page shows a QR code that is valid for 10 minutes and works once.
 3. Scan it with the device or the app that came with it. For a device that cannot scan, choose **Show a code** and use the 12-character code.
 4. When the device has sent its request, the approval dialog opens by itself.
@@ -559,45 +629,59 @@ Devices sync while the PAI app (or `pai-node run`) is running. When it is not, a
 
 | Shown | Meaning |
 |---|---|
-| Name, maker, model | What the device says about itself. You can change the name |
+| Name, maker, model | What the device says about itself, in quotation marks. You can change the name |
 | A notice | Where what the device reads will go (below) |
-| The access it asks for | Untick any line, or lower its "up to" level |
+| The access it asks for | One line per category, with "asks up to" and a level: the most sensitive memories it wants to read there. Untick any line, or lower its level |
 
 The two notices:
 
 - **A device:** what it reads may be sent to its maker's AI service to answer you.
 - **A maker cloud:** this is the maker's cloud service; it keeps a copy of what it may read, and must delete it when you forget a memory or remove the connection.
 
-At pairing a device can get at most what it asked for. Restricted categories (health, finance, identity) start unticked. To give more later, add a grant on the Devices page.
+At pairing a device can get at most what it asked for: no other category, no other action, and no higher level than "asks up to". Restricted categories (health, finance, identity) start unticked. What it may save without asking follows the usual rule (up to medium). To give more later, add a grant on the Devices page.
 
 ### After pairing
 
 - It receives what it may read within a few seconds, and changes after that.
 - What it proposes is checked like an assistant's proposals: ordinary ones are saved, sensitive ones wait in Review.
 - To assistants and other devices, its memories come from its category name (for example "AI wearable"), never the brand or model. Only you see the real name.
+- A device does not have to tell you each time it saves something. You see every save in the node. If you ask the device what it remembers, it must answer truthfully.
+- A device uses its copy for at most 7 days without hearing from the node. While the node runs it sends each device a sign of life every 24 hours, so this limit is reached only when the node is off for a week or its messages do not arrive. The device then stops using its copy until it hears from the node again.
 
 ### Forgetting and revoking
 
 - When you forget a memory, the node tells every device that holds it and waits for each to confirm. "Deletions not yet confirmed" on a device's card is what is still outstanding.
 - Revoking a grant tells the device to delete what it cached in that category.
-- Removing a device tells it to delete everything it cached. Memories it wrote stay.
+- Removing a device ends its access at once and tells it to delete everything it cached. Memories it wrote stay.
+
+**Removed devices** are listed on the Devices page, each with one of three states:
+
+| State | Meaning |
+|---|---|
+| it has not confirmed yet that it deleted everything | The node is waiting for the device's answer |
+| confirmed that it deleted everything | The device answered |
+| it did not confirm within 30 days | The node stopped waiting. A device that follows the protocol stops using its copy 7 days after it last heard from the node |
 
 One limit to know: the node tells and records confirmations. Whether a device or a maker's cloud really deletes depends on it following the protocol.
 
 ### A new computer
 
-After a restore (section 11), paired devices **do not have to be paired again**. The new node sends each one its new certificate; devices trust your identity key, not a machine.
+After a restore (section 11), paired devices **do not have to be paired again**. The new node sends each one its new certificate; devices trust your identity, not a machine. Before the restore you see the list of devices and can leave any out. Only a device paired after the backup was written has to be paired again.
 
 ### Command line
 
 | To | Command |
 |---|---|
-| Set or show the relay | `relay set https://…`, `relay show` |
+| Show the relay | `relay show` |
+| Change the relay (asks for the recovery key) | `relay set https://…` |
 | Make a pairing code and wait | `device invite` (QR text), `device invite --code` (12 characters) |
-| See waiting requests | `device requests` |
+| See waiting requests, each with "up to LEVEL" | `device requests` |
 | Approve or decline | `device approve <invite-id> [--grant SPEC]`, `device decline <invite-id>` |
-| List or remove devices | `device list`, `device remove <device-id>` |
+| List devices, with a "Removed:" part | `device list` |
+| Remove a device | `device remove <device-id>` |
 | Keep devices in sync without the interface | `run` |
+
+With `--grant`, `device approve` can only narrow what the device asked for.
 
 ### Try it on this computer
 

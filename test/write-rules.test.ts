@@ -348,7 +348,7 @@ describe('who may forget what (spec 5.7)', () => {
     const en = t.call(a, 'memory_propose', { category: 'preference.food', content: 'The user likes tea.' });
     assert.deepEqual([t.call(a, 'memory_forget', { id: en.id }).message], ['Forgotten. No device holds a copy.']);
     const zh = t.call(a, 'memory_propose', { category: 'preference.food', content: '用户喜欢喝茶。' });
-    assert.match(t.call(a, 'memory_forget', { id: zh.id }).message, /^已忘记。/);
+    assert.match(t.call(a, 'memory_forget', { id: zh.id }).message, /^已遗忘。/);
   });
 
   it('shows the owner the memories derived from a forgotten one, and does not forget them with it', () => {

@@ -376,7 +376,7 @@ function prepare(folder: string, pointedAt: string | undefined, keys: RecoveryKe
   const usable = signed.filter((b) => !excluded(b));
   if (usable.length === 0) throw new BackupError('Every backup is excluded. Leave at least one to restore.');
 
-  // After a theft, the stolen node is the one that held the newest certificate (see SPEC-QUESTIONS in the report).
+  // After a theft, the stolen node is the one that held the newest certificate (SPEC-QUESTIONS I2).
   const stolenSeq = choices.stolen ? previousSeq : undefined;
   const underStolen = (b: BackupFile): boolean => stolenSeq !== undefined && b.header.seq === stolenSeq;
   const earlier = usable.filter((b) => !underStolen(b));
