@@ -55,7 +55,7 @@ So far there is only a build for Macs with Apple silicon, signed ad hoc, so it r
 
 1. Find `desktop/build/out/PAI-darwin-arm64/PAI.app` and open it.
 2. On first start it asks whether to move to the Applications folder. **Choose "Move to Applications".** Assistants remember where the app is; if it moves later, they lose the node.
-3. Closing the window leaves the app in the menu bar (a ring with a dot). To quit, click the menu bar item and choose "Quit PAI".
+3. Closing the window leaves the app in the menu bar (the PAI mark: a ring with three nodes around a dot). To quit, click the menu bar item and choose "Quit PAI".
 
 The menu bar item's menu has "Open at login". Turn it on so the daily backup is not missed.
 

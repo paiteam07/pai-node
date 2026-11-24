@@ -30,6 +30,7 @@ const electronVersion = createRequire(import.meta.url)('electron/package.json').
 rmSync(build, { recursive: true, force: true });
 mkdirSync(join(staged, 'node'), { recursive: true });
 cpSync(join(desktop, 'main.mjs'), join(staged, 'main.mjs'));
+cpSync(join(desktop, 'mark.mjs'), join(staged, 'mark.mjs'));
 writeFileSync(join(staged, 'package.json'), JSON.stringify({ name: self.name, productName: self.productName, version: node.version, description: self.description, license: self.license, type: 'module', main: 'main.mjs' }, null, 2) + '\n');
 for (const name of ['dist', 'ui', 'protocol', 'package.json', 'package-lock.json', 'LICENSE']) cpSync(join(nodeRepo, name), join(staged, 'node', name), { recursive: true });
 run('npm', ['ci', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund'], join(staged, 'node'));

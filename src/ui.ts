@@ -43,6 +43,8 @@ const HOUSEKEEPING_MS = 60 * 1000;
 const STATIC_FILES: Record<string, { file: string; type: string }> = {
   '/': { file: 'index.html', type: 'text/html; charset=utf-8' },
   '/app.css': { file: 'app.css', type: 'text/css; charset=utf-8' },
+  '/mark.svg': { file: 'mark.svg', type: 'image/svg+xml' },
+  '/icon.svg': { file: 'icon.svg', type: 'image/svg+xml' },
   '/app.js': { file: 'app.js', type: 'text/javascript; charset=utf-8' },
   '/i18n.js': { file: 'i18n.js', type: 'text/javascript; charset=utf-8' },
 };

@@ -244,7 +244,7 @@ let redraw = null;
 function standalone(...children) {
   clearInterval(pollTimer);
   root.replaceChildren(h('div', { class: 'standalone' },
-    h('div', { class: 'brand' }, h('span', { class: 'brand-mark' }, 'PAI'), h('span', { class: 'brand-sub' }, t('brand.sub'))),
+    h('div', { class: 'brand' }, h('img', { class: 'brand-logo', src: '/mark.svg', alt: '', width: '22', height: '22' }), h('span', { class: 'brand-mark' }, 'PAI'), h('span', { class: 'brand-sub' }, t('brand.sub'))),
     children,
     h('button', { class: 'lang', type: 'button', onclick: switchLanguage }, t('lang.switch')),
   ));
@@ -497,7 +497,7 @@ function renderShell() {
   ));
   root.replaceChildren(h('div', { class: 'shell' },
     h('aside', { class: 'side' },
-      h('div', { class: 'brand' }, h('span', { class: 'brand-mark' }, 'PAI'), h('span', { class: 'brand-sub' }, t('brand.sub'))),
+      h('div', { class: 'brand' }, h('img', { class: 'brand-logo', src: '/mark.svg', alt: '', width: '22', height: '22' }), h('span', { class: 'brand-mark' }, 'PAI'), h('span', { class: 'brand-sub' }, t('brand.sub'))),
       h('nav', {}, nav),
       h('div', { class: 'side-foot' },
         h('p', {}, t('nav.local')),

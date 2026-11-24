@@ -1,6 +1,10 @@
 // Draws the app icon, so the repository holds no binary images: a black rounded square with
-// the same ring-and-dot mark as the menu bar item. Writes a PNG with nothing but zlib.
+// the PAI mark, the same one as the menu bar item. Writes a PNG with nothing but zlib.
 import { deflateSync } from 'node:zlib';
+import { BOX, inMark } from '../mark.mjs';
+
+/** The mark's box takes this share of the square's side, as in the brand's own icon (26 of 32). */
+const MARK_SHARE = 0.8125;
 
 const crcTable = Array.from({ length: 256 }, (_, n) => {
   let c = n;
@@ -52,8 +56,8 @@ export function appIcon(size = 1024) {
     const cx = Math.max(dx - (half - radius), 0);
     const cy = Math.max(dy - (half - radius), 0);
     if (Math.hypot(cx, cy) > radius) return 0;
-    const d = Math.hypot(px - centre, py - centre) / unit;
-    return d <= 78 || (d >= 176 && d <= 236) ? 2 : 1;
+    const perUnit = (MARK_SHARE * 2 * half) / BOX;
+    return inMark((px - centre) / perUnit, (py - centre) / perUnit) ? 2 : 1;
   };
   return png(size, (x, y) => {
     let inside = 0;

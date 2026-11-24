@@ -77,7 +77,7 @@ describe('the interface: who may reach it', () => {
 
   it('serves the page without the token, under a strict content security policy, and nothing else', async () => {
     const ui = await start();
-    for (const path of ['/', '/app.js', '/app.css', '/i18n.js']) {
+    for (const path of ['/', '/app.js', '/app.css', '/i18n.js', '/mark.svg', '/icon.svg']) {
       const r = await raw(ui, 'GET', path);
       assert.equal(r.status, 200, path);
       assert.ok(!r.text.includes(ui.token), 'the token is never in a file');

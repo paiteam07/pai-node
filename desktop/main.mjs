@@ -9,6 +9,7 @@ import { app, BrowserWindow, dialog, Menu, nativeImage, Notification, session, T
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { BOX, inMark } from './mark.mjs';
 
 // The node's files: next to this file in a packaged app, one folder up in the repository.
 const nodeRoot = existsSync(fileURLToPath(new URL('./node/dist/ui.js', import.meta.url))) ? new URL('./node/', import.meta.url) : new URL('../', import.meta.url);
@@ -71,7 +72,7 @@ let quitting = false;
 let waiting = -1;
 let notified = 0;
 
-/** The menu bar mark, drawn here so the app ships no image files: a ring with a dot, as a template image. */
+/** The menu bar item, drawn here so the app ships no image files: the PAI mark as a template image. */
 function trayImage() {
   const scale = 2;
   const size = 18 * scale;
@@ -83,8 +84,9 @@ function trayImage() {
       let covered = 0;
       for (let sy = 0; sy < samples; sy += 1) {
         for (let sx = 0; sx < samples; sx += 1) {
-          const d = Math.hypot(x + (sx + 0.5) / samples - 0.5 - centre, y + (sy + 0.5) / samples - 0.5 - centre) / scale;
-          if (d <= 2.4 || (d >= 5.4 && d <= 7.2)) covered += 1;
+          // The mark's box fills 17 of the item's 18 points.
+          const perUnit = (17 * scale) / BOX;
+          if (inMark((x + (sx + 0.5) / samples - 0.5 - centre) / perUnit, (y + (sy + 0.5) / samples - 0.5 - centre) / perUnit)) covered += 1;
         }
       }
       pixels[(y * size + x) * 4 + 3] = Math.round((covered / (samples * samples)) * 255);
