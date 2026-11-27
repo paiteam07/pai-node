@@ -6,13 +6,14 @@
 // The app is not packed into an archive (asar): MCP clients start the node from files inside the
 // app, with the app's own binary acting as Node, and plain files keep that simple and readable.
 import { execFileSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { packager } from '@electron/packager';
 import { appIcon } from './icon.mjs';
-import { adHocEntitlements, checkSigningSetup, makeDmg, notarize, signApp, staple, zipApp } from './sign.mjs';
+import { FuseV1Options, FuseVersion, flipFuses } from '@electron/fuses';
+import { adHocEntitlements, checkSigningSetup, codesign, makeDmg, notarize, signApp, staple, zipApp } from './sign.mjs';
 
 const desktop = fileURLToPath(new URL('..', import.meta.url));
 const nodeRepo = join(desktop, '..');
@@ -37,8 +38,15 @@ if (process.platform === 'darwin' && identity !== '-') {
 }
 
 // 1. Stage: the shell, and the node with only what it needs to run.
+//    The build folder is emptied first. A folder named through PAI_DESKTOP_BUILD_DIR is emptied only if it is
+//    one this script made: a wrong value there must not delete somebody's files.
+const MARKER = '.pai-desktop-build';
+if (process.env.PAI_DESKTOP_BUILD_DIR && existsSync(build) && readdirSync(build).length > 0 && !existsSync(join(build, MARKER))) {
+  throw new Error(`${build} is not empty and was not made by this script. Name an empty or a new folder in PAI_DESKTOP_BUILD_DIR.`);
+}
 rmSync(build, { recursive: true, force: true });
 mkdirSync(join(staged, 'node'), { recursive: true });
+writeFileSync(join(build, MARKER), 'Made by desktop/scripts/package.mjs. The script empties this folder before every build.\n');
 cpSync(join(desktop, 'main.mjs'), join(staged, 'main.mjs'));
 cpSync(join(desktop, 'mark.mjs'), join(staged, 'mark.mjs'));
 writeFileSync(join(staged, 'package.json'), JSON.stringify({ name: self.name, productName: self.productName, version: node.version, description: self.description, license: self.license, type: 'module', main: 'main.mjs' }, null, 2) + '\n');
@@ -75,6 +83,20 @@ const [appDir] = await packager({
   quiet: true,
 });
 
+// 3b. Electron's switches (fuses), set in the binary before it is signed. Running as Node stays on: AI
+//     clients start the memory server that way (serverCommand in main.mjs). What that way does not need is
+//     turned off: taking Node options from the environment, the debugger flags, and extra rights for file:
+//     pages (the window loads only the node's own page over loopback).
+if (process.platform === 'darwin') {
+  await flipFuses(join(appDir, `${self.productName}.app`), {
+    version: FuseVersion.V1,
+    [FuseV1Options.RunAsNode]: true,
+    [FuseV1Options.EnableNodeOptionsEnvironmentVariable]: false,
+    [FuseV1Options.EnableNodeCliInspectArguments]: false,
+    [FuseV1Options.GrantFileProtocolExtraPrivileges]: false,
+  });
+}
+
 // 4. On a Mac: sign, and with a Developer ID also notarize, staple and make a disk image (scripts/sign.mjs).
 if (process.platform === 'darwin') {
   const bundle = join(appDir, `${self.productName}.app`);
@@ -89,16 +111,24 @@ if (process.platform === 'darwin') {
     signApp(bundle, { identity, entitlements: real, log });
     // The app is notarized as a zip and the ticket stapled to it. The zip and the disk image people
     // download are made after that, so the app inside them carries its ticket and opens offline.
+    // Nothing gets its final name before it is finished: a build that stops half way leaves no file
+    // that looks like one to hand out.
     const upload = `${stem}.notarize.zip`;
-    zipApp(bundle, upload);
-    notarize(upload, profile, log);
-    rmSync(upload, { force: true });
-    staple(bundle);
-    zipApp(bundle, `${stem}.zip`);
-    makeDmg(bundle, `${stem}.dmg`, self.productName);
-    run('codesign', ['--force', '--sign', identity, '--timestamp', `${stem}.dmg`]);
-    notarize(`${stem}.dmg`, profile, log);
-    staple(`${stem}.dmg`);
+    const image = `${stem}.unfinished.dmg`;
+    try {
+      zipApp(bundle, upload);
+      notarize(upload, profile, log);
+      staple(bundle);
+      makeDmg(bundle, image, self.productName);
+      codesign(['--force', '--sign', identity, '--timestamp', image], identity);
+      notarize(image, profile, log);
+      staple(image);
+      zipApp(bundle, `${stem}.zip`);
+      renameSync(image, `${stem}.dmg`);
+    } finally {
+      rmSync(upload, { force: true });
+      rmSync(image, { force: true });
+    }
     console.log(`\nBuilt ${bundle}\n      ${stem}.zip\n      ${stem}.dmg\nSigned, notarized and stapled. Check them with: npm run check-download`);
   }
 } else {

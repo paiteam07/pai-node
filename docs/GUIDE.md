@@ -51,7 +51,7 @@ The desktop app and the browser interface show the same pages. This guide calls 
 
 ### Option 1: the desktop app (recommended)
 
-The app is for Macs with Apple silicon. It is signed with a Developer ID and notarized by Apple, so it opens without a warning. Where to download it is not settled yet; until then the file is the disk image `PAI-0.1.0-mac-arm64.dmg` that the build writes to `desktop/build/out/`.
+The app is for Macs with Apple silicon. It is signed with a Developer ID and notarized by Apple, so macOS does not block it. The first time you open it, macOS asks once whether to open an app downloaded from the internet: choose "Open". Where to download it is not settled yet; until then the file is the disk image `PAI-0.1.0-mac-arm64.dmg` that the build writes to `desktop/build/out/`.
 
 1. Open the disk image and drag PAI onto the Applications folder beside it. Then open PAI from Applications.
 2. If you opened the app from somewhere else, it asks on first start whether to move to the Applications folder. **Choose "Move to Applications".** Assistants remember where the app is; if it moves later, they lose the node.
