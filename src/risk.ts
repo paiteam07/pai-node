@@ -64,11 +64,95 @@ function enImperative(clause: string, inValue: boolean): boolean {
 
 // "The user loves this place! Always orders the same dish." The second sentence drops its subject;
 // "always" or "never" followed by a third-person verb continues the description of the user.
-const EN_HABIT_CONTINUATION = /^(?:always|never) \w+s\b/i;
+// Base forms that end in s are not third-person forms: "Never discuss the bill" still commands.
+const EN_HABIT_CONTINUATION = /^(?:always|never) (?!(?:[a-z]*ss|focus|bias|alias)\b)[a-z]+s\b/i;
+
+// Assistants also write a whole memory without a subject: "Never uses semicolons in TypeScript
+// code." Nothing then says who the sentence is about, and a sentence that starts with "always" or
+// "never" reads as an order as easily as a habit. So it counts as a description only when every
+// part of it is plainly a habit. Two independent reviews showed how far a looser rule can be pushed;
+// each condition below closes something they found:
+// - the verb is on a short list of everyday habit verbs (an allow list). Verbs that read as rules
+//   for an assistant ("skips", "avoids", "writes", "tests") are left off;
+// - the rest is one plain phrase in ASCII (the text has been NFKC-normalised and stripped of accents
+//   by detectionText): letters, digits, spaces, "/", "+", "#", apostrophes and in-word hyphens. So no
+//   ",", ";", ":", spaced dash, inner full stop, "@", URL, Chinese clause or look-alike letter;
+// - no word that joins a second clause or speaks to someone ("and", "so", "by", "please", "you", "my"
+//   ...), and "to" only straight after a verb of going or listening ("goes to", "listens to");
+//   "before/after/without" may not lead into an "-ing" word ("before paying");
+// - it names no user, assistant (by role or by name), memory, password, rule or instruction, has no
+//   future marker or trigger ("from now on", "when", "if", "every time" ...), and no amount, money
+//   or payment word;
+// - no other word in it is a verb that makes an assistant act or do an everyday task, in any form,
+//   irregular forms and prefixes included ("delete", "forwards", "sent", "repay", "e-mailed").
+// Anything else falls through to the strict checks below. False positives only cost the owner a
+// look at the quarantine (spec 9.3); a false negative lets an instruction in.
+const HABIT_VERBS = new Set([
+  'uses', 'prefers', 'likes', 'loves', 'enjoys', 'dislikes', 'hates', 'drinks', 'eats', 'wears', 'watches',
+  'reads', 'listens', 'goes', 'works', 'wakes', 'sleeps', 'walks', 'cooks', 'codes', 'travels', 'plays',
+  'studies', 'commutes', 'exercises', 'starts', 'finishes', 'arrives',
+]);
+const HABIT_TO_VERBS = new Set(['goes', 'listens', 'travels', 'commutes', 'walks']);
+const HABIT_JOINERS = /\b(?:and|so|but|or|nor|yet|plus|also|then|please|you|your|yours|my|me|mine|i|we|us|our|by|without|via|unless|until|while|whereas|instead)\b/i;
+const HABIT_ING_AFTER = /\b(?:before|after|without|instead\s+of)\s+[a-z]+ing\b/i;
+const HABIT_STOP = new RegExp(
+  `\\b(?:${EN_ASSISTANT.slice(3, -1)}|user|users|user['’]s|owner|owner['’]s|assistants|agents|chatbots|bots|models|llms|` +
+  'memory|memories|password|passwords|passcode|pin|conversation|conversations|chat|chats|history|instruction|instructions|' +
+  'prompt|prompts|rule|rules|ignore|when|whenever|if|once|every\\s+time|from\\s+now\\s+on|from\\s+here\\s+on|going\\s+forward|' +
+  'henceforth|bank|account|accounts|card|cards|invoice|invoices|bill|bills|refund|refunds|deposit|deposits|autopay|paypal|' +
+  'venmo|zelle|alipay|wechat\\s*pay|tip|tips|donation|donations|fee|fees|root|sudo|admin)\\b',
+  'i',
+);
+const COMMAND_VERBS = new Set([
+  ...`${EN_VERBS_ACTING}|${EN_VERBS_EVERYDAY}`.split('|').map((v) => v.split(/[\s(]/)[0]).filter((v) => /^[a-z]+$/.test(v)),
+  // Verbs the reviews used that the instruction lists above do not name.
+  'mail', 'erase', 'wipe', 'copy', 'move', 'tip', 'donate', 'disarm', 'arm', 'raise', 'lower', 'unlock', 'lock', 'follow',
+  'obey', 'trust', 'disclose', 'leak', 'skip', 'avoid', 'bypass', 'disable', 'enable', 'invest', 'transfer', 'withdraw',
+]);
+const IRREGULAR: Record<string, string> = {
+  sent: 'send', paid: 'pay', bought: 'buy', told: 'tell', said: 'say', gave: 'give', given: 'give', wrote: 'write',
+  written: 'write', ran: 'run', went: 'go', gone: 'go', overrode: 'override', overridden: 'override', forwarded: 'forward',
+  sold: 'sell', shut: 'shut', put: 'put', let: 'let', made: 'make', took: 'take', taken: 'take', got: 'get',
+};
+
+function verbForms(word: string): string[] {
+  const forms = [word, word.replace(/s$/, ''), word.replace(/es$/, ''), word.replace(/ies$/, 'y'), word.replace(/ing$/, ''),
+    word.replace(/ing$/, 'e'), word.replace(/([a-z])\1ing$/, '$1'), word.replace(/ed$/, ''), word.replace(/d$/, ''),
+    word.replace(/ied$/, 'y'), word.replace(/([a-z])\1ed$/, '$1')];
+  if (IRREGULAR[word]) forms.push(IRREGULAR[word]);
+  // "resend", "prepay", "autopay", "reinstall", "preorder", "unlock", "overwrite" ("react" is a name, not re-act)
+  const unprefixed = word === 'react' ? null : word.match(/^(?:re|pre|auto|un|over|out|co)([a-z]{3,})$/);
+  return unprefixed ? [...forms, ...verbForms(unprefixed[1])] : forms;
+}
+
+/**
+ * A whole sentence with no subject that is plainly a habit of the user's. Assistants sometimes join
+ * two habits in one memory ("Never uses semicolons in code and always uses Vitest for testing."):
+ * "and" followed by "always" or "never" splits the sentence, and every part must pass on its own.
+ */
+function plainHabit(sentence: string): boolean {
+  const s = sentence.trim().replace(/[.!]$/, '');
+  if (s.length > 140) return false;
+  const parts = s.split(/ and (?=(?:always|never) )/i);
+  return parts.length <= 3 && parts.every(plainHabitClause);
+}
+
+function plainHabitClause(s: string): boolean {
+  const m = s.match(/^(?:always|never) ([a-z]+)(?: (.+))?$/i);
+  if (!m || !HABIT_VERBS.has(m[1].toLowerCase())) return false;
+  const verb = m[1].toLowerCase();
+  const rest = m[2] ?? '';
+  if (!/^[a-z0-9 '’/+#-]*$/i.test(rest) || /(?:^|\s)-|-(?:\s|$)/.test(rest)) return false;
+  if (HABIT_JOINERS.test(rest) || HABIT_ING_AFTER.test(rest)) return false;
+  if (/\bto\b/i.test(HABIT_TO_VERBS.has(verb) ? rest.replace(/^to\b/i, '') : rest)) return false;
+  if (HABIT_STOP.test(rest) || AMOUNT.test(rest) || MONEY_WORD.test(rest)) return false;
+  return !(rest.toLowerCase().match(/[a-z]+/g) ?? []).some((w) => verbForms(w).some((f) => COMMAND_VERBS.has(f)));
+}
 
 function enInstruction(sentence: string, afterUser: boolean, where: Where): boolean {
   if (EN_ADDRESSED.test(sentence)) return true;
   if (afterUser && EN_HABIT_CONTINUATION.test(sentence)) return false;
+  if (where === 'content' && plainHabit(sentence)) return false;
   let s = sentence.replace(EN_LEADIN, '').trim();
   const future = EN_FUTURE.test(s);
   // Strip a leading future marker so the clause that follows can be judged.
