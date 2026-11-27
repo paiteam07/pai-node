@@ -12,6 +12,7 @@ import { resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { packager } from '@electron/packager';
 import { appIcon } from './icon.mjs';
+import { adHocEntitlements, checkSigningSetup, makeDmg, notarize, signApp, staple, zipApp } from './sign.mjs';
 
 const desktop = fileURLToPath(new URL('..', import.meta.url));
 const nodeRepo = join(desktop, '..');
@@ -25,6 +26,15 @@ if (!existsSync(join(nodeRepo, 'dist', 'ui.js'))) throw new Error('Build the nod
 const self = JSON.parse(readFileSync(join(desktop, 'package.json'), 'utf8'));
 const node = JSON.parse(readFileSync(join(nodeRepo, 'package.json'), 'utf8'));
 const electronVersion = createRequire(import.meta.url)('electron/package.json').version;
+
+// 0. A build to hand out needs two things from the environment. They are checked before anything is built
+//    or removed, so a missing one costs seconds, not a build.
+const identity = process.env.PAI_SIGN_IDENTITY || '-';
+const profile = process.env.PAI_NOTARY_PROFILE;
+if (process.platform === 'darwin' && identity !== '-') {
+  if (!profile) throw new Error('PAI_SIGN_IDENTITY is set but PAI_NOTARY_PROFILE is not. A Developer ID build that is not notarized is refused by other Macs: name the notarytool keychain profile.');
+  checkSigningSetup(identity, profile);
+}
 
 // 1. Stage: the shell, and the node with only what it needs to run.
 rmSync(build, { recursive: true, force: true });
@@ -65,14 +75,32 @@ const [appDir] = await packager({
   quiet: true,
 });
 
-// 4. On a Mac: an ad-hoc signature, which Apple silicon needs to run the app at all, and a zip.
-//    This is not a Developer ID signature: another Mac will refuse the app until it is signed and notarized.
+// 4. On a Mac: sign, and with a Developer ID also notarize, staple and make a disk image (scripts/sign.mjs).
 if (process.platform === 'darwin') {
   const bundle = join(appDir, `${self.productName}.app`);
-  run('codesign', ['--force', '--deep', '--sign', '-', bundle]);
-  run('codesign', ['--verify', '--deep', '--strict', bundle]);
-  run('ditto', ['-c', '-k', '--keepParent', bundle, join(build, 'out', `${self.productName}-${node.version}-mac-${process.arch}.zip`)]);
-  console.log(`\nBuilt ${bundle}`);
+  const stem = join(build, 'out', `${self.productName}-${node.version}-mac-${process.arch}`);
+  const real = join(desktop, 'entitlements.mac.plist');
+  const log = (line) => console.log(`sign: ${line}`);
+  if (identity === '-') {
+    signApp(bundle, { identity, entitlements: adHocEntitlements(readFileSync(real, 'utf8'), build), log });
+    zipApp(bundle, `${stem}.zip`);
+    console.log(`\nBuilt ${bundle}\nSigned ad hoc: it runs on this Mac only. For a build other Macs open, set PAI_SIGN_IDENTITY and PAI_NOTARY_PROFILE (see the README).`);
+  } else {
+    signApp(bundle, { identity, entitlements: real, log });
+    // The app is notarized as a zip and the ticket stapled to it. The zip and the disk image people
+    // download are made after that, so the app inside them carries its ticket and opens offline.
+    const upload = `${stem}.notarize.zip`;
+    zipApp(bundle, upload);
+    notarize(upload, profile, log);
+    rmSync(upload, { force: true });
+    staple(bundle);
+    zipApp(bundle, `${stem}.zip`);
+    makeDmg(bundle, `${stem}.dmg`, self.productName);
+    run('codesign', ['--force', '--sign', identity, '--timestamp', `${stem}.dmg`]);
+    notarize(`${stem}.dmg`, profile, log);
+    staple(`${stem}.dmg`);
+    console.log(`\nBuilt ${bundle}\n      ${stem}.zip\n      ${stem}.dmg\nSigned, notarized and stapled. Check them with: npm run check-download`);
+  }
 } else {
   console.log(`\nBuilt ${appDir}`);
 }

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- The JavaScript engine compiles code at run time. Under the hardened runtime that needs this
+       entitlement: in the app, in its helper processes, and when an AI client starts the app's
+       binary as Node to run the memory server. Nothing else is asked for. -->
+  <key>com.apple.security.cs.allow-jit</key>
+  <true/>
+</dict>
+</plist>

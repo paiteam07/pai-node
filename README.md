@@ -158,7 +158,28 @@ npm start
 npm run package
 ```
 
-`npm run package` writes `desktop/build/out/PAI-<platform>-<arch>/` and, on a Mac, a zip next to it. The Mac build is signed ad hoc, which lets it run on the machine that built it; to give it to someone else it must be signed with a Developer ID and notarized, which is not set up. `npm test` in `desktop/` starts the real app with its window hidden; `PAI_DESKTOP_APP=/path/to/binary npm test` runs the same tests against a packaged app. Only macOS on Apple silicon has been built and run.
+`npm run package` writes `desktop/build/out/PAI-<platform>-<arch>/` and, on a Mac, a zip next to it. On a Mac the app is signed in one of two ways:
+
+- **Ad hoc** (the default). Every program in the bundle is signed without a certificate, under the hardened runtime. The app runs on the Mac that built it and on no other.
+- **Developer ID**, for a build to hand out. It needs an Apple Developer account, and two things on the Mac that builds:
+  1. a "Developer ID Application" certificate in the keychain (Xcode: Settings, Accounts, Manage Certificates);
+  2. a notarytool profile in the keychain, made once with `xcrun notarytool store-credentials pai-notary` (it asks for the Apple ID, the team id and an app-specific password, and keeps them in the keychain).
+
+  Then:
+
+  ```bash
+  cd desktop
+  PAI_SIGN_IDENTITY="Developer ID Application: ..." PAI_NOTARY_PROFILE=pai-notary npm run package
+  npm run check-download
+  ```
+
+  The identity is the name `security find-identity -v -p codesigning` prints, or its hash. Both values are read from the environment and written nowhere: the name holds a person's name and team id. The script checks both before it builds anything, signs every program and library from the inside out with the hardened runtime and a secure timestamp, sends the app to Apple's notary service and waits, staples the ticket to the app, and writes a zip and a disk image (`PAI-<version>-mac-<arch>.dmg`, with a link to Applications). The disk image is signed, notarized and stapled too.
+
+`npm run check-download` unpacks what was built into a temporary folder, marks the copies as downloaded by a browser, and asks macOS whether it would open them: signatures, hardened runtime, the stapled ticket, Gatekeeper's verdict on the zip, the disk image and the app inside it. It also runs the app's binary as Node, which is how AI clients start the memory server; that is why the build keeps Electron's run-as-Node switch. The one entitlement the app holds is `com.apple.security.cs.allow-jit` (`desktop/entitlements.mac.plist`); the ad hoc build adds `disable-library-validation`, which a signature without a team needs to load its own framework.
+
+`npm test` in `desktop/` starts the real app with its window hidden; `PAI_DESKTOP_APP=/path/to/binary npm test` runs the same tests against a packaged app.
+
+The build is for the architecture of the Mac that builds it (Apple silicon so far). An Intel or universal build needs the node's dependencies installed for that architecture and `@electron/universal` to join the two; it has not been made.
 
 ## Devices, the relay and the device SDK
 
@@ -323,7 +344,7 @@ Stated plainly, so nobody assumes otherwise. This node does **not** yet pass Cor
 - **Manual bridge, import side.** Importing another assistant's memory export (splitting text into statements and suggesting categories) is not built. (§10.4)
 - **Near-duplicate detection** across wording or languages. Only exact repeats are recognised. (§3.4)
 - **In the interface:** exports, imports, the bridge text, housekeeping and replacing the node's own keys are in the command line only. Setup in the interface has no field for the relay: it takes `PAI_DEFAULT_RELAY` or the placeholder, and the Devices page changes it afterwards. On the Devices page, a forgotten memory's "deleted on n of m devices" is shown per device as a count, not per memory. Outside the desktop app there are no notifications, and the interface is up only while the `pai-node ui` command runs.
-- **Desktop app distribution.** No Developer ID signature, notarization, installer or automatic updates; no Windows or Linux build has been made or tried.
+- **Desktop app distribution.** The script that makes a Developer ID signed, notarized build with a disk image exists (see "The desktop app" above), but no such build has been made yet: it waits for the certificate and the notary profile. There is no automatic update, and no Windows, Linux or Intel Mac build has been made or tried.
 - **Windows** is untested. The keychain key store is macOS only.
 
 ## How it works
