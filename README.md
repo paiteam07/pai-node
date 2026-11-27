@@ -162,7 +162,7 @@ npm run package
 
 - **Ad hoc** (the default). Every program in the bundle is signed without a certificate, under the hardened runtime. The app runs on the Mac that built it and on no other.
 - **Developer ID**, for a build to hand out. It needs an Apple Developer account, and two things on the Mac that builds:
-  1. a "Developer ID Application" certificate in the keychain (Xcode: Settings, Accounts, Manage Certificates);
+  1. a "Developer ID Application" certificate in the keychain (Xcode: Settings, Accounts, Manage Certificates; or, from a certificate signing request made in Keychain Access on that Mac, on the Apple developer website);
   2. a notarytool profile in the keychain, made once with `xcrun notarytool store-credentials pai-notary` (it asks for the Apple ID, the team id and an app-specific password, and keeps them in the keychain).
 
   Then:
@@ -344,7 +344,7 @@ Stated plainly, so nobody assumes otherwise. This node does **not** yet pass Cor
 - **Manual bridge, import side.** Importing another assistant's memory export (splitting text into statements and suggesting categories) is not built. (§10.4)
 - **Near-duplicate detection** across wording or languages. Only exact repeats are recognised. (§3.4)
 - **In the interface:** exports, imports, the bridge text, housekeeping and replacing the node's own keys are in the command line only. Setup in the interface has no field for the relay: it takes `PAI_DEFAULT_RELAY` or the placeholder, and the Devices page changes it afterwards. On the Devices page, a forgotten memory's "deleted on n of m devices" is shown per device as a count, not per memory. Outside the desktop app there are no notifications, and the interface is up only while the `pai-node ui` command runs.
-- **Desktop app distribution.** The script that makes a Developer ID signed, notarized build with a disk image exists (see "The desktop app" above), but no such build has been made yet: it waits for the certificate and the notary profile. There is no automatic update, and no Windows, Linux or Intel Mac build has been made or tried.
+- **Desktop app distribution.** A Developer ID signed, notarized build with a disk image is made by `npm run package` (see "The desktop app" above) and was made and checked on 2026-11-27 for Apple silicon. The built files are not in the repository and are not hosted anywhere yet. There is no automatic update, and no Windows, Linux or Intel Mac build has been made or tried.
 - **Windows** is untested. The keychain key store is macOS only.
 
 ## How it works

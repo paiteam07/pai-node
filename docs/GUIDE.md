@@ -51,10 +51,10 @@ The desktop app and the browser interface show the same pages. This guide calls 
 
 ### Option 1: the desktop app (recommended)
 
-So far there is only a build for Macs with Apple silicon, signed ad hoc, so it runs only on the Mac that built it.
+The app is for Macs with Apple silicon. It is signed with a Developer ID and notarized by Apple, so it opens without a warning. Where to download it is not settled yet; until then the file is the disk image `PAI-0.1.0-mac-arm64.dmg` that the build writes to `desktop/build/out/`.
 
-1. Find `desktop/build/out/PAI-darwin-arm64/PAI.app` and open it.
-2. On first start it asks whether to move to the Applications folder. **Choose "Move to Applications".** Assistants remember where the app is; if it moves later, they lose the node.
+1. Open the disk image and drag PAI onto the Applications folder beside it. Then open PAI from Applications.
+2. If you opened the app from somewhere else, it asks on first start whether to move to the Applications folder. **Choose "Move to Applications".** Assistants remember where the app is; if it moves later, they lose the node.
 3. Closing the window leaves the app in the menu bar (the PAI mark: a ring with three nodes around a dot). To quit, click the menu bar item and choose "Quit PAI".
 
 The menu bar item's menu has "Open at login". Turn it on so the daily backup is not missed.
@@ -549,7 +549,7 @@ Quit the app and every AI client, and delete the node's folder (`~/.pai-node` by
 - **Changing the relay while devices are paired:** refused. Remove the devices, change the relay, and pair them again.
 - **Assistants on a second computer:** they cannot connect to the node on this one yet.
 - **AI on the web or on a phone**: it cannot reach the node on your computer until the node supports remote connections.
-- **A release build**: the desktop app has no Developer ID signature or notarization, no installer, no automatic updates, and no Windows or Linux build.
+- **A full release**: the desktop app is signed and notarized for Macs with Apple silicon, but there is no place to download it from yet, no automatic update, and no build for Intel Macs, Windows or Linux.
 - **Export and import in the interface**: command line only. The same goes for replacing the node's own keys.
 - **Replacing the recovery key**: not possible; the protocol does not define it yet either.
 - **Importing another assistant's memory export**: not built.
