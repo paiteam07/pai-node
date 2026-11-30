@@ -152,7 +152,7 @@ node dist/cli.js recovery verify
 
 “助手”指这台电脑上的一个 AI 客户端，比如桌面聊天应用或编程工具。它必须支持 MCP 协议并且能启动本机程序。每个客户端单独添加一次，各有各的钥匙和权限。
 
-> 说明：到写这份文档时，节点只用程序模拟的客户端测过，还没有接过真实的 AI 客户端。下面的客户端设置步骤按各客户端的通用做法写成，具体菜单名称可能有出入。
+> 说明：节点已经接过两个真实的客户端：Codex（CLI 0.162）和 Claude Code（2.1），时间是 2026-11-28。两者都能通过节点读取、保存和遗忘记忆。其他客户端的设置步骤按各自的通用做法写成，具体菜单名称可能有出入。
 
 ### 5.1 在节点里添加助手
 
@@ -203,6 +203,20 @@ node dist/cli.js recovery verify
   claude mcp add-json pai '{"command":"…","args":["…","serve"],"env":{…}}' --scope user
   ```
 
+- **Codex**：Codex 读的是 `~/.codex/config.toml`，格式是 TOML，不是 JSON。照窗口里的值，把同样的三样写进去：
+
+  ```toml
+  [mcp_servers.pai]
+  command = "/Applications/PAI.app/Contents/MacOS/PAI"
+  args = ["/Applications/PAI.app/Contents/Resources/app/node/dist/cli.js", "serve"]
+
+  [mcp_servers.pai.env]
+  ELECTRON_RUN_AS_NODE = "1"
+  PAI_CLIENT_KEY = "paik_…"
+  PAI_NODE_HOME = "/Users/you/.pai-node"
+  ```
+
+  之后运行 `codex mcp list`，应该能看到 `pai` 显示为已启用。
 - **Cursor**：把 `pai` 这一项加进 `~/.cursor/mcp.json` 的 `mcpServers`。
 - **其他客户端**：找“MCP 服务器”或“工具”设置。需要的就是三样：启动命令、参数、环境变量。
 
@@ -218,7 +232,7 @@ node dist/cli.js recovery verify
 
 ### 5.5 （可选）安装记忆 Skill
 
-没有 Skill 时，助手只在你明确要求时才会用记忆。协议仓库里有一份配套的 Skill（`skill/pai-memory/SKILL.md`），教助手在每次对话开始时读取你的资料、在该记的时候主动提议。支持 Skill 的客户端可以安装它，例如 Claude Code 是把 `pai-memory` 文件夹放进 `~/.claude/skills/`。
+没有 Skill 时，助手只在你明确要求时才会用记忆。协议仓库里有一份配套的 Skill（`skill/pai-memory/SKILL.md`），教助手在每次对话开始时读取你的资料、在该记的时候主动提议。支持 Skill 的客户端可以安装它，例如 Claude Code 是把 `pai-memory` 文件夹放进 `~/.claude/skills/`。Codex 遵循 `~/.codex/AGENTS.md` 里的说明：把 `SKILL.md` 的正文（去掉开头两行 `---` 之间的部分）放进这个文件。
 
 ---
 

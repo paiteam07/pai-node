@@ -11,7 +11,7 @@ import { PROTOCOL_VERSION, TOOL_NAMES, toolDefinitions, type ToolName } from './
 export const NODE_VERSION = '0.1.0';
 
 /** `_meta` key announcing PAI support (spec 11.1). The spec's placeholder namespace until PAI's domain is fixed. */
-export const PAI_META_KEY = 'com.example.pai/protocol';
+export const PAI_META_KEY = 'net.painetwork/protocol';
 /**
  * Conformance profiles this node implements. Empty on purpose: the Core
  * profile also requires pairing, the inbox and backups, which this version

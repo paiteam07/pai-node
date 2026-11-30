@@ -152,7 +152,7 @@ node dist/cli.js recovery verify
 
 An "assistant" is one AI client on this computer, such as a desktop chat app or a coding tool. It has to support MCP and be able to start a local program. Add each client once; each gets its own key and its own permissions.
 
-> Note: at the time of writing the node has been tested only with scripted clients, not yet with a real AI client. The client steps below follow each client's usual way of adding an MCP server; menu names may differ.
+> Note: the node has been tried with two real clients: Codex (CLI 0.162) and Claude Code (2.1), on 2026-11-28. Both read, saved and forgot memories through it. For other clients the steps below follow their usual way of adding an MCP server; menu names may differ.
 
 ### 5.1 Add the assistant in the node
 
@@ -203,6 +203,20 @@ In every client the idea is the same: add the `pai` entry to the client's MCP se
   claude mcp add-json pai '{"command":"…","args":["…","serve"],"env":{…}}' --scope user
   ```
 
+- **Codex**: Codex reads `~/.codex/config.toml`, which is TOML rather than JSON. Add the same three things there, with the values from the window:
+
+  ```toml
+  [mcp_servers.pai]
+  command = "/Applications/PAI.app/Contents/MacOS/PAI"
+  args = ["/Applications/PAI.app/Contents/Resources/app/node/dist/cli.js", "serve"]
+
+  [mcp_servers.pai.env]
+  ELECTRON_RUN_AS_NODE = "1"
+  PAI_CLIENT_KEY = "paik_…"
+  PAI_NODE_HOME = "/Users/you/.pai-node"
+  ```
+
+  `codex mcp list` should then show `pai` as enabled.
 - **Cursor**: add the `pai` entry to `mcpServers` in `~/.cursor/mcp.json`.
 - **Other clients**: look for "MCP servers" or "tools". They need three things: the command, its arguments, and the environment variables.
 
@@ -218,7 +232,7 @@ It should list what you granted. Then look at the Activity page: there is a `mem
 
 ### 5.5 (Optional) Install the memory Skill
 
-Without the Skill, an assistant uses memory only when you ask it to. The protocol repository has a Skill (`skill/pai-memory/SKILL.md`) that teaches an assistant to load your profile at the start of a conversation and to propose memories when it should. Clients that support Skills can install it; for Claude Code, put the `pai-memory` folder into `~/.claude/skills/`.
+Without the Skill, an assistant uses memory only when you ask it to. The protocol repository has a Skill (`skill/pai-memory/SKILL.md`) that teaches an assistant to load your profile at the start of a conversation and to propose memories when it should. Clients that support Skills can install it; for Claude Code, put the `pai-memory` folder into `~/.claude/skills/`. Codex follows the instructions in `~/.codex/AGENTS.md`: put the body of `SKILL.md` (without the lines between the two `---` at the top) into that file.
 
 ---
 

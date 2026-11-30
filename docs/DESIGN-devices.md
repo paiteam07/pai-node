@@ -175,12 +175,12 @@ A cloud that serves many users keeps one state per user. Every pairing generates
 | 5 | Run-through of classes A, D and E | Done |
 | 6 | Python SDK | Done |
 | 7 | First real product: a maker's gateway pairs as a cloud | Not started. It changes another project and needs that project's go-ahead. |
-| 8 | A public relay | Not started. Its operator, host and domain are not decided. |
+| 8 | A public relay | Not started. Decided on 2026-11-24: PAI runs it in its own AWS account at `relay.painetwork.net`. Not deployed yet. |
 | 9 | Phone SDKs (Dart first) | Dart done, not yet run on a phone. Kotlin and Swift not started. |
 | 10 | Device bridge for a second computer | Not started |
 | 11 | C SDK | Waits on H14 |
 
-Class A is separate from this list: connecting real AI clients on this computer to the node, and Windows.
+Class A is separate from this list. Real AI clients on this computer were first connected on 2026-11-28 (Codex and Claude Code); Windows is not tried yet.
 
 ## 9. Known limits
 
