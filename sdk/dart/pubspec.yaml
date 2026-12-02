@@ -2,7 +2,7 @@ name: pai_device
 description: The Device profile of PAI Protocol 0.1 for Dart and Flutter. Pairing with a person's home node, the encrypted inbox, and the cache with its rules.
 version: 0.1.0-dev.1
 publish_to: none
-repository: https://github.com/paiteam07/pai-node
+repository: https://github.com/pai-network/pai-node
 
 environment:
   sdk: ^3.13.0

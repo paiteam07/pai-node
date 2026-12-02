@@ -2,7 +2,7 @@
 
 A reference **PAI home node**: an MCP server that holds one person's memory on their own machine and lets the AI clients they choose read it and propose to it, under the grants they give.
 
-It implements most of the **Core node** profile of [PAI Protocol 0.1](https://github.com/paiteam07/pai-protocol) (draft; this version follows protocol commit `4a2acec`): local MCP for AI apps on the same computer, and pairing and the encrypted inbox for AI hardware and maker clouds. The repository also holds a reference **relay** and **device SDKs** in TypeScript, Python and Dart, with a simulated device. It is a first version: see [What is not implemented](#what-is-not-implemented).
+It implements most of the **Core node** profile of [PAI Protocol 0.1](https://github.com/pai-network/pai-protocol) (draft; this version follows protocol commit `4a2acec`): local MCP for AI apps on the same computer, and pairing and the encrypted inbox for AI hardware and maker clouds. The repository also holds a reference **relay** and **device SDKs** in TypeScript, Python and Dart, with a simulated device. It is a first version: see [What is not implemented](#what-is-not-implemented).
 
 - Six standard tools over MCP stdio: `memory_profile`, `memory_search`, `memory_get`, `memory_propose`, `memory_forget`, `memory_categories`.
 - Every write is a proposal. The node checks it and accepts it, holds it for the owner, or quarantines it. Each grant says up to which sensitivity a source may save without asking.
@@ -15,7 +15,7 @@ It implements most of the **Core node** profile of [PAI Protocol 0.1](https://gi
 - Devices and maker clouds pair by QR code or by a typed code, and exchange sealed, signed messages with the node through a relay that sees only ciphertext. Forgetting reaches them, and the node shows, for each device, how many deletions it has not confirmed yet, and for each removed device whether it confirmed deleting everything.
 - An owner command line for everything the protocol gives only to the owner.
 
-**Status:** pre-release, private. License: Apache-2.0.
+**Status:** pre-release. License: Apache-2.0.
 
 **Using it:** the step-by-step guide for owners is [docs/GUIDE.md](docs/GUIDE.md) ([中文](docs/GUIDE.zh-CN.md)). This README is the technical overview.
 
@@ -26,7 +26,7 @@ You need Node.js 24 or later. There are no native dependencies to compile.
 **1. Build**
 
 ```bash
-git clone https://github.com/paiteam07/pai-node.git && cd pai-node
+git clone https://github.com/pai-network/pai-node.git && cd pai-node
 ```
 
 ```bash

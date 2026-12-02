@@ -26,7 +26,7 @@ We will confirm that we received it, keep you informed while we work on a fix, a
 - The relay and the encrypted inbox.
 - The device SDKs (TypeScript, Python, Dart).
 
-A flaw in the protocol itself, where a node that follows the specification exactly is still unsafe, belongs to the [protocol repository](https://github.com/paiteam07/pai-protocol). If you are not sure which repository it belongs to, report it here.
+A flaw in the protocol itself, where a node that follows the specification exactly is still unsafe, belongs to the [protocol repository](https://github.com/pai-network/pai-protocol). If you are not sure which repository it belongs to, report it here.
 
 ## Supported versions
 
